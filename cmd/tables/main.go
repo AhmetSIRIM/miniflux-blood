@@ -75,6 +75,9 @@ func charsetTables() string {
 		fmt.Fprintf(&match, "%s => .Some(%s),\n", arm, constant)
 
 		encoding, _ := charset.Lookup(name)
+		if encoding == nil {
+			log.Fatal("no encoding named ", name)
+		}
 		var units []string
 		for upper := 128; upper < 256; upper++ {
 			decoded, err := encoding.NewDecoder().Bytes([]byte{byte(upper)})
@@ -138,7 +141,11 @@ func nameRanges(variable string) []string {
 			if !ok {
 				return true
 			}
-			numbers[i], _ = strconv.ParseInt(basic.Value, 0, 64)
+			number, err := strconv.ParseInt(basic.Value, 0, 64)
+			if err != nil {
+				log.Fatal(err)
+			}
+			numbers[i] = number
 		}
 		for at := numbers[0]; at <= numbers[1]; at += numbers[2] {
 			if numbers[2] == 1 {
