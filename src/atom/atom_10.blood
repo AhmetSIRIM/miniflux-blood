@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.atom
+
+priv const ATOM_10: str = "http://www.w3.org/2005/Atom"
+
+priv struct Feed10 {
+    title: Text = Text {},
+    subtitle: Text = Text {},
+    language: str = "",
+    icon: str = "",
+    logo: str = "",
+    links: Vec<Link> = [],
+    authors: Vec<str> = [],
+    categories: Vec<str> = [],
+    entries: Vec<Entry10> = [],
+}
+
+priv struct Entry10 {
+    id: str = "",
+    language: str = "",
+    title: Text = Text {},
+    published: str = "",
+    updated: str = "",
+    links: Vec<Link> = [],
+    summary: Text = Text {},
+    content: Text = Text {},
+    authors: Vec<str> = [],
+    categories: Vec<str> = [],
+    media: miniflux_blood.media.Media = miniflux_blood.media.Media {},
+    groups: Vec<miniflux_blood.media.Media> = [],
+}
+
+pub fn parse_10(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
+    let d = miniflux_blood.xml.Decoder.new(move data)
+    let .Some(root) = d.next_child()? else { fail d.refuse("no element") }
+    if root.name.local != "feed" || !d.is_space(root.name.space, ATOM_10) { fail d.refuse("the document is no Atom feed") }
+    let feed = Feed10 { language: language_of(d, root) }
+    while d.next_child()? is .Some(element) {
+        if !d.is_space(element.name.space, ATOM_10) { d.skip_to_end()?; continue }
+        match element.name.local {
+            "title" => feed.title.read(element, mut d)?,
+            "subtitle" => feed.subtitle.read(element, mut d)?,
+            "icon" => { feed.icon = d.text_to_end()? },
+            "logo" => { feed.logo = d.text_to_end()? },
+            "link" => { feed.links.push(link_of(element)); d.skip_to_end()? },
+            "author" => feed.authors.push(read_author(mut d)?),
+            "category" => { feed.categories.push(category_of(element)); d.skip_to_end()? },
+            "entry" => feed.entries.push(read_entry_10(element, mut d)?),
+            _ => d.skip_to_end()?,
+        }
+    }
+    feed.convert(setting)
+}
+
+priv fn read_entry_10(entry_element: miniflux_blood.xml.Element, mut d: miniflux_blood.xml.Decoder) -> Entry10 fails { miniflux_blood.xml.Error } {
+    let entry = Entry10 { language: language_of(d, entry_element) }
+    while d.next_child()? is .Some(element) {
+        if d.is_space(element.name.space, miniflux_blood.media.SPACE) {
+            if element.name.local == "group" { entry.groups.push(miniflux_blood.media.read_group(mut d)?) } else { entry.media.read(element, mut d)? }
+            continue
+        }
+        if !d.is_space(element.name.space, ATOM_10) { d.skip_to_end()?; continue }
+        match element.name.local {
+            "id" => { entry.id = d.text_to_end()? },
+            "title" => entry.title.read(element, mut d)?,
+            "published" => { entry.published = d.text_to_end()? },
+            "updated" => { entry.updated = d.text_to_end()? },
+            "link" => { entry.links.push(link_of(element)); d.skip_to_end()? },
+            "summary" => entry.summary.read(element, mut d)?,
+            "content" => entry.content.read(element, mut d)?,
+            "author" => entry.authors.push(read_author(mut d)?),
+            "category" => { entry.categories.push(category_of(element)); d.skip_to_end()? },
+            _ => d.skip_to_end()?,
+        }
+    }
+    entry
+}
+
+priv fn read_author(mut d: miniflux_blood.xml.Decoder) -> str fails { miniflux_blood.xml.Error } {
+    let author = Person {}
+    author.read(mut d)?
+    author.label()
+}
+
+priv fn category_of(element: miniflux_blood.xml.Element) -> str {
+    let label = miniflux_blood.text.trim(element.attribute("label") ?? "")
+    if label == "" { miniflux_blood.text.trim(element.attribute("term") ?? "") } else { label }
+}
+
+/// The text of everything but the title of an entry, which can have bytes that are no UTF-8.
+priv fn Text.body(t: Text) -> Vec<u8> {
+    if !std.text.eq_fold(t.mime_type, "xhtml") { return std.bytes.of_str(miniflux_blood.text.trim(t.plain)) }
+    miniflux_blood.text.trim_bytes(if t.division is .Some(division) { division.clone() } else { t.markup.clone() })
+}
+
+/// The title of an entry. Some feeds escape it once more inside of CDATA.
+priv fn Text.title(t: Text) -> Vec<u8> {
+    let is_escaped = !std.text.eq_fold(t.mime_type, "xhtml") && miniflux_blood.text.has_cdata(t.markup)
+    if is_escaped { std.bytes.of_str(miniflux_blood.text.trim(miniflux_blood.html.unescape(t.plain))) } else { t.body() }
+}
+
+priv fn Feed10.convert(f: Feed10, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed {
+    let site_url = resolved(setting.address, page_address(f.links), setting.address)
+    let title = miniflux_blood.text.from_bytes(f.title.body())
+    let icon_url = resolved(site_url, miniflux_blood.text.trim(f.icon), "")
+    if icon_url == "" { icon_url = resolved(site_url, miniflux_blood.text.trim(f.logo), "") }
+    let author = joined(f.authors)
+    let tags = miniflux_blood.feed.sorted_names(f.categories)
+    let entries: Vec<miniflux_blood.feed.Entry> = []
+    for item in f.entries {
+        let entry = item.convert(site_url, setting)
+        if entry.language == "" { entry.language = f.language.clone() }
+        if entry.author == "" { entry.author = author.clone() }
+        if entry.tags.len() == 0 { entry.tags = tags.clone() }
+        entries.push(entry)
+    }
+    miniflux_blood.feed.Feed {
+        title: if title == "" { site_url.clone() } else { title },
+        feed_url: resolved(setting.address, own_address(f.links), setting.address),
+        site_url,
+        description: miniflux_blood.text.from_bytes(f.subtitle.body()),
+        language: f.language.clone(),
+        icon_url,
+        ttl_minutes: 0,
+        entries,
+    }
+}
+
+priv fn joined(authors: [str]) -> str { std.text.join(miniflux_blood.feed.sorted_names(authors), ", ") }
+
+priv fn Entry10.convert(e: Entry10, site_url: str, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
+    let link = page_address(e.links)
+    let url = resolved(site_url, link, link)
+    if url == "" { url = if miniflux_blood.url.is_absolute(e.id) { e.id.clone() } else { site_url.clone() } }
+    let content = e.content.body()
+    if content.len() == 0 { content = e.summary.body() }
+    if content.len() == 0 { content = std.bytes.of_str(e.media_description()) }
+    let title = e.title.title()
+    if title.len() == 0 { title = miniflux_blood.html.truncate(content, 100) }
+    let identity = if e.id == "" { link } else { e.id.clone() }
+    miniflux_blood.feed.Entry {
+        hash: if identity == "" { "" } else { miniflux_blood.feed.sha256(identity) },
+        title: if title.len() == 0 { url.clone() } else { miniflux_blood.text.from_bytes(title) },
+        url,
+        comments_url: e.comments_address(),
+        language: e.language.clone(),
+        published_at: setting.first_date([e.published.clone(), e.updated.clone()]),
+        content: miniflux_blood.text.from_bytes(content),
+        author: joined(e.authors),
+        reading_time: 0,
+        enclosures: e.enclosures(site_url),
+        tags: miniflux_blood.feed.sorted_names(e.categories),
+    }
+}
+
+priv fn Entry10.media_description(e: Entry10) -> str {
+    let description = e.media.description_html()
+    for group in e.groups { if description == "" { description = group.description_html() } }
+    description
+}
+
+/// The address of the page with the comments, or an empty text.
+priv fn Entry10.comments_address(e: Entry10) -> str {
+    for link in e.links {
+        let is_page = std.text.eq_fold(link.mime_type, "text/html") || std.text.eq_fold(link.mime_type, "application/xhtml+xml")
+        if !is_page || !std.text.eq_fold(link.relation, "replies") { continue }
+        let address = miniflux_blood.text.trim(link.address)
+        return if miniflux_blood.url.is_absolute(address) { address } else { "" }
+    }
+    ""
+}
+
+priv fn Entry10.enclosures(e: Entry10, site_url: str) -> Vec<miniflux_blood.feed.Enclosure> {
+    let out = miniflux_blood.media.Files.new()
+    add_thumbnails(mut out, e.media, site_url)
+    for group in e.groups { add_thumbnails(mut out, group, site_url) }
+    for link in e.links {
+        if !std.text.eq_fold(link.relation, "enclosure") { continue }
+        out.add_all([miniflux_blood.media.File { address: link.address.clone(), mime_type: link.mime_type.clone(), size: link.size.clone() }], site_url)
+    }
+    out.add_all(e.media.contents, site_url)
+    for group in e.groups { out.add_all(group.contents, site_url) }
+    out.add_all(e.media.peer_links, site_url)
+    for group in e.groups { out.add_all(group.peer_links, site_url) }
+    out.all.clone()
+}
+
+/// As in Miniflux, only the address in the document tells whether a thumbnail is known, so a relative one can come twice.
+priv fn add_thumbnails(mut out: miniflux_blood.media.Files, media: miniflux_blood.media.Media, site_url: str) {
+    for file in media.thumbnails {
+        let address = miniflux_blood.text.trim(file.address)
+        let url = resolved(site_url, address, "")
+        if url != "" && !out.has(address) { out.add(file, url) }
+    }
+}

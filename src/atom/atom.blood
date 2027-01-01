@@ -12,10 +12,16 @@ pub struct Link {
     pub address: str,
     pub relation: str,
     priv mime_type: str,
+    priv size: str,
 }
 
 pub fn link_of(element: miniflux_blood.xml.Element) -> Link {
-    Link { address: element.attribute("href") ?? "", relation: element.attribute("rel") ?? "", mime_type: element.attribute("type") ?? "" }
+    Link {
+        address: element.attribute("href") ?? "",
+        relation: element.attribute("rel") ?? "",
+        mime_type: element.attribute("type") ?? "",
+        size: element.attribute("length") ?? "",
+    }
 }
 
 /// The address of the page that a feed or an entry describes, or an empty text.
@@ -49,14 +55,15 @@ priv fn language_of(d: miniflux_blood.xml.Decoder, element: miniflux_blood.xml.E
     miniflux_blood.feed.language_tag(language)
 }
 
-/// A text that can have markup. If it comes again, the last one counts, but what the last one does not have stays.
+/// A text that can have markup. If it comes again, the last one counts, but keeps the attributes and the `div` that only
+/// an earlier one has.
 priv struct Text {
     mime_type: str = "",
     /// How Atom 0.3 wrote the text into the document.
     mode: str = "",
     /// The text that is directly in the element.
     plain: str = "",
-    /// The element as it is in the document. Comments in it can have bytes that are no UTF-8.
+    /// What is in the element, as the document has it. Comments and instructions in it can have bytes that are no UTF-8.
     markup: Vec<u8> = [],
     /// The same of an element `div` of XHTML in it.
     division: Option<Vec<u8>> = .None,

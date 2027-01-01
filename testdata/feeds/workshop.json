@@ -1,0 +1,79 @@
+{
+  "description": "Made by <em>hand</em>",
+  "entries": [
+    {
+      "author": "Ali, Zoe",
+      "comments_url": "https://workshop.example/chair#comments",
+      "content": "<h:p>Four legs &amp; a <h:b>seat</h:b>.</h:p><!-- draft -->",
+      "enclosures": [
+        {
+          "mime_type": "application/pdf",
+          "size": 2048,
+          "url": "https://workshop.example/files/chair.pdf"
+        }
+      ],
+      "hash": "7a5084395187bbad551a30dbec580e187beecc53210fa6e8c1dc7f66d12f66f6",
+      "language": "en-gb",
+      "published_at": "2006-01-02T15:04:05Z",
+      "reading_time": 0,
+      "tags": [
+        "Wood",
+        "chairs"
+      ],
+      "title": "A chair & a table",
+      "url": "https://workshop.example/chair"
+    },
+    {
+      "author": "bo@workshop.example",
+      "comments_url": "",
+      "content": "<p>A warm <b>scarf</b></p>",
+      "enclosures": [],
+      "hash": "d472e0744fa9b311d64403281f80bb9ca2a5fdc2409bb84b5898c4137e7bb37b",
+      "language": "tr",
+      "published_at": "2006-01-05T07:00:00Z",
+      "reading_time": 0,
+      "tags": [
+        "craft"
+      ],
+      "title": "A warm scarf",
+      "url": "https://workshop.example/scarf"
+    },
+    {
+      "author": "Ali, Zoe",
+      "comments_url": "",
+      "content": "Part 1 (see <a href=\"https://workshop.example/wool_(white)\">https://workshop.example/wool_(white)</a>).<br>Part 2 follows.",
+      "enclosures": [
+        {
+          "mime_type": "image/*",
+          "size": 0,
+          "url": "https://video.example/1.jpg"
+        },
+        {
+          "mime_type": "text/html",
+          "size": 12,
+          "url": "https://video.example/v/1"
+        },
+        {
+          "mime_type": "video/*",
+          "size": 0,
+          "url": "https://workshop.example/v/1.mp4"
+        }
+      ],
+      "hash": "74b12a622644d8dcb337aca2b312b85ef752b950bd6003680a9fe522626878f2",
+      "language": "en-gb",
+      "published_at": "now",
+      "reading_time": 0,
+      "tags": [
+        "craft"
+      ],
+      "title": "How to knit",
+      "url": "https://workshop.example/"
+    }
+  ],
+  "feed_url": "https://workshop.example/feed.atom",
+  "icon_url": "https://workshop.example/logo.svg",
+  "language": "en-gb",
+  "site_url": "https://workshop.example/",
+  "title": "Wood &amp; Wool",
+  "ttl_minutes": 0
+}

@@ -1,0 +1,55 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.media
+
+priv fn link(address: str) -> str { "<a href=\"$address\">$address</a>" }
+
+test "web addresses in a description become links" {
+    assert linked("") == ""
+    assert linked("a\nhttp://www.example.org/") == "a<br>${link("http://www.example.org/")}"
+    assert linked("See https://example.org/path.") == "See ${link("https://example.org/path")}."
+    assert linked("Made with Example (https://example.org), thanks") == "Made with Example (${link("https://example.org")}), thanks"
+    assert linked("https://example.org/item-(new)") == link("https://example.org/item-(new)")
+    assert linked("(https://example.org/item_(new))") == "(${link("https://example.org/item_(new)")})"
+    assert linked("(see https://example.org/search?q=(a(b))&page=2).") == "(see ${link("https://example.org/search?q=(a(b))&page=2")})."
+    assert linked("https://example.org/a,b;c:d!e.html") == link("https://example.org/a,b;c:d!e.html")
+    assert linked("Read \"https://example.org/a?b=c\"") == "Read \"${link("https://example.org/a?b=c")}\""
+    assert linked("https://example.org/café/") == link("https://example.org/café/")
+}
+
+test "text that only looks like an address stays as it is" {
+    for text in ["xhttp://a", "_http://a", "1http://a", "http://", "http:// a", "http://.a", "https://(a)", "http:/a", "h"] { assert linked(text) == text }
+    assert linked("éHTTP://a") == "é<a href=\"HTTP://a\">HTTP://a</a>"
+    assert linked("http\u{17f}://a") == "<a href=\"http\u{17f}://a\">http\u{17f}://a</a>"
+}
+
+/// Reads the elements of a group.
+priv fn group(inner: str) -> Media fails { miniflux_blood.xml.Error } {
+    let d = miniflux_blood.xml.Decoder.new(std.bytes.of_str("<m:group xmlns:m='$SPACE'>$inner</m:group>"))
+    let _ = d.next_child()?
+    read_group(mut d)?
+}
+
+test "the first description that is not empty counts" {
+    let media = group("<m:description/><m:description type='html'>a&lt;b>\n</m:description><m:description>c</m:description><description>d</description>")?
+    assert media.description_html() == "a<b>\n"
+    assert group("<m:description type='plain'>a\n</m:description>")?.description_html() == "a<br>"
+}
+
+test "files without a type take it from their medium" {
+    let media = group("""
+        <m:content type="image/png" medium="image"/><m:content medium="image"/><m:content medium="video"/><m:content medium="audio"/><m:content/>
+        <m:peerLink/><m:peerLink type="application/x-bittorrent" href="a"/>
+    """)?
+    assert [file.mime_type.clone() for file in media.contents] == ["image/png", "image/*", "video/*", "audio/*", "application/octet-stream"]
+    assert [file.mime_type.clone() for file in media.peer_links] == ["application/octet-stream", "application/x-bittorrent"]
+    assert media.peer_links[1].address == "a"
+}
+
+test "the size of a file is a number of bytes" {
+    for (text, size) in [("", 0i64), ("123", 123), ("x", 0), ("99999999999999999999", std.i64.MAX), ("-99999999999999999999", std.i64.MIN)] {
+        assert File { address: "", mime_type: "", size: text.clone() }.enclosure("a").size == size
+    }
+}

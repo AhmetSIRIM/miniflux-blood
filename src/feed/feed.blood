@@ -63,3 +63,11 @@ pub fn Setting.first_date(s: Setting, texts: [str]) -> miniflux_blood.date.Momen
 }
 
 priv const YEAR_1: i64 = -62_135_596_800
+
+/// Returns all names that are not empty in the order of their bytes, each of them once.
+pub fn sorted_names(names: [str]) -> Vec<str> {
+    let out = [name.clone() for name in names if name != ""]
+    out.sort()
+    out.dedup()
+    out
+}
