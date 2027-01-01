@@ -8,11 +8,13 @@ namespace miniflux_blood.charset
 @derive(Eq, Show)
 pub struct Unsupported { pub label: str }
 
-/// Returns `data` as UTF-8, if `label` names an encoding with one byte for each character. Data that is UTF-8 already
+/// Returns `data` as UTF-8, if `label` names UTF-8 or an encoding with one byte for each character. Data that is UTF-8 already
 /// stays as it is, because feeds often declare the wrong encoding.
 pub fn to_utf8(label: str, data: [u8]) -> Vec<u8> fails { Unsupported } {
     if std.bytes.is_valid_utf8(data) { return data.to_vec() }
-    let .Some(upper) = table(std.text.ascii_lower_str(label.trim())) else { fail Unsupported { label: label.clone() } }
+    let name = miniflux_blood.text.lower(miniflux_blood.text.trim(label))
+    if is_utf8(name) { return std.bytes.of_str(std.text.from_utf8_lossy(data)) }
+    let .Some(upper) = table(name) else { fail Unsupported { label: label.clone() } }
     let text = ""
     for byte in data {
         if byte < 128 { text.push_byte(byte) } else { text.push_scalar(upper[(byte - 128).to_u64()].to_u32()) }
@@ -34,9 +36,10 @@ pub fn from_utf16(data: [u8]) -> Option<Vec<u8>> {
         units.push(high.to_u16() * 256 + low.to_u16())
         at += 2
     }
+    if at < data.len() { units.push(0xfffd) }
     let text = std.utf16.utf16_to_utf8_lossy(units)
     // A stray byte before a UTF-8 document would turn markup into Chinese characters.
-    let markup = text.trim()
+    let markup = miniflux_blood.text.trim(text)
     if markup.len() < 2 || markup.byte(0) != '<' || markup.byte(1) >= 128 { return .None }
     .Some(std.bytes.of_str(text))
 }

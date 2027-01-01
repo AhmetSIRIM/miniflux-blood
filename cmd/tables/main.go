@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build"
+	"go/constant"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"log"
 	"maps"
 	"os"
@@ -23,11 +25,12 @@ import (
 
 	"golang.org/x/net/html/charset"
 	"golang.org/x/text/encoding/htmlindex"
+	unicodeencoding "golang.org/x/text/encoding/unicode"
 )
 
 const lineWidth = 118
 
-// notSingleByte are the encodings that the tables cannot hold.
+// notSingleByte are the encodings that the tables cannot hold. UTF-8 needs no table, only its labels.
 var notSingleByte = []string{
 	"big5", "euc-jp", "euc-kr", "gb18030", "gbk", "iso-2022-jp", "replacement", "shift_jis", "utf-16be", "utf-16le", "utf-8",
 }
@@ -59,6 +62,14 @@ func charsetTables() string {
 			labels[name] = append(labels[name], strconv.Quote(label))
 		}
 	}
+
+	var unicode []string
+	for _, label := range mapKeys(packageDir("golang.org/x/text/encoding/htmlindex"), "nameMap") {
+		if encoding, err := htmlindex.Get(label); err == nil && encoding == unicodeencoding.UTF8 {
+			unicode = append(unicode, strconv.Quote(label))
+		}
+	}
+	slices.Sort(unicode)
 
 	var match, tables strings.Builder
 	for _, name := range slices.Sorted(maps.Keys(labels)) {
@@ -98,7 +109,8 @@ namespace miniflux_blood.charset
 /// 0xfffd stands for a byte that the encoding does not use.
 priv fn table(label: str) -> Option<[u16; 128]> {
     match label {
-` + match.String() + "        _ => .None,\n    }\n}\n" + tables.String()
+` + match.String() + "        _ => .None,\n    }\n}\n\npriv fn is_utf8(label: str) -> bool {\n    match label { " +
+		strings.Join(unicode, " | ") + " => true, _ => false }\n}\n" + tables.String()
 }
 
 func xmlTables() string {
@@ -137,15 +149,19 @@ func nameRanges(variable string) []string {
 		}
 		var numbers [3]int64
 		for i, element := range literal.Elts {
-			basic, ok := element.(*ast.BasicLit)
-			if !ok {
+			if _, nested := element.(*ast.CompositeLit); nested {
 				return true
 			}
-			number, err := strconv.ParseInt(basic.Value, 0, 64)
+			// Some ranges have a difference such as 0x3005 - 0x20E1 as their step.
+			number, err := types.Eval(token.NewFileSet(), nil, token.NoPos, types.ExprString(element))
 			if err != nil {
 				log.Fatal(err)
 			}
-			numbers[i] = number
+			value, exact := constant.Int64Val(number.Value)
+			if !exact {
+				log.Fatal("no number: ", types.ExprString(element))
+			}
+			numbers[i] = value
 		}
 		for at := numbers[0]; at <= numbers[1]; at += numbers[2] {
 			if numbers[2] == 1 {

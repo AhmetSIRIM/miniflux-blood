@@ -121,7 +121,7 @@ pub fn Decoder.next(mut d: Decoder) -> Option<Token> fails { Error } {
         '/' => {
             d.at += 1
             let name = d.name("expected element name after </")?
-            d.space()
+            d.skip_blanks()
             if d.take()? != '>' { fail d.error("invalid characters between </${name.local} and >") }
             .Some(d.end(move name)?)
         },
@@ -148,15 +148,15 @@ priv fn Decoder.take(mut d: Decoder) -> u8 fails { Error } {
     byte
 }
 
-priv fn Decoder.space(mut d: Decoder) {
-    while d.at < d.data.len() && is_space(d.data[d.at]) { d.at += 1 }
+priv fn Decoder.skip_blanks(mut d: Decoder) {
+    while d.at < d.data.len() && is_blank(d.data[d.at]) { d.at += 1 }
 }
 
 priv fn Decoder.start(mut d: Decoder) -> Token fails { Error } {
     let name = d.name("expected element name after <")?
     let attributes: Vec<PrefixedAttribute> = []
     while true {
-        d.space()
+        d.skip_blanks()
         match d.peek()? {
             '/' => {
                 d.at += 1
@@ -179,15 +179,15 @@ priv fn Decoder.start(mut d: Decoder) -> Token fails { Error } {
         let space = if prefix == "" || prefix == "xmlns" { d.number_of(prefix) } else { d.space_of(prefix) }
         named.push(Attribute { name: Name { space, local: attribute.name.local.clone() }, value: attribute.value.clone() })
     }
-    .Start { name: Name { space: d.space_of(name.prefix), local: name.local.clone() }, attributes: named }
+    .Start { name: Name { space: d.element_space(name), local: name.local.clone() }, attributes: named }
 }
 
 priv fn Decoder.attribute(mut d: Decoder) -> PrefixedAttribute fails { Error } {
     let name = d.name("expected attribute name in element")?
-    d.space()
+    d.skip_blanks()
     if d.peek()? != '=' { return PrefixedAttribute { value: name.local.clone(), name } }
     d.at += 1
-    d.space()
+    d.skip_blanks()
     let quote = d.peek()?
     if quote == '"' || quote == '\'' {
         d.at += 1
@@ -205,6 +205,12 @@ priv fn Decoder.attribute(mut d: Decoder) -> PrefixedAttribute fails { Error } {
 priv fn Decoder.bind(mut d: Decoder, prefix: str, space: str) {
     d.frames.push(.Binding { prefix: prefix.clone(), before: d.spaces.get_cloned(prefix) })
     d.spaces.insert(prefix.clone(), d.number_of(space))
+}
+
+/// The name "xmlns" and names with that prefix stay as they are, even if the document declares something for them.
+priv fn Decoder.element_space(mut d: Decoder, name: Prefixed) -> u64 {
+    if name.prefix == "xmlns" || (name.prefix == "" && name.local == "xmlns") { return d.number_of(name.prefix) }
+    d.space_of(name.prefix)
 }
 
 priv fn Decoder.space_of(mut d: Decoder, prefix: str) -> u64 {
@@ -230,7 +236,7 @@ priv fn Decoder.end(mut d: Decoder, move name: Prefixed) -> Token fails { Error 
     if open.prefix != name.prefix {
         fail d.error("element <${open.local}> in space ${open.prefix} closed by </${name.local}> in space ${name.prefix}")
     }
-    let space = d.space_of(name.prefix)
+    let space = d.element_space(name)
     while d.frames.len() > 0 && (d.frames[d.frames.len() - 1] is .Binding { .. }) {
         match move (d.frames.pop() catch { NotFound { .. } => break }) {
             .Binding { prefix, before: .Some(before) } => d.spaces.insert(prefix, before),
@@ -243,7 +249,7 @@ priv fn Decoder.end(mut d: Decoder, move name: Prefixed) -> Token fails { Error 
 
 priv fn Decoder.instruction(mut d: Decoder) -> Token fails { Error } {
     let target = d.word("expected target name after <?")?
-    d.space()
+    d.skip_blanks()
     let from = d.at
     let end = d.find("?>")?
     let content = std.text.from_utf8_lossy(d.between(from, end))

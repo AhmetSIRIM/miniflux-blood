@@ -109,8 +109,9 @@ test "damaged documents never crash the reader" (seed: u64, mut t: std.Tape) {
     let d = Decoder.new(data.clone())
     // Every token takes at least one byte or ends an open element, so the reader must get to an end.
     let steps: u64 = 0
-    while (try d.next()) is .Ok(.Some(_)) { steps += 1 }
-    assert steps <= 2 * data.len()
+    let most = 2 * data.len()
+    while steps <= most && ((try d.next()) is .Ok(.Some(_))) { steps += 1 }
+    assert steps <= most
 }
 
 test "a second declaration of an encoding changes nothing" {
@@ -126,3 +127,13 @@ test "control characters stay out, unless an empty encoding is declared" {
 }
 
 test "angle brackets are those of HTML 4" { assert read("<a>&lang;&rang;</a>")? == "<none|a>[\u{2329}\u{232a}]</none|a>" }
+
+test "the name xmlns cannot get another meaning" {
+    assert read("<a xmlns:xmlns='u'><xmlns:b/></a>")? == read("<a xmlns:xmlns='v'><xmlns:b/></a>")?.replace("v", "u")
+    assert read("<a xmlns='u'><xmlns/></a>")?.contains("<|xmlns>")
+}
+
+test "names can have marks and letters that stand alone in their table" {
+    assert read("<\u{627}\u{633}\u{640}\u{645}/>")?.contains("\u{640}")
+    assert read("<a\u{3005}/>")?.contains("\u{3005}")
+}

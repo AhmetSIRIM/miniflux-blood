@@ -15,7 +15,7 @@ priv fn in_ranges(scalar: u32, ranges: [(u32, u32)]) -> bool {
     false
 }
 
-priv fn is_space(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' }
+priv fn is_blank(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' }
 
 priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
 
