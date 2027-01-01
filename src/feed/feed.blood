@@ -1,0 +1,49 @@
+/// What every feed format gives.
+namespace miniflux_blood.feed
+
+@derive(Eq, Show, std.Json)
+pub struct Feed {
+    pub title: str,
+    pub feed_url: str,
+    pub site_url: str,
+    pub description: str,
+    pub language: str,
+    pub icon_url: str,
+    /// How long the feed asks to wait before the next visit, or 0.
+    pub ttl_minutes: i64,
+    pub entries: Vec<Entry>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    /// Tells whether an entry is known already.
+    pub hash: str,
+    pub title: str,
+    pub url: str,
+    pub comments_url: str,
+    pub language: str,
+    pub published_at: miniflux_blood.date.Moment,
+    pub content: str,
+    pub author: str,
+    /// In minutes.
+    pub reading_time: i64,
+    pub enclosures: Vec<Enclosure>,
+    pub tags: Vec<str>,
+}
+
+/// A file that belongs to an entry, such as the episode of a podcast.
+@derive(Eq, Show, std.Json)
+pub struct Enclosure {
+    pub url: str,
+    pub mime_type: str,
+    pub size: i64,
+}
+
+/// What reading a feed needs to know of the world around it.
+pub struct Setting {
+    /// The address of the feed.
+    pub address: str,
+    /// The date of entries that have none.
+    pub now: miniflux_blood.date.Moment,
+    pub zones: miniflux_blood.date.Zones,
+}

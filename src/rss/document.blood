@@ -1,0 +1,343 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// RSS 2.0 with the extensions for podcasts, media and weblogs.
+namespace miniflux_blood.rss
+
+@derive(Copy, Eq)
+priv enum Space { Rss, Atom, Content, DublinCore, FeedBurner, GooglePlay, Itunes, Media, Other }
+
+/// The namespace that the reader gives to the elements of RSS itself, which have none.
+priv const OWN_SPACE: str = "rss"
+
+priv const SPACES: [(str, Space); 8] = [
+    (OWN_SPACE, .Rss),
+    ("http://www.w3.org/2005/Atom", .Atom),
+    ("http://purl.org/rss/1.0/modules/content/", .Content),
+    ("http://purl.org/dc/elements/1.1/", .DublinCore),
+    ("http://rssnamespace.org/feedburner/ext/1.0", .FeedBurner),
+    ("http://www.google.com/schemas/play-podcasts/1.0", .GooglePlay),
+    ("http://www.itunes.com/dtds/podcast-1.0.dtd", .Itunes),
+    ("http://search.yahoo.com/mrss/", .Media),
+]
+
+priv fn space_of(name: miniflux_blood.xml.Name) -> Space {
+    for (address, space) in SPACES { if name.space == address { return space } }
+    .Other
+}
+
+/// The texts of a channel, as they are in the document. If an element comes again, the last one counts.
+priv struct Channel {
+    title: str = "",
+    link: str = "",
+    description: str = "",
+    language: str = "",
+    dublin_core_language: str = "",
+    managing_editor: str = "",
+    webmaster: str = "",
+    ttl: str = "",
+    image_url: Option<str> = .None,
+    categories: Vec<str> = [],
+    links: Vec<Link> = [],
+    itunes_author: str = "",
+    itunes_owner: Person = Person {},
+    itunes_categories: Vec<str> = [],
+    google_play_author: str = "",
+    google_play_category: str = "",
+    items: Vec<Item> = [],
+}
+
+priv struct Item {
+    title: str = "",
+    link: str = "",
+    description: str = "",
+    author: Author = Author {},
+    categories: Vec<str> = [],
+    comments: str = "",
+    enclosures: Vec<Enclosure> = [],
+    guid: str = "",
+    guid_is_link: str = "",
+    published: str = "",
+    links: Vec<Link> = [],
+    atom_author: Person = Person {},
+    dublin_core_title: str = "",
+    dublin_core_date: str = "",
+    dublin_core_creator: str = "",
+    dublin_core_language: str = "",
+    encoded_content: str = "",
+    original_link: str = "",
+    original_enclosure_link: str = "",
+    itunes_author: str = "",
+    itunes_duration: str = "",
+    itunes_subtitle: str = "",
+    itunes_summary: str = "",
+    google_play_author: str = "",
+    google_play_description: str = "",
+    media: Media = Media {},
+    groups: Vec<Media> = [],
+    media_categories: Vec<str> = [],
+}
+
+priv struct Link { address: str, relation: str }
+
+priv struct Person { name: str = "", email: str = "" }
+
+/// The text of an author, and the same with its markup.
+priv struct Author { text: str = "", markup: str = "" }
+
+/// A file as an element describes it. `size` is not always a number.
+priv struct Enclosure { address: str, mime_type: str, size: str }
+
+priv struct Media {
+    thumbnails: Vec<Enclosure> = [],
+    contents: Vec<Enclosure> = [],
+    peer_links: Vec<Enclosure> = [],
+}
+
+priv fn read_channel(move data: Vec<u8>) -> Channel fails { miniflux_blood.xml.Error } {
+    let d = miniflux_blood.xml.Decoder.new(move data, OWN_SPACE)
+    while true {
+        match d.next()? {
+            .Some(.Start { .. }) => break,
+            .Some(_) => {},
+            .None => fail d.refuse("no element"),
+        }
+    }
+    let channel = Channel {}
+    while d.next_child()? is .Some(element) {
+        if space_of(element.name) == .Rss && element.name.local == "channel" { channel.read(mut d)? } else { d.skip_to_end()? }
+    }
+    channel
+}
+
+priv fn Channel.read(mut c: Channel, mut d: miniflux_blood.xml.Decoder) fails { miniflux_blood.xml.Error } {
+    while d.next_child()? is .Some(element) {
+        let name = element.name.local.clone()
+        match space_of(element.name) {
+            .Rss => match name {
+                "title" => { c.title = d.text_to_end()? },
+                "link" => { c.link = d.text_to_end()? },
+                "description" => { c.description = d.text_to_end()? },
+                "language" => { c.language = d.text_to_end()? },
+                "managingEditor" => { c.managing_editor = d.text_to_end()? },
+                "webMaster" => { c.webmaster = d.text_to_end()? },
+                "ttl" => { c.ttl = d.text_to_end()? },
+                "category" => c.categories.push(d.text_to_end()?),
+                "image" => {
+                    let address = c.image_url.clone() ?? ""
+                    while d.next_child()? is .Some(part) {
+                        let text = d.text_to_end()?
+                        if part.name.local == "url" { address = text }
+                    }
+                    c.image_url = .Some(address)
+                },
+                "item" => c.items.push(read_item(mut d)?),
+                _ => d.skip_to_end()?,
+            },
+            .DublinCore => match name {
+                "language" => { c.dublin_core_language = d.text_to_end()? },
+                _ => d.skip_to_end()?,
+            },
+            .Atom => match name {
+                "link" => { c.links.push(link_of(element)); d.skip_to_end()? },
+                _ => d.skip_to_end()?,
+            },
+            .Itunes => match name {
+                "author" => { c.itunes_author = d.text_to_end()? },
+                "owner" => c.itunes_owner.read(mut d)?,
+                "category" => read_category(element, mut d, mut c.itunes_categories)?,
+                _ => d.skip_to_end()?,
+            },
+            .GooglePlay => match name {
+                "author" => { c.google_play_author = d.text_to_end()? },
+                "category" => {
+                    c.google_play_category = element.attribute("text") ?? c.google_play_category
+                    d.skip_to_end()?
+                },
+                _ => d.skip_to_end()?,
+            },
+            _ => d.skip_to_end()?,
+        }
+    }
+}
+
+priv fn read_item(mut d: miniflux_blood.xml.Decoder) -> Item fails { miniflux_blood.xml.Error } {
+    let item = Item {}
+    while d.next_child()? is .Some(element) {
+        let name = element.name.local.clone()
+        match space_of(element.name) {
+            .Rss => match name {
+                "title" => { item.title = read_title(element, mut d)? },
+                "link" => { item.link = d.text_to_end()? },
+                "description" => { item.description = d.text_to_end()? },
+                "author" => { item.author = read_author(mut d)? },
+                "category" => item.categories.push(d.text_to_end()?),
+                "comments" => { item.comments = d.text_to_end()? },
+                "enclosure" => {
+                    item.enclosures.push(enclosure_of(element, "url", element.attribute("type") ?? "", "length"))
+                    d.skip_to_end()?
+                },
+                "guid" => {
+                    item.guid_is_link = element.attribute("isPermaLink") ?? item.guid_is_link
+                    item.guid = d.text_to_end()?
+                },
+                "pubDate" => { item.published = d.text_to_end()? },
+                _ => d.skip_to_end()?,
+            },
+            .Content => match name {
+                "encoded" => { item.encoded_content = d.text_to_end()? },
+                _ => d.skip_to_end()?,
+            },
+            .DublinCore => match name {
+                "title" => { item.dublin_core_title = d.text_to_end()? },
+                "date" => { item.dublin_core_date = d.text_to_end()? },
+                "creator" => { item.dublin_core_creator = d.text_to_end()? },
+                "language" => { item.dublin_core_language = d.text_to_end()? },
+                _ => d.skip_to_end()?,
+            },
+            .Atom => match name {
+                "author" => item.atom_author.read(mut d)?,
+                "link" => { item.links.push(link_of(element)); d.skip_to_end()? },
+                _ => d.skip_to_end()?,
+            },
+            .FeedBurner => match name {
+                "origLink" => { item.original_link = d.text_to_end()? },
+                "origEnclosureLink" => { item.original_enclosure_link = d.text_to_end()? },
+                _ => d.skip_to_end()?,
+            },
+            .Itunes => match name {
+                "author" => { item.itunes_author = d.text_to_end()? },
+                "duration" => { item.itunes_duration = d.text_to_end()? },
+                "subtitle" => { item.itunes_subtitle = d.text_to_end()? },
+                "summary" => { item.itunes_summary = d.text_to_end()? },
+                _ => d.skip_to_end()?,
+            },
+            .GooglePlay => match name {
+                "author" => { item.google_play_author = d.text_to_end()? },
+                "description" => { item.google_play_description = d.text_to_end()? },
+                _ => d.skip_to_end()?,
+            },
+            .Media => match name {
+                "category" => { item.media_categories.push(element.attribute("label") ?? ""); d.skip_to_end()? },
+                "group" => {
+                    let group = Media {}
+                    while d.next_child()? is .Some(part) { group.read(part, mut d)? }
+                    item.groups.push(group)
+                },
+                _ => item.media.read(element, mut d)?,
+            },
+            _ => d.skip_to_end()?,
+        }
+    }
+    item
+}
+
+/// Reads one element that describes a file.
+priv fn Media.read(mut m: Media, element: miniflux_blood.xml.Element, mut d: miniflux_blood.xml.Decoder) fails { miniflux_blood.xml.Error } {
+    if space_of(element.name) == .Media {
+        let mime_type = element.attribute("type") ?? ""
+        match element.name.local {
+            "thumbnail" => m.thumbnails.push(enclosure_of(element, "url", "image/*", "")),
+            "content" => {
+                if mime_type == "" {
+                    mime_type = match element.attribute("medium") ?? "" {
+                        "image" => "image/*",
+                        "video" => "video/*",
+                        "audio" => "audio/*",
+                        _ => "application/octet-stream",
+                    }
+                }
+                m.contents.push(enclosure_of(element, "url", mime_type, "fileSize"))
+            },
+            "peerLink" => {
+                if mime_type == "" { mime_type = "application/octet-stream" }
+                m.peer_links.push(enclosure_of(element, "href", mime_type, ""))
+            },
+            _ => {},
+        }
+    }
+    d.skip_to_end()?
+}
+
+priv fn enclosure_of(element: miniflux_blood.xml.Element, address: str, mime_type: str, size: str) -> Enclosure {
+    Enclosure { address: element.attribute(address) ?? "", mime_type: mime_type.clone(), size: element.attribute(size) ?? "" }
+}
+
+priv fn link_of(element: miniflux_blood.xml.Element) -> Link {
+    Link { address: element.attribute("href") ?? "", relation: element.attribute("rel") ?? "" }
+}
+
+priv fn Person.read(mut p: Person, mut d: miniflux_blood.xml.Decoder) fails { miniflux_blood.xml.Error } {
+    while d.next_child()? is .Some(element) {
+        let text = d.text_to_end()?
+        match element.name.local {
+            "name" => { p.name = text },
+            "email" => { p.email = text },
+            _ => {},
+        }
+    }
+}
+
+/// Returns all the text in a title, also that in its markup.
+///
+/// Like Miniflux, this refuses a title that holds another title, or that ends with the end of an outer element.
+priv fn read_title(element: miniflux_blood.xml.Element, mut d: miniflux_blood.xml.Decoder) -> str fails { miniflux_blood.xml.Error } {
+    let out = ""
+    let depth: u64 = 0
+    while true {
+        match d.next()? {
+            .Some(.Start { .. }) => { depth += 1 },
+            .Some(.End { name }) => {
+                if (name == element.name) != (depth == 0) { fail d.refuse("the title does not end where it should") }
+                if depth == 0 { break }
+                depth -= 1
+            },
+            .Some(.Text(text)) => out.push(text),
+            .Some(_) => {},
+            .None => fail d.refuse("unexpected EOF"),
+        }
+    }
+    miniflux_blood.text.trim(out)
+}
+
+priv fn read_author(mut d: miniflux_blood.xml.Decoder) -> Author fails { miniflux_blood.xml.Error } {
+    let out = ""
+    let depth: u64 = 0
+    let from = d.position()
+    let to = from
+    while true {
+        to = d.position()
+        match d.next()? {
+            .Some(.Start { .. }) => { depth += 1 },
+            .Some(.End { .. }) => { if depth == 0 { break } else { depth -= 1 } },
+            .Some(.Text(text)) => if depth == 0 { out.push(text) },
+            .Some(_) => {},
+            .None => fail d.refuse("unexpected EOF"),
+        }
+    }
+    Author { text: out, markup: std.text.from_utf8_lossy(d.between(from, to)) }
+}
+
+/// Adds the category and those within it. Each one has at most one below it.
+priv fn read_category(element: miniflux_blood.xml.Element, mut d: miniflux_blood.xml.Decoder, mut out: Vec<str>) fails { miniflux_blood.xml.Error } {
+    let names: Vec<str> = [element.attribute("text") ?? ""]
+    // How many of the open elements are categories, and how many others are open in the innermost one.
+    let depth: u64 = 1
+    let others: u64 = 0
+    while depth > 0 {
+        match d.next()? {
+            .Some(.Start { name, attributes }) => {
+                if others > 0 || space_of(name) != .Itunes || name.local != "category" { others += 1; continue }
+                let inner = miniflux_blood.xml.Element { name: name.clone(), attributes: attributes.clone() }
+                if depth == names.len() { names.push("") }
+                if inner.attribute("text") is .Some(text) { names[depth] = text }
+                depth += 1
+            },
+            .Some(.End { .. }) => { if others > 0 { others -= 1 } else { depth -= 1 } },
+            .Some(_) => {},
+            .None => fail d.refuse("unexpected EOF"),
+        }
+    }
+    for name in names { out.push(name.clone()) }
+}

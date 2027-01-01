@@ -431,3 +431,51 @@ priv fn allowed_only(data: [u8]) -> Vec<u8> {
     }
     out
 }
+
+/// Reads the rest of the element that has just started and returns the text that is directly in it.
+pub fn Decoder.text_to_end(mut d: Decoder) -> str fails { Error } {
+    let out = ""
+    let depth: u64 = 0
+    while true {
+        match d.next()? {
+            .Some(.Start { .. }) => { depth += 1 },
+            .Some(.End { .. }) => { if depth == 0 { break } else { depth -= 1 } },
+            .Some(.Text(text)) => if depth == 0 { out.push(text) },
+            .Some(_) => {},
+            .None => fail d.error("unexpected EOF"),
+        }
+    }
+    out
+}
+
+/// Skips the rest of the element that has just started.
+pub fn Decoder.skip_to_end(mut d: Decoder) fails { Error } { let _ = d.text_to_end()? }
+
+/// Reads up to the next element in the one that has just started, or returns `.None` at its end.
+pub fn Decoder.next_child(mut d: Decoder) -> Option<Element> fails { Error } {
+    while true {
+        match d.next()? {
+            .Some(.Start { name, attributes }) => return .Some(Element { name: name.clone(), attributes: attributes.clone() }),
+            .Some(.End { .. }) => return .None,
+            .Some(_) => {},
+            .None => fail d.error("unexpected EOF"),
+        }
+    }
+    .None
+}
+
+/// The start of an element.
+pub struct Element {
+    pub name: Name,
+    pub attributes: Vec<Attribute>,
+}
+
+/// Returns the value of an attribute in any namespace. If there are more of them, the last one counts.
+pub fn Element.attribute(e: Element, local: str) -> Option<str> {
+    let found: Option<str> = .None
+    for attribute in e.attributes { if attribute.name.local == local { found = .Some(attribute.value.clone()) } }
+    found
+}
+
+/// Returns the error for a document that is not as it has to be at the current position.
+pub fn Decoder.refuse(d: Decoder, message: str) -> Error { d.error(message) }

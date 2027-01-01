@@ -1,0 +1,194 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.rss
+
+pub fn parse(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
+    read_channel(move data)?.feed(setting)
+}
+
+priv fn trim(text: str) -> str { miniflux_blood.text.trim(text) }
+
+/// Returns the first text that is not empty.
+priv fn first_of(texts: [str]) -> str {
+    for text in texts { if text != "" { return text.clone() } }
+    ""
+}
+
+/// Returns the absolute address of a link, or what `otherwise` is if the link is malformed.
+priv fn resolved(base: str, link: str, otherwise: str) -> str {
+    miniflux_blood.url.resolve_link(base, link) catch { miniflux_blood.url.Malformed { .. } => otherwise.clone() }
+}
+
+priv fn Channel.feed(c: Channel, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed {
+    let site_url = resolved(setting.address, trim(c.link), trim(c.link))
+    let feed_url = trim(setting.address)
+    for link in c.links {
+        let address = trim(link.address)
+        if address == "" || link.relation != "self" { continue }
+        feed_url = miniflux_blood.url.resolve_link(feed_url, address) catch { miniflux_blood.url.Malformed { .. } => continue }
+        break
+    }
+    let language = miniflux_blood.feed.language_tag(c.language)
+    if language == "" { language = miniflux_blood.feed.language_tag(c.dublin_core_language) }
+    let ttl: Option<i64> = try std.num.parse_i64(c.ttl)
+
+    let feed = miniflux_blood.feed.Feed {
+        title: first_of([miniflux_blood.html.unescape(trim(c.title)), site_url.clone()]),
+        feed_url, site_url, language,
+        description: trim(c.description),
+        icon_url: match c.image_url { .Some(address) => resolved(site_url, address, ""), .None => "" },
+        ttl_minutes: ttl ?? 0,
+        entries: [],
+    }
+    let channel_author = c.author()
+    let channel_tags = tags_of([c.categories.clone(), c.itunes_categories.clone(), [c.google_play_category.clone()]])
+    let seen_guids = std.BTreeMap.new<str, bool>()
+    for item in c.items {
+        let entry = item.entry(feed, setting)
+        // Some feeds have the same GUID for all items, and only the first one keeps the hash of the GUID.
+        if item.guid != "" {
+            let is_known = seen_guids.get_cloned(item.guid) is .Some(_)
+            seen_guids.insert(item.guid.clone(), true)
+            entry.hash = sha256(if is_known { "${item.guid}|${entry.url}" } else { item.guid })
+        }
+        if entry.author == "" { entry.author = channel_author.clone() }
+        if entry.tags.len() == 0 { entry.tags = channel_tags.clone() }
+        feed.entries.push(entry)
+    }
+    feed
+}
+
+priv fn sha256(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
+
+/// The author of items that name none.
+priv fn Channel.author(c: Channel) -> str {
+    let owner = trim(first_of([c.itunes_owner.name.clone(), c.itunes_owner.email.clone()]))
+    miniflux_blood.html.strip_tags(first_of([c.itunes_author.clone(), c.google_play_author.clone(), owner, c.managing_editor.clone(), c.webmaster.clone()]))
+}
+
+/// Returns all tags in their order, each of them once.
+priv fn tags_of(lists: [Vec<str>]) -> Vec<str> {
+    let out: Vec<str> = []
+    for list in lists { for text in list { if trim(text) != "" { out.push(trim(text)) } } }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
+    let content = first_of([
+        item.encoded_content.clone(), item.description.clone(), item.google_play_description.clone(), item.itunes_summary.clone(), item.itunes_subtitle.clone(),
+    ])
+    let enclosures = item.files(feed.site_url)
+    let own_url = item.url()
+    let url = if own_url != "" { resolved(feed.site_url, own_url, own_url) } else { "" }
+    if url == "" { url = if enclosures.len() > 0 { enclosures[0].url.clone() } else { feed.site_url.clone() } }
+    let own_title = trim(first_of([item.dublin_core_title.clone(), item.title.clone()]))
+    let title = first_of([
+        miniflux_blood.html.unescape(miniflux_blood.html.unescape(own_title)),
+        miniflux_blood.html.truncate(content, 100),
+        url.clone(),
+    ])
+    let date = trim(first_of([item.dublin_core_date.clone(), item.published.clone()]))
+    let comments_url = trim(item.comments)
+    miniflux_blood.feed.Entry {
+        hash: sha256(if own_url != "" { own_url } else { "$title$content" }),
+        published_at: miniflux_blood.date.parse(date, setting.zones) ?? setting.now,
+        language: first_of([miniflux_blood.feed.language_tag(item.dublin_core_language), feed.language.clone()]),
+        comments_url: if miniflux_blood.url.is_absolute(comments_url) { comments_url } else { "" },
+        author: item.author_name(),
+        reading_time: minutes(item.itunes_duration),
+        tags: tags_of([item.categories.clone(), item.media_categories.clone()]),
+        title, url, content, enclosures,
+    }
+}
+
+/// The address of the item as the feed has it.
+priv fn Item.url(item: Item) -> str {
+    let link = first_of([item.original_link.clone(), item.link.clone()])
+    if link != "" { return trim(link) }
+    for link in item.links {
+        if link.address != "" && (link.relation == "" || std.text.eq_ignore_ascii_case(link.relation, "alternate")) {
+            return trim(link.address)
+        }
+    }
+    if item.guid_is_link == "true" || item.guid_is_link == "" { trim(item.guid) } else { "" }
+}
+
+priv fn Item.author_name(item: Item) -> str {
+    let plain = if item.author.markup.contains("<![CDATA[") { item.author.text.clone() } else { item.author.markup.clone() }
+    let author = first_of([
+        item.google_play_author.clone(), item.itunes_author.clone(), item.dublin_core_creator.clone(),
+        trim(item.atom_author.name), trim(item.atom_author.email), plain,
+    ])
+    miniflux_blood.html.strip_tags(author)
+}
+
+/// The files of the item, each address once.
+priv fn Item.files(item: Item, site_url: str) -> Vec<miniflux_blood.feed.Enclosure> {
+    let out = Files { site_url: site_url.clone(), known: std.BTreeMap.new<str, bool>(), files: [] }
+    out.add_all(item.media.thumbnails)
+    for group in item.groups { out.add_all(group.thumbnails) }
+    for file in item.enclosures {
+        let address = file.address.clone()
+        if item.original_enclosure_link != "" && address.ends_with(last_segment(item.original_enclosure_link)) {
+            address = item.original_enclosure_link.clone()
+        }
+        // Unlike those of the other elements, a malformed address stays here.
+        out.add(file, resolved(site_url, trim(address), trim(address)))
+    }
+    out.add_all(item.media.contents)
+    for group in item.groups { out.add_all(group.contents) }
+    out.add_all(item.media.peer_links)
+    for group in item.groups { out.add_all(group.peer_links) }
+    out.files.clone()
+}
+
+priv struct Files {
+    site_url: str,
+    known: std.BTreeMap<str, bool>,
+    files: Vec<miniflux_blood.feed.Enclosure>,
+}
+
+priv fn Files.add_all(mut f: Files, files: Vec<Enclosure>) {
+    for file in files { f.add(file, resolved(f.site_url, trim(file.address), "")) }
+}
+
+priv fn Files.add(mut f: Files, file: Enclosure, url: str) {
+    if trim(file.address) == "" || url == "" || f.known.get_cloned(url) is .Some(_) { return }
+    f.known.insert(url.clone(), true)
+    f.files.push(miniflux_blood.feed.Enclosure { url: url.clone(), mime_type: file.mime_type.clone(), size: size_of(file.size) })
+}
+
+/// Reads a size in bytes. What is no number gives 0, and a number that is too large the largest one.
+priv fn size_of(text: str) -> i64 {
+    std.num.parse_i64(text) catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => if text.starts_with("-") { std.i64.MIN } else { std.i64.MAX },
+    }
+}
+
+/// The last part of a path, as the function `path.Base` of Go has it.
+priv fn last_segment(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return if path == "" { "." } else { "/" } }
+    let from = end
+    while from > 0 && path.byte(from - 1) != '/' { from -= 1 }
+    path[from..end].clone()
+}
+
+/// Reads a duration like "1:02:03" in whole minutes, or 0 if it is none.
+priv fn minutes(duration: str) -> i64 {
+    let parts = duration.split(":")
+    if parts.len() > 3 { return 0 }
+    let seconds: i64 = 0
+    for part in parts {
+        let number: Option<i64> = try std.num.parse_i64(part)
+        let .Some(number) = number else { return 0 }
+        seconds = seconds.wrapping_mul(60).wrapping_add(number)
+    }
+    seconds / 60
+}
