@@ -35,8 +35,12 @@ test "damaged entities are read as Go reads them" {
 
 test "damaged HTML never stops the reader" (seed: u64, mut t: std.Tape) {
     let pieces = ["<", ">", "</", "<!--", "-->", "--!", "<script>", "</script>", "<title>", "&#", "x", ";", "=", "\"", " ", "é", "\r"]
-    let input = ""
-    for _ in 0..t.pick(20) { input.push(pieces[t.pick(pieces.len())]) }
+    let broken: Vec<[u8]> = [b"\xff", b"\xe2\x82", b"\x82"]
+    let input: Vec<u8> = []
+    for _ in 0..t.pick(20) {
+        let at = t.pick(pieces.len() + broken.len())
+        if at < pieces.len() { input.append_copy(std.bytes.of_str(pieces[at])) } else { input.append_copy(broken[at - pieces.len()].to_vec()) }
+    }
     assert strip_tags(input).len() <= 3 * input.len()
     assert truncate(input, 5).len() <= 5 * 4 + 3
 }
