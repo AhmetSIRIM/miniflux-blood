@@ -1,0 +1,199 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2011-2013, 'pq' Contributors. Portions Copyright (c) 2011 Blake Mizerany
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Changed: translated from Go to Blood.
+
+/// Brings the database to the version that this program needs.
+namespace miniflux_blood.database
+
+/// Runs the migrations that the database does not have yet, each in a transaction of its own.
+///
+/// `sql.migrate` is not used, because it keeps its own table, and Miniflux could not go on with such a database.
+pub fn migrate(pool: sql.pg.Pool)
+    needs { crypto.Crypto, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
+    fails { Failure }
+{
+    let migrations = migrations()
+    let latest = migrations.len().to_i64()
+    let current = current_version(pool)?
+    std.sys.Stdio.eprintln("level=INFO msg=\"Running database migrations\" current_version=$current latest_version=$latest")
+    if current < 0 { fail Failure { message: "the database has the version $current, which does not exist" } }
+    for version in current..latest {
+        migrate_to(pool, version + 1, migrations[version.to_u64()]) catch {
+            Failure { message } => fail Failure { message: "[Migration v${version + 1}] $message" },
+        }
+    }
+}
+
+priv fn migrate_to(pool: sql.pg.Pool, version: i64, migration: Migration)
+    needs { crypto.Crypto, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Failure }
+{
+    let (lease, begun) = first_answer(pool, "BEGIN")?
+    let done: Result<(), Failure> = match begun { .Ok(_) => try change_and_commit(mut lease.conn, version, migration), .Err(failure) => .Err(failure) }
+    // After a failure, the connection is still in the transaction. The pool closes it then, and the server takes back
+    // what the transaction did.
+    pool.release(move lease)
+    done?
+}
+
+priv fn change_and_commit(mut connection: pg.Conn, version: i64, migration: Migration) needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Failure } {
+    take_step(mut connection, migration)?
+    run(mut connection, "TRUNCATE schema_version")?
+    change(mut connection, "INSERT INTO schema_version (version) VALUES ($$1)", [pg.Param.text("$version")])?
+    run(mut connection, "COMMIT")?
+}
+
+/// A database that has no version yet is at 0, and so is one whose version cannot be read.
+priv fn current_version(pool: sql.pg.Pool) -> i64
+    needs { crypto.Crypto, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Failure }
+{
+    let (lease, answer) = first_answer(pool, "SELECT version FROM schema_version")?
+    pool.release(move lease)
+    let .Ok(rows) = answer else { return 0 }
+    if rows.len() == 0 { return 0 }
+    std.num.parse_i64(text_at(rows[0], 0) ?? "") ?? 0
+}
+
+/// Runs a query on a free connection, and returns both. As in Go, a connection that got lost while nobody used it does
+/// not count: the query goes to another one.
+priv fn first_answer(pool: sql.pg.Pool, query: str) -> (sql.pg.Lease, Result<Vec<Vec<Option<Vec<u8>>>>, Failure>)
+    needs { crypto.Crypto, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Failure }
+{
+    for _ in 0..3 {
+        let lease = pool.acquire() catch { _ => fail Failure { message: "cannot connect to the database again" } }
+        let answer = try rows_of(mut lease.conn, query)
+        if !lease.conn.is_closed() { return (move lease, answer) }
+        pool.release(move lease)
+    }
+    fail Failure { message: "driver: bad connection" }
+}
+
+priv fn take_step(mut connection: pg.Conn, migration: Migration) needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Failure } {
+    match migration {
+        .Queries(queries) => for query in queries { run(mut connection, query)? },
+        .MoveExtra => move_extra(mut connection)?,
+        .NameIcons => name_icons(mut connection)?,
+        .RenameTimeZones => rename_time_zones(mut connection)?,
+    }
+}
+
+priv fn move_extra(mut connection: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Failure } {
+    let has_extra = rows_of(mut connection, r"
+			SELECT true
+			FROM information_schema.columns
+			WHERE
+				table_name='users' AND
+				column_name='extra';
+			")?.len() > 0
+    run(mut connection, r"
+			ALTER TABLE users
+				ADD column stylesheet text not null default '',
+				ADD column google_id text not null default '',
+				ADD column openid_connect_id text not null default ''
+		")?
+    if !has_extra { return }
+    run(mut connection, r"
+				DECLARE my_cursor CURSOR FOR
+				SELECT
+					id,
+					COALESCE(extra->'custom_css', '') as custom_css,
+					COALESCE(extra->'google_id', '') as google_id,
+					COALESCE(extra->'oidc_id', '') as oidc_id
+				FROM users
+				FOR UPDATE
+			")?
+    while true {
+        let rows = rows_of(mut connection, "FETCH NEXT FROM my_cursor")?
+        if rows.len() == 0 { break }
+        let values = [pg.Param.text(text_at(rows[0], at) ?? "") for at in 0..rows[0].len()]
+        change(mut connection, r"UPDATE
+						users
+					SET
+						stylesheet=$2,
+						google_id=$3,
+						openid_connect_id=$4
+					WHERE
+						id=$1
+					", values)?
+    }
+    run(mut connection, "CLOSE my_cursor")?
+}
+
+priv fn name_icons(mut connection: pg.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Failure } {
+    run(mut connection, r"
+				DECLARE id_cursor CURSOR FOR
+				SELECT
+					id
+				FROM icons
+				WHERE external_id = ''
+				FOR UPDATE")?
+    while true {
+        let rows = rows_of(mut connection, "FETCH NEXT FROM id_cursor")?
+        if rows.len() == 0 { break }
+        let name = std.sys.Random.bytes(20) catch { _ => fail Failure { message: "the system gives no random numbers" } }
+        let values = [pg.Param.text(std.enc.hex_str(name)), pg.Param.text(text_at(rows[0], 0) ?? "")]
+        change(mut connection, r"
+				UPDATE icons SET external_id = $1 WHERE id = $2
+				", values)?
+    }
+    run(mut connection, "CLOSE id_cursor")?
+}
+
+priv fn rename_time_zones(mut connection: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Failure } {
+    let users = rows_of(mut connection, "SELECT id, timezone FROM users")?
+    for user in users {
+        // Miniflux stops here as well, with these words of Go.
+        if text_at(user, 1) is .None {
+            fail Failure { message: "sql: Scan error on column index 1, name \"timezone\": converting NULL to string is unsupported" }
+        }
+    }
+    for user in users {
+        let .Some(name) = new_time_zone(text_at(user, 1) ?? "") else { continue }
+        change(mut connection, "UPDATE users SET timezone = $$1 WHERE id = $$2", [pg.Param.text(name), pg.Param.text(text_at(user, 0) ?? "")])?
+    }
+}
+
+priv fn run(mut connection: pg.Conn, query: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Failure } {
+    let _ = rows_of(mut connection, query)?
+}
+
+/// Sends the queries as they are, so there can be several, and returns the rows of the last one.
+priv fn rows_of(mut connection: pg.Conn, queries: str) -> Vec<Vec<Option<Vec<u8>>>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Failure } {
+    let results = connection.simple_query(queries) catch { e => fail Failure { message: described(e, queries) } }
+    match try results.pop() { .Ok(last) => last.rows, .Err(_) => [] }
+}
+
+priv fn change(mut connection: pg.Conn, query: str, values: [pg.Param]) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Failure } {
+    let _ = connection.exec(query, values, 0, .None) catch { e => fail Failure { message: described(e, query) } }
+}
+
+priv fn text_at(row: [Option<Vec<u8>>], at: u64) -> Option<str> {
+    match row[at] { .Some(bytes) => .Some(miniflux_blood.text.from_bytes(bytes)), .None => .None }
+}
+
+/// Words the mistake as lib/pq does.
+priv fn described(e: pg.Error, query: str) -> str {
+    match e {
+        .Server(error) if error.severity != "FATAL" && error.severity != "PANIC" => {
+            "pq: ${error.message}${place(query, error.position.to_u64())} (${error.code})"
+        },
+        _ => "driver: bad connection",
+    }
+}
+
+/// Names the place in the query that the server complains about. It counts characters from 1, and 0 stands for none.
+priv fn place(query: str, position: u64) -> str {
+    if position == 0 { return "" }
+    let lines = query.split("\n")
+    if lines.len() == 1 { return " at column $position" }
+    let before: u64 = 0
+    for at in 0..lines.len() {
+        let length = std.text.char_count(lines[at]) + 1
+        if before + length >= position { return " at position ${at + 1}:${position - before}" }
+        before += length
+    }
+    " at position ${lines.len()}:0"
+}

@@ -1,0 +1,36 @@
+// SPDX-FileCopyrightText: Copyright (c) 2011-2013, 'pq' Contributors. Portions Copyright (c) 2011 Blake Mizerany
+// SPDX-License-Identifier: MIT
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.database
+
+test "the place of a mistake is the one of lib/pq" {
+    assert place("select columndoesntexist", 8) == " at column 8"
+    assert place("select '€€€', a", 15) == " at column 15"
+    assert place("select", 0) == ""
+    assert place("a\nbc\n\nd", 1) == " at position 1:1"
+    assert place("a\nbc\n\nd", 2) == " at position 1:2"
+    assert place("a\nbc\n\nd", 3) == " at position 2:1"
+    assert place("€\n€c\n\nd", 4) == " at position 2:2"
+    assert place("a\nbc\n\nd", 7) == " at position 4:1"
+}
+
+test "a lost connection has the words of Go" {
+    assert described(pg.Error.Closed, "") == "driver: bad connection"
+    let error = pg.ServerError { severity: "FATAL", code: "57P01", message: "terminating connection" }
+    assert described(pg.Error.Server(error), "") == "driver: bad connection"
+}
+
+test "the special migrations have their version" {
+    let migrations = migrations()
+    assert migrations.len() == 138
+    assert migrations[42] is .MoveExtra
+    assert migrations[106] is .NameIcons
+    assert migrations[116] is .RenameTimeZones
+}
+
+test "only old names of time zones are replaced" {
+    assert new_time_zone("US/Pacific") == Option.Some("America/Los_Angeles")
+    assert new_time_zone("America/Los_Angeles") is .None
+    assert new_time_zone("") is .None
+}
