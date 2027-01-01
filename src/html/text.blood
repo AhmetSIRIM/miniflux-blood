@@ -100,25 +100,27 @@ priv struct Tokens {
 }
 
 priv fn Tokens.next_text(mut t: Tokens) -> Option<str> {
-    if t.raw != "" {
-        let name = t.raw.clone()
-        t.raw = ""
+    while true {
+        if t.raw != "" {
+            let name = t.raw.clone()
+            t.raw = ""
+            let from = t.at
+            t.at = if name == "plaintext" { t.data.len() } else if name == "script" { t.script_end() } else { t.raw_end(from, name) }
+            if t.at > from { return .Some(t.text(from, name != "title" && name != "textarea", true)) }
+        }
         let from = t.at
-        t.at = if name == "plaintext" { t.data.len() } else if name == "script" { t.script_end() } else { t.raw_end(from, name) }
-        if t.at > from { return .Some(t.text(from, name != "title" && name != "textarea", true)) }
+        while t.raw == "" && t.at < t.data.len() {
+            let next = t.byte(t.at + 1)
+            let is_markup = t.byte(t.at) == '<' && (std.text.is_ascii_alpha(next) || next == '/' || next == '!' || next == '?')
+            if !is_markup { t.at += 1; continue }
+            if t.at > from { return .Some(t.text(from, false, false)) }
+            if next == '/' && t.at + 2 == t.data.len() { t.at += 2; break }
+            t.skip_markup()
+            from = t.at
+        }
+        if t.raw == "" { return if t.at > from { .Some(t.text(from, false, false)) } else { .None } }
     }
-    let from = t.at
-    while t.at < t.data.len() {
-        let next = t.byte(t.at + 1)
-        let is_markup = t.byte(t.at) == '<' && (std.text.is_ascii_alpha(next) || next == '/' || next == '!' || next == '?')
-        if !is_markup { t.at += 1; continue }
-        if t.at > from { return .Some(t.text(from, false, false)) }
-        if next == '/' && t.at + 2 == t.data.len() { t.at += 2; break }
-        t.skip_markup()
-        if t.raw != "" { return t.next_text() }
-        from = t.at
-    }
-    if t.at > from { .Some(t.text(from, false, false)) } else { .None }
+    .None
 }
 
 /// The byte at a position, or 0 behind the end.
