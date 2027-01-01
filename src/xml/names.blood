@@ -42,7 +42,13 @@ priv fn is_name(text: str) -> bool {
 
 /// The text of `&name;`, or `.None` if XML and HTML 4 do not have it.
 priv fn entity(name: str) -> Option<str> {
-    if name == "apos" { return .Some("'") }
+    // The last two have other characters in HTML 5, which is what the HTML package knows.
+    match name {
+        "apos" => return .Some("'"),
+        "lang" => return .Some("\u{2329}"),
+        "rang" => return .Some("\u{232a}"),
+        _ => {},
+    }
     let low: u64 = 0
     let high: u64 = HTML_ENTITIES.len()
     while low < high {

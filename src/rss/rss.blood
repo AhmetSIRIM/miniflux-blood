@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 // Changed: translated from Go to Blood.
 
 namespace miniflux_blood.rss
@@ -7,6 +8,8 @@ namespace miniflux_blood.rss
 pub fn parse(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
     read_channel(move data)?.feed(setting)
 }
+
+priv const MINUTE_NS: i64 = 60_000_000_000
 
 priv fn trim(text: str) -> str { miniflux_blood.text.trim(text) }
 
@@ -39,7 +42,8 @@ priv fn Channel.feed(c: Channel, setting: miniflux_blood.feed.Setting) -> minifl
         feed_url, site_url, language,
         description: trim(c.description),
         icon_url: match c.image_url { .Some(address) => resolved(site_url, address, ""), .None => "" },
-        ttl_minutes: ttl ?? 0,
+        // Miniflux has this as a number of nanoseconds, which overflows.
+        ttl_minutes: (ttl ?? 0).wrapping_mul(MINUTE_NS) / MINUTE_NS,
         entries: [],
     }
     let channel_author = c.author()
@@ -68,7 +72,7 @@ priv fn Channel.author(c: Channel) -> str {
     miniflux_blood.html.strip_tags(first_of([c.itunes_author.clone(), c.google_play_author.clone(), owner, c.managing_editor.clone(), c.webmaster.clone()]))
 }
 
-/// Returns all tags in their order, each of them once.
+/// Returns all tags in alphabetical order, each of them once.
 priv fn tags_of(lists: [Vec<str>]) -> Vec<str> {
     let out: Vec<str> = []
     for list in lists { for text in list { if trim(text) != "" { out.push(trim(text)) } } }
@@ -137,7 +141,7 @@ priv fn Item.files(item: Item, site_url: str) -> Vec<miniflux_blood.feed.Enclosu
             address = item.original_enclosure_link.clone()
         }
         // Unlike those of the other elements, a malformed address stays here.
-        out.add(file, resolved(site_url, trim(address), trim(address)))
+        if trim(address) != "" { out.add(file, resolved(site_url, trim(address), trim(address))) }
     }
     out.add_all(item.media.contents)
     for group in item.groups { out.add_all(group.contents) }
@@ -153,16 +157,16 @@ priv struct Files {
 }
 
 priv fn Files.add_all(mut f: Files, files: Vec<Enclosure>) {
-    for file in files { f.add(file, resolved(f.site_url, trim(file.address), "")) }
+    for file in files { if trim(file.address) != "" { f.add(file, resolved(f.site_url, trim(file.address), "")) } }
 }
 
 priv fn Files.add(mut f: Files, file: Enclosure, url: str) {
-    if trim(file.address) == "" || url == "" || f.known.get_cloned(url) is .Some(_) { return }
+    if url == "" || f.known.get_cloned(url) is .Some(_) { return }
     f.known.insert(url.clone(), true)
     f.files.push(miniflux_blood.feed.Enclosure { url: url.clone(), mime_type: file.mime_type.clone(), size: size_of(file.size) })
 }
 
-/// Reads a size in bytes. What is no number gives 0, and a number that is too large the largest one.
+/// Reads a size in bytes. What is no number gives 0, and a number that does not fit the nearest one that does.
 priv fn size_of(text: str) -> i64 {
     std.num.parse_i64(text) catch {
         std.Malformed { .. } => 0,

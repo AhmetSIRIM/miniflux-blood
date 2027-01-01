@@ -77,3 +77,29 @@ test "an item that is never closed ends with its channel, but a document must no
         assert feed is .None
     }
 }
+
+test "a time to live that is too large overflows as in Miniflux" {
+    provide { std.sys.Host } {
+        assert channel("<ttl>153722867</ttl>")?.ttl_minutes == 153_722_867
+        assert channel("<ttl>153722868</ttl>")?.ttl_minutes == -153_722_866
+    }
+}
+
+test "an enclosure takes its original address before it is looked at" {
+    provide { std.sys.Host } {
+        let feed = channel("<item><enclosure url=' '/><f:origEnclosureLink xmlns:f='http://rssnamespace.org/feedburner/ext/1.0'>https://x.example/a/ </f:origEnclosureLink></item>")?
+        assert feed.entries[0].enclosures.len() == 1
+        assert feed.entries[0].enclosures[0].url == "https://x.example/a/"
+    }
+}
+
+test "categories can be nested 9998 deep" {
+    provide { std.sys.Host } {
+        let open = ""
+        let close = ""
+        for _ in 0..9998 { open.push("<itunes:category>"); close.push("</itunes:category>") }
+        assert channel("$open$close")?.title != ""
+        let feed: Option<miniflux_blood.feed.Feed> = try channel("<itunes:category>$open$close</itunes:category>")
+        assert feed is .None
+    }
+}

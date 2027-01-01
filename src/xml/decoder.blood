@@ -1,5 +1,6 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
 // SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 // Changed: translated from Go to Blood.
 
 /// A forgiving XML reader.
@@ -10,9 +11,16 @@ namespace miniflux_blood.xml
 
 @derive(Eq, Show)
 pub struct Name {
-    pub space: str,
+    /// The number of the namespace. `Decoder.is_space` tells which one it is.
+    pub space: u64,
     pub local: str,
 }
+
+/// A name as the document has it.
+@derive(Eq)
+priv struct Prefixed { prefix: str, local: str }
+
+priv struct PrefixedAttribute { name: Prefixed, value: str }
 
 @derive(Eq, Show)
 pub struct Attribute {
@@ -40,21 +48,28 @@ pub struct Error {
 
 /// What ending an element has to undo.
 priv enum Frame {
-    Element(Name),
+    Element(Prefixed),
     /// The namespace that `prefix` had before the element, if any.
-    Binding { prefix: str, before: Option<str> },
+    Binding { prefix: str, before: Option<u64> },
 }
 
 pub struct Decoder {
     priv data: Vec<u8>,
     priv at: u64,
     priv frames: Vec<Frame>,
-    priv spaces: std.BTreeMap<str, str>,
-    priv default_space: str,
+    /// The addresses of the namespaces, each once. Names refer to them by number, because a document can have a very
+    /// long address and very many names.
+    priv addresses: Vec<str>,
+    priv numbers: std.BTreeMap<str, u64>,
+    /// The namespaces that the prefixes have at the current position.
+    priv spaces: std.BTreeMap<str, u64>,
+    priv default_space: u64,
     /// The end that still follows an empty or a wrongly closed element.
-    priv closing: Option<Name>,
+    priv closing: Option<Prefixed>,
     /// Whether the XML declaration can name an encoding that the rest of the document has.
     priv converts: bool,
+    /// Whether the rest of the document has been converted. More declarations change nothing then.
+    priv is_converted: bool,
 }
 
 /// Returns a reader of a document as it came from the network. Elements without a namespace get `default_space`.
@@ -63,10 +78,27 @@ pub struct Decoder {
 /// declaration has told the encoding.
 pub fn Decoder.new(move data: Vec<u8>, default_space: str = "") -> Decoder {
     if miniflux_blood.charset.from_utf16(data) is .Some(text) { data = text.clone() }
-    let encoding = first_encoding(data)
-    let converts = encoding != "" && !std.text.eq_ignore_ascii_case(encoding, "utf-8")
+    let converts = match first_encoding(data) {
+        .Some(encoding) => !std.text.eq_ignore_ascii_case(encoding, "utf-8"),
+        .None => false,
+    }
     if !converts { data = allowed_only(data) }
-    Decoder { converts, data, at: 0, frames: [], spaces: std.BTreeMap.new<str, str>(), default_space: default_space.clone(), closing: .None }
+    let d = Decoder {
+        converts, is_converted: false, data, at: 0, frames: [], addresses: [], numbers: std.BTreeMap.new<str, u64>(),
+        spaces: std.BTreeMap.new<str, u64>(), default_space: 0, closing: .None,
+    }
+    d.default_space = d.number_of(default_space)
+    d
+}
+
+/// Whether a namespace has the address.
+pub fn Decoder.is_space(d: Decoder, space: u64, address: str) -> bool { d.addresses[space] == address }
+
+priv fn Decoder.number_of(mut d: Decoder, address: str) -> u64 {
+    if d.numbers.get_cloned(address) is .Some(number) { return number }
+    d.numbers.insert(address.clone(), d.addresses.len())
+    d.addresses.push(address.clone())
+    d.addresses.len() - 1
 }
 
 /// The position after the last token.
@@ -122,7 +154,7 @@ priv fn Decoder.space(mut d: Decoder) {
 
 priv fn Decoder.start(mut d: Decoder) -> Token fails { Error } {
     let name = d.name("expected element name after <")?
-    let attributes: Vec<Attribute> = []
+    let attributes: Vec<PrefixedAttribute> = []
     while true {
         d.space()
         match d.peek()? {
@@ -137,26 +169,29 @@ priv fn Decoder.start(mut d: Decoder) -> Token fails { Error } {
         }
     }
     for attribute in attributes {
-        if attribute.name.space == "xmlns" { d.bind(attribute.name.local, attribute.value) }
-        if attribute.name.space == "" && attribute.name.local == "xmlns" { d.bind("", attribute.value) }
+        if attribute.name.prefix == "xmlns" { d.bind(attribute.name.local, attribute.value) }
+        if attribute.name.prefix == "" && attribute.name.local == "xmlns" { d.bind("", attribute.value) }
     }
     d.frames.push(.Element(name.clone()))
-    for attribute in mut attributes {
-        if attribute.name.space != "" && attribute.name.space != "xmlns" { attribute.name.space = d.space_of(attribute.name.space) }
+    let named: Vec<Attribute> = []
+    for attribute in attributes {
+        let prefix = attribute.name.prefix.clone()
+        let space = if prefix == "" || prefix == "xmlns" { d.number_of(prefix) } else { d.space_of(prefix) }
+        named.push(Attribute { name: Name { space, local: attribute.name.local.clone() }, value: attribute.value.clone() })
     }
-    .Start { name: Name { space: d.space_of(name.space), local: name.local.clone() }, attributes }
+    .Start { name: Name { space: d.space_of(name.prefix), local: name.local.clone() }, attributes: named }
 }
 
-priv fn Decoder.attribute(mut d: Decoder) -> Attribute fails { Error } {
+priv fn Decoder.attribute(mut d: Decoder) -> PrefixedAttribute fails { Error } {
     let name = d.name("expected attribute name in element")?
     d.space()
-    if d.peek()? != '=' { return Attribute { value: name.local.clone(), name } }
+    if d.peek()? != '=' { return PrefixedAttribute { value: name.local.clone(), name } }
     d.at += 1
     d.space()
     let quote = d.peek()?
     if quote == '"' || quote == '\'' {
         d.at += 1
-        return Attribute { name, value: d.text(.Quoted(quote))? }
+        return PrefixedAttribute { name, value: d.text(.Quoted(quote))? }
     }
     let from = d.at
     while true {
@@ -164,24 +199,24 @@ priv fn Decoder.attribute(mut d: Decoder) -> Attribute fails { Error } {
         if !is_letter(byte) && !is_digit(byte) && byte != '_' && byte != ':' && byte != '-' { break }
         d.at += 1
     }
-    Attribute { name, value: std.text.from_utf8_lossy(d.between(from, d.at)) }
+    PrefixedAttribute { name, value: std.text.from_utf8_lossy(d.between(from, d.at)) }
 }
 
 priv fn Decoder.bind(mut d: Decoder, prefix: str, space: str) {
     d.frames.push(.Binding { prefix: prefix.clone(), before: d.spaces.get_cloned(prefix) })
-    d.spaces.insert(prefix.clone(), space.clone())
+    d.spaces.insert(prefix.clone(), d.number_of(space))
 }
 
-priv fn Decoder.space_of(d: Decoder, prefix: str) -> str {
+priv fn Decoder.space_of(mut d: Decoder, prefix: str) -> u64 {
     let wanted = if prefix == "xml" { "http://www.w3.org/XML/1998/namespace" } else { prefix.clone() }
     match d.spaces.get_cloned(wanted) {
         .Some(space) => space,
-        .None => if wanted == "" { d.default_space.clone() } else { wanted },
+        .None => if wanted == "" { d.default_space } else { d.number_of(wanted) },
     }
 }
 
 /// Ends the innermost element. If that has another name, the end of `name` comes again after it.
-priv fn Decoder.end(mut d: Decoder, move name: Name) -> Token fails { Error } {
+priv fn Decoder.end(mut d: Decoder, move name: Prefixed) -> Token fails { Error } {
     let frame = d.frames.pop() catch { NotFound { .. } => fail d.error("unexpected end element </${name.local}>") }
     let open = match move frame {
         .Element(open) => open,
@@ -189,12 +224,13 @@ priv fn Decoder.end(mut d: Decoder, move name: Name) -> Token fails { Error } {
     }
     if open.local != name.local {
         d.closing = .Some(move name)
-        return .End { name: open }
+        // The namespace of this end is the prefix as it is, as in Go.
+        return .End { name: Name { space: d.number_of(open.prefix), local: open.local.clone() } }
     }
-    if open.space != name.space {
-        fail d.error("element <${open.local}> in space ${open.space} closed by </${name.local}> in space ${name.space}")
+    if open.prefix != name.prefix {
+        fail d.error("element <${open.local}> in space ${open.prefix} closed by </${name.local}> in space ${name.prefix}")
     }
-    let space = d.space_of(name.space)
+    let space = d.space_of(name.prefix)
     while d.frames.len() > 0 && (d.frames[d.frames.len() - 1] is .Binding { .. }) {
         match move (d.frames.pop() catch { NotFound { .. } => break }) {
             .Binding { prefix, before: .Some(before) } => d.spaces.insert(prefix, before),
@@ -217,11 +253,13 @@ priv fn Decoder.instruction(mut d: Decoder) -> Token fails { Error } {
         let encoding = declared("encoding", content)
         if encoding != "" && !std.text.eq_ignore_ascii_case(encoding, "utf-8") {
             if !d.converts { fail d.error("encoding \"$encoding\" in a document that counts as UTF-8") }
+            if d.is_converted { return .Instruction { target, content } }
             let rest = miniflux_blood.charset.to_utf8(encoding, d.between(d.at, d.data.len())) catch {
                 miniflux_blood.charset.Unsupported { label } => fail d.error("unsupported encoding \"$label\"")
             }
             d.data.truncate(d.at)
             d.data.append_copy(allowed_only(rest))
+            d.is_converted = true
         }
     }
     .Instruction { target, content }
@@ -286,12 +324,12 @@ priv fn Decoder.word(mut d: Decoder, missing: str) -> str fails { Error } {
     word
 }
 
-priv fn Decoder.name(mut d: Decoder, missing: str) -> Name fails { Error } {
+priv fn Decoder.name(mut d: Decoder, missing: str) -> Prefixed fails { Error } {
     let word = d.word(missing)?
     let parts = word.split(":")
     if parts.len() > 2 { fail d.error(missing) }
-    if parts.len() == 2 && parts[0] != "" && parts[1] != "" { return Name { space: parts[0].clone(), local: parts[1].clone() } }
-    Name { space: "", local: word }
+    if parts.len() == 2 && parts[0] != "" && parts[1] != "" { return Prefixed { prefix: parts[0].clone(), local: parts[1].clone() } }
+    Prefixed { prefix: "", local: word }
 }
 
 @derive(Copy) priv enum Place { Content, Cdata, Quoted(u8) }
@@ -412,14 +450,14 @@ pub fn declared(name: str, content: str) -> str {
     ""
 }
 
-/// The first `encoding="..."` anywhere in the document, or an empty text.
-priv fn first_encoding(data: [u8]) -> str {
+/// The value of the first `encoding="..."` anywhere in the document, which can be empty.
+priv fn first_encoding(data: [u8]) -> Option<str> {
     let mark = "encoding="
     let start = std.bytes.find(data, 0, data.len(), mark) + mark.len()
-    if start >= data.len() || (data[start] != '"' && data[start] != '\'') { return "" }
+    if start >= data.len() || (data[start] != '"' && data[start] != '\'') { return .None }
     let end = std.bytes.find_byte(data, start + 1, data.len(), data[start])
-    if end == data.len() { return "" }
-    std.text.from_utf8_lossy(data[start + 1..end])
+    if end == data.len() { return .None }
+    .Some(std.text.from_utf8_lossy(data[start + 1..end]))
 }
 
 /// Leaves out what XML does not allow in a document: control characters and broken UTF-8.

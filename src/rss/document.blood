@@ -22,8 +22,8 @@ priv const SPACES: [(str, Space); 8] = [
     ("http://search.yahoo.com/mrss/", .Media),
 ]
 
-priv fn space_of(name: miniflux_blood.xml.Name) -> Space {
-    for (address, space) in SPACES { if name.space == address { return space } }
+priv fn space_of(d: miniflux_blood.xml.Decoder, name: miniflux_blood.xml.Name) -> Space {
+    for (address, space) in SPACES { if d.is_space(name.space, address) { return space } }
     .Other
 }
 
@@ -106,7 +106,7 @@ priv fn read_channel(move data: Vec<u8>) -> Channel fails { miniflux_blood.xml.E
     }
     let channel = Channel {}
     while d.next_child()? is .Some(element) {
-        if space_of(element.name) == .Rss && element.name.local == "channel" { channel.read(mut d)? } else { d.skip_to_end()? }
+        if space_of(d, element.name) == .Rss && element.name.local == "channel" { channel.read(mut d)? } else { d.skip_to_end()? }
     }
     channel
 }
@@ -114,7 +114,7 @@ priv fn read_channel(move data: Vec<u8>) -> Channel fails { miniflux_blood.xml.E
 priv fn Channel.read(mut c: Channel, mut d: miniflux_blood.xml.Decoder) fails { miniflux_blood.xml.Error } {
     while d.next_child()? is .Some(element) {
         let name = element.name.local.clone()
-        match space_of(element.name) {
+        match space_of(d, element.name) {
             .Rss => match name {
                 "title" => { c.title = d.text_to_end()? },
                 "link" => { c.link = d.text_to_end()? },
@@ -125,12 +125,10 @@ priv fn Channel.read(mut c: Channel, mut d: miniflux_blood.xml.Decoder) fails { 
                 "ttl" => { c.ttl = d.text_to_end()? },
                 "category" => c.categories.push(d.text_to_end()?),
                 "image" => {
-                    let address = c.image_url.clone() ?? ""
+                    if c.image_url is .None { c.image_url = .Some("") }
                     while d.next_child()? is .Some(part) {
-                        let text = d.text_to_end()?
-                        if part.name.local == "url" { address = text }
+                        if part.name.local == "url" { c.image_url = .Some(d.text_to_end()?) } else { d.skip_to_end()? }
                     }
-                    c.image_url = .Some(address)
                 },
                 "item" => c.items.push(read_item(mut d)?),
                 _ => d.skip_to_end()?,
@@ -152,7 +150,7 @@ priv fn Channel.read(mut c: Channel, mut d: miniflux_blood.xml.Decoder) fails { 
             .GooglePlay => match name {
                 "author" => { c.google_play_author = d.text_to_end()? },
                 "category" => {
-                    c.google_play_category = element.attribute("text") ?? c.google_play_category
+                    if element.attribute("text") is .Some(text) { c.google_play_category = text }
                     d.skip_to_end()?
                 },
                 _ => d.skip_to_end()?,
@@ -166,7 +164,7 @@ priv fn read_item(mut d: miniflux_blood.xml.Decoder) -> Item fails { miniflux_bl
     let item = Item {}
     while d.next_child()? is .Some(element) {
         let name = element.name.local.clone()
-        match space_of(element.name) {
+        match space_of(d, element.name) {
             .Rss => match name {
                 "title" => { item.title = read_title(element, mut d)? },
                 "link" => { item.link = d.text_to_end()? },
@@ -179,7 +177,7 @@ priv fn read_item(mut d: miniflux_blood.xml.Decoder) -> Item fails { miniflux_bl
                     d.skip_to_end()?
                 },
                 "guid" => {
-                    item.guid_is_link = element.attribute("isPermaLink") ?? item.guid_is_link
+                    if element.attribute("isPermaLink") is .Some(text) { item.guid_is_link = text }
                     item.guid = d.text_to_end()?
                 },
                 "pubDate" => { item.published = d.text_to_end()? },
@@ -235,7 +233,7 @@ priv fn read_item(mut d: miniflux_blood.xml.Decoder) -> Item fails { miniflux_bl
 
 /// Reads one element that describes a file.
 priv fn Media.read(mut m: Media, element: miniflux_blood.xml.Element, mut d: miniflux_blood.xml.Decoder) fails { miniflux_blood.xml.Error } {
-    if space_of(element.name) == .Media {
+    if space_of(d, element.name) == .Media {
         let mime_type = element.attribute("type") ?? ""
         match element.name.local {
             "thumbnail" => m.thumbnails.push(enclosure_of(element, "url", "image/*", "")),
@@ -319,6 +317,9 @@ priv fn read_author(mut d: miniflux_blood.xml.Decoder) -> Author fails { miniflu
     Author { text: out, markup: std.text.from_utf8_lossy(d.between(from, to)) }
 }
 
+/// How deep the categories of a channel can be, which is where the XML package of Go stops.
+priv const MAX_CATEGORY_DEPTH: u64 = 9998
+
 /// Adds the category and those within it. Each one has at most one below it.
 priv fn read_category(element: miniflux_blood.xml.Element, mut d: miniflux_blood.xml.Decoder, mut out: Vec<str>) fails { miniflux_blood.xml.Error } {
     let names: Vec<str> = [element.attribute("text") ?? ""]
@@ -328,8 +329,9 @@ priv fn read_category(element: miniflux_blood.xml.Element, mut d: miniflux_blood
     while depth > 0 {
         match d.next()? {
             .Some(.Start { name, attributes }) => {
-                if others > 0 || space_of(name) != .Itunes || name.local != "category" { others += 1; continue }
+                if others > 0 || space_of(d, name) != .Itunes || name.local != "category" { others += 1; continue }
                 let inner = miniflux_blood.xml.Element { name: name.clone(), attributes: attributes.clone() }
+                if depth == MAX_CATEGORY_DEPTH { fail d.refuse("the categories are nested too deep") }
                 if depth == names.len() { names.push("") }
                 if inner.attribute("text") is .Some(text) { names[depth] = text }
                 depth += 1

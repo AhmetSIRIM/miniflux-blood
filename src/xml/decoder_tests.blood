@@ -9,11 +9,11 @@ priv fn read_bytes(data: [u8]) -> str fails { Error } {
         if token is .None { break }
         match token {
             .Some(.Start { name, attributes }) => {
-                out.push("<${name.space}|${name.local}")
-                for a in attributes { out.push(" ${if a.name.space == "" { "" } else { "${a.name.space}|" }}${a.name.local}=${a.value}") }
+                out.push("<${d.addresses[name.space]}|${name.local}")
+                for a in attributes { out.push(" ${if d.is_space(a.name.space, "") { "" } else { "${d.addresses[a.name.space]}|" }}${a.name.local}=${a.value}") }
                 out.push(">")
             },
-            .Some(.End { name }) => out.push("</${name.space}|${name.local}>"),
+            .Some(.End { name }) => out.push("</${d.addresses[name.space]}|${name.local}>"),
             .Some(.Text(text)) => out.push("[$text]"),
             .Some(.Instruction { target, .. }) => out.push("?$target"),
             .Some(.Comment) => out.push("#"),
@@ -112,3 +112,17 @@ test "damaged documents never crash the reader" (seed: u64, mut t: std.Tape) {
     while (try d.next()) is .Ok(.Some(_)) { steps += 1 }
     assert steps <= 2 * data.len()
 }
+
+test "a second declaration of an encoding changes nothing" {
+    let document = std.bytes.of_str("<?xml encoding='latin1'?><a><?xml encoding='gbk'?>")
+    document.push(0xe9)
+    document.append_copy(std.bytes.of_str("</a>"))
+    assert read_bytes(document)? == "?xml<none|a>?xml[é]</none|a>"
+}
+
+test "control characters stay out, unless an empty encoding is declared" {
+    assert read("<a>x\u{1}y</a>")? == "<none|a>[xy]</none|a>"
+    assert refusal("<?xml encoding=\"\"?><a>x\u{1}y</a>") == "1: illegal character code"
+}
+
+test "angle brackets are those of HTML 4" { assert read("<a>&lang;&rang;</a>")? == "<none|a>[\u{2329}\u{232a}]</none|a>" }
