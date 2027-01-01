@@ -82,7 +82,7 @@ pub fn Decoder.new(move data: Vec<u8>, default_space: str = "") -> Decoder {
         .Some(encoding) => !std.text.eq_ignore_ascii_case(encoding, "utf-8"),
         .None => false,
     }
-    if !converts { data = allowed_only(data) }
+    if !converts { data = allowed_only(move data) }
     let d = Decoder {
         converts, is_converted: false, data, at: 0, frames: [], addresses: [], numbers: std.BTreeMap.new<str, u64>(),
         spaces: std.BTreeMap.new<str, u64>(), default_space: 0, closing: .None,
@@ -264,7 +264,7 @@ priv fn Decoder.instruction(mut d: Decoder) -> Token fails { Error } {
                 miniflux_blood.charset.Unsupported { label } => fail d.error("unsupported encoding \"$label\"")
             }
             d.data.truncate(d.at)
-            d.data.append_copy(allowed_only(rest))
+            d.data.append_copy(allowed_only(move rest))
             d.is_converted = true
         }
     }
@@ -353,15 +353,27 @@ priv fn Decoder.text(mut d: Decoder, place: Place) -> str fails { Error } {
                 .Quoted(_) => break,
             }
         }
+        let plain = d.at
+        while d.at < d.data.len() && !ends_plain(d.data[d.at], place) { d.at += 1 }
+        if d.at > plain {
+            out.push_bytes(d.between(plain, d.at))
+            continue
+        }
         let byte = d.data[d.at]
         d.at += 1
+        if byte == '\r' {
+            // Every line ends with a line feed, whatever the document has.
+            out.push_byte('\n')
+            if d.at < d.data.len() && d.data[d.at] == '\n' { d.at += 1 }
+            continue
+        }
         if byte == '>' && !(place is .Quoted(_)) && d.at - plain_from >= 3 && d.data[d.at - 2] == ']' && d.data[d.at - 3] == ']' {
             if place is .Content { fail d.error("unescaped ]]> not in CDATA section") }
             out.truncate(out.len() - 2)
             break
         }
         if place is .Cdata {
-            d.push_text(byte, mut out)
+            out.push_byte(byte)
             continue
         }
         if byte == '<' {
@@ -375,16 +387,21 @@ priv fn Decoder.text(mut d: Decoder, place: Place) -> str fails { Error } {
             plain_from = d.at
             continue
         }
-        d.push_text(byte, mut out)
+        out.push_byte(byte)
     }
-    let text = out.to_str() catch { std.Malformed { .. } => fail d.error("invalid UTF-8") }
-    for char in text.chars() { if !is_allowed(char) { fail d.error("illegal character code") } }
+    let text = out.into_str() catch { std.Malformed { .. } => fail d.error("invalid UTF-8") }
+    if next_refused(text, 0, false) < text.len() { fail d.error("illegal character code") }
     text
 }
 
-/// Writes a byte of text. Every line ends with a line feed, whatever the document has.
-priv fn Decoder.push_text(d: Decoder, byte: u8, mut out: std.bytes.Bytes) {
-    if byte == '\r' { out.push_byte('\n') } else if byte != '\n' || d.at < 2 || d.data[d.at - 2] != '\r' { out.push_byte(byte) }
+/// Whether `byte` can have a meaning of its own in the text.
+priv fn ends_plain(byte: u8, place: Place) -> bool {
+    if byte == '\r' || byte == '>' { return true }
+    match place {
+        .Cdata => false,
+        .Content => byte == '<' || byte == '&',
+        .Quoted(quote) => byte == '<' || byte == '&' || byte == quote,
+    }
 }
 
 /// Reads what follows an `&`.
@@ -433,11 +450,6 @@ priv fn digit(byte: u8, hex: bool) -> Option<u64> {
     .None
 }
 
-/// Whether XML 1.0 allows the character in a document.
-pub fn is_allowed(char: u32) -> bool {
-    char == 9 || char == 10 || char == 13 || (char >= 0x20 && char <= 0xd7ff) || (char >= 0xe000 && char <= 0xfffd) || char >= 0x1_0000
-}
-
 /// The value of `name="value"` in an XML declaration, or an empty text.
 pub fn declared(name: str, content: str) -> str {
     let mark = "$name="
@@ -466,18 +478,35 @@ priv fn first_encoding(data: [u8]) -> Option<str> {
     .Some(std.text.from_utf8_lossy(data[start + 1..end]))
 }
 
-/// Leaves out what XML does not allow in a document: control characters and broken UTF-8.
-priv fn allowed_only(data: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    for char in std.text.from_utf8_lossy(data).chars() {
-        let scalar: u32 = char
-        if scalar != 0xfffd && is_allowed(scalar) {
-            let text = ""
-            text.push_char(char)
-            for byte in std.bytes.of_str(text) { out.push(byte) }
-        }
+/// Leaves out broken UTF-8 and the characters that XML does not allow in a document. U+FFFD goes too, as in Miniflux.
+priv fn allowed_only(move data: Vec<u8>) -> Vec<u8> {
+    if !std.bytes.is_valid_utf8(data) { data = std.bytes.of_str(std.text.from_utf8_lossy(data)) }
+    let at = next_refused(data, 0, true)
+    if at == data.len() { return data }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while at < data.len() {
+        out.push_bytes(data.view_of()[from..at])
+        from = at + (if data[at] < 128 { 1u64 } else { 3u64 })
+        at = next_refused(data, from, true)
     }
-    out
+    out.push_bytes(data.view_of()[from..at])
+    out.into_vec()
+}
+
+/// The position of the next character that XML does not allow, or the end of the text, which has to be valid UTF-8. With
+/// `and_replacement`, U+FFFD counts too.
+///
+/// XML does not allow U+FFFE, U+FFFF and what is below the space, except tabs and line ends. So the character found has
+/// one byte or three.
+priv fn next_refused(text: [u8], from: u64, and_replacement: bool) -> u64 {
+    let least: u8 = if and_replacement { 0xbd } else { 0xbe }
+    for at in from..text.len() {
+        let byte = text[at]
+        if byte < 0x20 && byte != '\t' && byte != '\n' && byte != '\r' { return at }
+        if byte == 0xef && text[at + 1] == 0xbf && text[at + 2] >= least { return at }
+    }
+    text.len()
 }
 
 /// Reads the rest of the element that has just started and returns the text that is directly in it.
