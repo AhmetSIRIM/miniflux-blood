@@ -27,7 +27,7 @@ type entry struct {
 	URL         string      `json:"url"`
 	CommentsURL string      `json:"comments_url"`
 	Language    string      `json:"language"`
-	PublishedAt time.Time   `json:"published_at"`
+	PublishedAt string      `json:"published_at"`
 	Content     string      `json:"content"`
 	Author      string      `json:"author"`
 	ReadingTime int         `json:"reading_time"`
@@ -110,7 +110,7 @@ func read(address string) (*feed, error) {
 			URL:         item.URL,
 			CommentsURL: item.CommentsURL,
 			Language:    item.Language,
-			PublishedAt: item.Date.UTC(),
+			PublishedAt: item.Date.UTC().Format(time.RFC3339Nano), // unlike a time.Time, for every year
 			Content:     item.Content,
 			Author:      item.Author,
 			ReadingTime: item.ReadingTime,

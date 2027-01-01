@@ -9,10 +9,12 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"html"
 	"log"
 	"math/rand/v2"
 	"net"
@@ -30,6 +32,9 @@ import (
 
 const samples = "testdata/feeds"
 
+// patience is longer than both programs wait for a server.
+const patience = time.Minute
+
 // now stands for a date that a program took from the clock because the feed has none.
 const now = "now"
 
@@ -44,18 +49,17 @@ func main() {
 	theirs := flag.String("theirs", "", "the program built from testdata/miniflux")
 	damaged := flag.Int("damaged", 0, "how many damaged copies to make of each feed")
 	seed := flag.Uint64("seed", 1, "decides how the copies are damaged")
-	address := flag.String("listen", "127.0.0.1:18080", "where to serve the feeds; stored results contain it")
 	update := flag.Bool("update", false, "store what Miniflux reads from the samples as the expected results")
 	flag.Parse()
 	if *ours == "" || *theirs == "" {
 		log.Fatal("compare: -ours and -theirs are needed")
 	}
-	if err := run(*ours, *theirs, *address, *damaged, *seed, *update, flag.Args()); err != nil {
+	if err := run(*ours, *theirs, *damaged, *seed, *update, flag.Args()); err != nil {
 		log.Fatal("compare: ", err)
 	}
 }
 
-func run(ours, theirs, address string, damaged int, seed uint64, update bool, extra []string) error {
+func run(ours, theirs string, damaged int, seed uint64, update bool, extra []string) error {
 	sampleFiles, err := filepath.Glob(filepath.Join(samples, "*.xml"))
 	if err != nil {
 		return err
@@ -99,13 +103,11 @@ func run(ours, theirs, address string, damaged int, seed uint64, update bool, ex
 		return err
 	}
 	fmt.Printf("%d addresses, %d refused by Miniflux, %d differ\n", len(paths), refused, differences)
-	if update {
-		if err := store(theirs, "http://"+address, sampleFiles); err != nil {
-			return err
-		}
-	}
 	if differences > 0 {
 		return errors.New("the programs do not agree")
+	}
+	if update {
+		return store(theirs, "http://"+address, sampleFiles)
 	}
 	return nil
 }
@@ -147,12 +149,17 @@ func compareAll(ours, theirs, base string, paths []string) (differences, refused
 // anything else that is not a success is a broken program.
 func read(program, address string) (result, error) {
 	var output, messages bytes.Buffer
-	command := exec.Command(program, address)
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	command := exec.CommandContext(ctx, program, address)
 	command.Env = append(os.Environ(), "FETCHER_ALLOW_PRIVATE_NETWORKS=1")
 	command.Stdout, command.Stderr = &output, &messages
 	start := time.Now()
 	err := command.Run()
 	end := time.Now()
+	if ctx.Err() != nil {
+		return result{}, fmt.Errorf("%s %s: not finished after %s", program, address, patience)
+	}
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 1 {
 		message := strings.TrimSpace(messages.String())
 		if message == "" {
@@ -301,14 +308,19 @@ func store(theirs, base string, files []string) error {
 	return nil
 }
 
+// address is where the feeds are served. The stored results contain it.
+const address = "127.0.0.1:18080"
+
 const shortFeed = `<rss><channel><title>A &amp;amp; B</title><link>/home</link><item><title>One</title><link>1</link></item></channel></rss>`
 
 // answers are the addresses that routes serves besides the feeds.
 var answers = []string{
-	"/redirect", "/redirect#part", "/redirects/9", "/redirects/10", "/redirect-loop", "/redirect-nowhere", "/redirect-empty",
+	"/redirect", "/redirect#part", "/redirect-cut-off", "/redirect-too-large", "/redirect-not-gzip", "/redirect-twice", "/redirect-signed-in",
+	"/redirect-to/0", "/redirect-to/1", "/redirect-to/2", "/redirect-to/3", "/redirect-to/4", "/redirect-to/5", "/redirect-to/6",
+	"/request", "/request?a=b&c=%20d", "/request/a%2fb;c", "/gzip-name", "/gzip-list", "/gzip-tail", "/plain-as-gzip", "/redirects/9", "/redirects/10", "/redirect-loop", "/redirect-nowhere", "/redirect-empty",
 	"/short-feed#part", "/gzip", "/gzip-broken", "/gzip-bomb", "/empty", "/cut-off", "/too-large", "/largest",
 	"/status/204", "/status/304", "/status/400", "/status/401", "/status/403", "/status/404", "/status/410",
-	"/status/429", "/status/500", "/status/503", "/hang-up", "/missing-page", "/spaced/a b", "/spaced/é?q=ü x", "/spaced/a%2fb", "/spaced/%7Ea", "/%zz",
+	"/status/429", "/status/500", "/status/503", "/hang-up", "/missing-page", "/spaced/a b", "/spaced/é?q=ü", "/spaced/a%2fb", "/spaced/%7Ea", "/%zz",
 }
 
 func routes(feeds map[string][]byte) http.Handler {
@@ -318,9 +330,9 @@ func routes(feeds map[string][]byte) http.Handler {
 	send := func(content []byte) http.HandlerFunc {
 		return func(w http.ResponseWriter, _ *http.Request) { w.Write(content) }
 	}
-	zipped := func(content []byte) http.HandlerFunc {
+	encoded := func(encoding string, content []byte) http.HandlerFunc {
 		return func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Encoding", encoding)
 			w.Write(content)
 		}
 	}
@@ -361,9 +373,54 @@ func routes(feeds map[string][]byte) http.Handler {
 		w.WriteHeader(http.StatusFound)
 		w.Write([]byte(shortFeed))
 	})
-	page("/gzip", zipped(compressed([]byte(shortFeed))))
-	page("/gzip-broken", zipped(compressed([]byte(shortFeed))[:40]))
-	page("/gzip-bomb", zipped(compressed(padded(limit+1))))
+	// The target is not a word that http.Redirect would clean up.
+	goTo := func(w http.ResponseWriter, targets ...string) {
+		for _, target := range targets {
+			w.Header().Add("Location", target)
+		}
+		w.WriteHeader(http.StatusFound)
+	}
+	targets := []string{"/spaced/a b", "/spaced/a[1]", "/spaced/\xe9", "/short-feed#new", "short-feed", "//" + address + "/short-feed", "\\short-feed"}
+	page("/redirect-to/{number}", func(w http.ResponseWriter, r *http.Request) {
+		var number int
+		if _, err := fmt.Sscan(r.PathValue("number"), &number); err != nil || number >= len(targets) {
+			http.NotFound(w, r)
+			return
+		}
+		goTo(w, targets[number])
+	})
+	page("/redirect-twice", func(w http.ResponseWriter, _ *http.Request) { goTo(w, "/short-feed", "/missing-page") })
+	page("/redirect-signed-in", func(w http.ResponseWriter, _ *http.Request) { goTo(w, "http://ada:a%20b@"+address+"/request") })
+	page("/redirect-cut-off", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		goTo(w, "/request")
+	})
+	page("/redirect-too-large", func(w http.ResponseWriter, _ *http.Request) {
+		goTo(w, "/request")
+		w.Write(padded(limit + 1))
+	})
+	page("/redirect-not-gzip", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		goTo(w, "/short-feed")
+		w.Write([]byte("text"))
+	})
+	// Gives the request back as the title, so that the requests of both programs are compared as well.
+	request := func(w http.ResponseWriter, r *http.Request) {
+		title := r.Method + " " + r.RequestURI
+		for _, name := range []string{"Accept", "Accept-Encoding", "Authorization", "Connection", "Cookie", "Referer"} {
+			title += fmt.Sprintf(" %s=%q", name, r.Header.Values(name))
+		}
+		fmt.Fprintf(w, "<rss><channel><title>%s</title></channel></rss>", html.EscapeString(title))
+	}
+	page("/request", request)
+	page("/request/{rest...}", request)
+	page("/gzip-name", encoded("x-gzip", compressed([]byte(shortFeed))))
+	page("/gzip-list", encoded("gzip, identity", compressed([]byte(shortFeed))))
+	page("/gzip-tail", encoded("GZIP", append(compressed([]byte(shortFeed)), "tail"...)))
+	page("/plain-as-gzip", encoded("x-gzip", []byte(shortFeed)))
+	page("/gzip", encoded("gzip", compressed([]byte(shortFeed))))
+	page("/gzip-broken", encoded("gzip", compressed([]byte(shortFeed))[:40]))
+	page("/gzip-bomb", encoded("gzip", compressed(padded(limit+1))))
 	page("/empty", send(nil))
 	page("/cut-off", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", fmt.Sprint(len(shortFeed)+10))
