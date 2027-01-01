@@ -1,6 +1,9 @@
 // Command miniflux reads a feed with Miniflux's own code and writes it as JSON,
 // with the names and the order that miniflux_blood uses. Miniflux keeps this code
 // in internal packages, so the command is built inside a checkout of Miniflux.
+//
+// With an option of Miniflux, such as -migrate, it does what Miniflux does. With
+// "migrate-to <version>" it stops at an older version of the database.
 package main
 
 import (
@@ -9,9 +12,14 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
+	"strings"
 	"time"
+	_ "unsafe" // for go:linkname
 
+	"miniflux.app/v2/internal/cli"
 	"miniflux.app/v2/internal/config"
+	"miniflux.app/v2/internal/database"
 	"miniflux.app/v2/internal/reader/fetcher"
 	"miniflux.app/v2/internal/reader/parser"
 	"miniflux.app/v2/internal/reader/sanitizer"
@@ -49,9 +57,25 @@ type feed struct {
 	Entries     []entry `json:"entries"`
 }
 
+// schemaVersion is the version at which Miniflux stops to migrate.
+//
+//go:linkname schemaVersion miniflux.app/v2/internal/database.schemaVersion
+var schemaVersion int
+
 func main() {
+	if len(os.Args) == 2 && strings.HasPrefix(os.Args[1], "-") {
+		cli.Parse()
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "migrate-to" {
+		if err := migrateTo(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: miniflux <address of a feed>")
+		fmt.Fprintln(os.Stderr, "usage: miniflux <address of a feed> | <option of Miniflux> | migrate-to <version>")
 		os.Exit(2)
 	}
 	result, err := read(os.Args[1])
@@ -65,6 +89,24 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func migrateTo(version string) error {
+	number, err := strconv.Atoi(version)
+	if err != nil || number < 0 || number > schemaVersion {
+		return fmt.Errorf("no such version: %s", version)
+	}
+	schemaVersion = number
+	options, err := config.NewConfigParser().ParseEnvironmentVariables()
+	if err != nil {
+		return err
+	}
+	db, err := database.NewConnectionPool(options.DatabaseURL(), 1, 1, options.DatabaseConnectionLifetime())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return database.Migrate(db)
 }
 
 // read takes the same steps as Miniflux does when a user adds a feed.

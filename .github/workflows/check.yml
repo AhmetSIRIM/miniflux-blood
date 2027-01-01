@@ -47,7 +47,7 @@ jobs:
   compare:
     name: Compare with Miniflux
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,3 +62,5 @@ jobs:
       - run: blood build -o build/miniflux_blood
       - run: scripts/build-miniflux.sh "${RUNNER_TEMP}/miniflux" build/miniflux
       - run: go run ./cmd/compare -ours build/miniflux_blood -theirs build/miniflux -damaged 200 "${RUNNER_TEMP}/miniflux/internal/reader/parser/testdata/large_rss.xml"
+      - run: scripts/start-postgres.sh >> "${GITHUB_ENV}"
+      - run: go run ./cmd/compare-database -ours build/miniflux_blood -theirs build/miniflux
