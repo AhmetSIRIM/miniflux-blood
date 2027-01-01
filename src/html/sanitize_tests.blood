@@ -1,0 +1,488 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.html
+
+// The cases of the tests of Miniflux. Further down are our own.
+
+priv fn clean(text: str) -> str { clean_with(CleaningOptions {}, text) }
+
+priv fn clean_with(options: CleaningOptions, text: str) -> str {
+    let room = Room {}
+    sanitize("http://example.org/", text, mut room, options) catch { Unreadable { reason } => "refused: $reason" }
+}
+
+test "valid input" {
+    assert clean("<p>This is a <strong>text</strong> with an image: <img src=\"http://example.org/\" alt=\"Test\" loading=\"lazy\">.</p>") == "<p>This is a <strong>text</strong> with an image: <img src=\"http://example.org/\" alt=\"Test\" loading=\"lazy\">.</p>"
+}
+
+test "img sanitization" {
+    assert clean("<img src=\"https://example.org/image.png\" width=\"10\" height=\"20\">") == "<img src=\"https://example.org/image.png\" width=\"10\" height=\"20\" loading=\"lazy\">"
+    assert clean("<img src=\"https://example.org/image.png\" width=\"10px\" height=\"20px\">") == "<img src=\"https://example.org/image.png\" loading=\"lazy\">"
+    assert clean("<img src=\"https://example.org/image.png\" width=\"10px\" height=\"20\">") == "<img src=\"https://example.org/image.png\" height=\"20\" loading=\"lazy\">"
+    assert clean("<img src=\"https://example.org/image.png\" width=\"\" height=\"\">") == "<img src=\"https://example.org/image.png\" loading=\"lazy\">"
+    assert clean("<img src=\"https://example.org/image.png\" width=\"10\" height=\"20px\">") == "<img src=\"https://example.org/image.png\" width=\"10\" loading=\"lazy\">"
+    assert clean("<img src=\"https://example.org/image.png\" width=\"-10\" height=\"20\">") == "<img src=\"https://example.org/image.png\" height=\"20\" loading=\"lazy\">"
+    assert clean("<img src=\"https://example.org/image.png\" width=\"10\" height=\"-20\">") == "<img src=\"https://example.org/image.png\" width=\"10\" loading=\"lazy\">"
+    assert clean("<img src=\"data:text/plain;base64,SGVsbG8sIFdvcmxkIQ==\" alt=\"Example\">") == ""
+    assert clean("<img src=\"data:image/gif;base64,test\" alt=\"Example\">") == "<img src=\"data:image/gif;base64,test\" alt=\"Example\" loading=\"lazy\">"
+    assert clean("<img srcset=\"example-320w.jpg, example-480w.jpg 1.5x,   example-640w.jpg 2x, example-640w.jpg 640w\" src=\"example-640w.jpg\" alt=\"Example\">") == "<img srcset=\"http://example.org/example-320w.jpg, http://example.org/example-480w.jpg 1.5x, http://example.org/example-640w.jpg 2x, http://example.org/example-640w.jpg 640w\" src=\"http://example.org/example-640w.jpg\" alt=\"Example\" loading=\"lazy\">"
+    assert clean("<img srcset=\"example-320w.jpg, example-480w.jpg 1.5x,   example-640w.jpg 2x, example-640w.jpg 640w\" alt=\"Example\">") == "<img srcset=\"http://example.org/example-320w.jpg, http://example.org/example-480w.jpg 1.5x, http://example.org/example-640w.jpg 2x, http://example.org/example-640w.jpg 640w\" alt=\"Example\" loading=\"lazy\">"
+    assert clean("<img srcset=\"https://stats.wordpress.com/tracker.png 1x, /example-640w.jpg 2x\" src=\"/example-640w.jpg\" alt=\"Example\">") == "<img srcset=\"http://example.org/example-640w.jpg 2x\" src=\"http://example.org/example-640w.jpg\" alt=\"Example\" loading=\"lazy\">"
+    assert clean("<img srcset=\"javascript:alert(1) 1x, data:text/plain;base64,SGVsbG8= 2x\" alt=\"Example\">") == ""
+    assert clean("<img src=\"https://example.org/image.png\" fetchpriority=\"high\">") == "<img src=\"https://example.org/image.png\" fetchpriority=\"high\" loading=\"lazy\">"
+    assert clean("<img src=\"https://example.org/image.png\" fetchpriority=\"low\">") == "<img src=\"https://example.org/image.png\" fetchpriority=\"low\" loading=\"lazy\">"
+    assert clean("<img src=\"https://example.org/image.png\" fetchpriority=\"auto\">") == "<img src=\"https://example.org/image.png\" fetchpriority=\"auto\" loading=\"lazy\">"
+    assert clean("<img src=\"https://example.org/image.png\" fetchpriority=\"invalid\">") == "<img src=\"https://example.org/image.png\" loading=\"lazy\">"
+    assert clean("<img src=\"https://example.org/image.png\" decoding=\"sync\">") == "<img src=\"https://example.org/image.png\" decoding=\"sync\" loading=\"lazy\">"
+    assert clean("<img src=\"https://example.org/image.png\" decoding=\"async\">") == "<img src=\"https://example.org/image.png\" decoding=\"async\" loading=\"lazy\">"
+    assert clean("<img src=\"https://example.org/image.png\" decoding=\"auto\">") == "<img src=\"https://example.org/image.png\" decoding=\"auto\" loading=\"lazy\">"
+    assert clean("<img src=\"https://example.org/image.png\" decoding=\"invalid\">") == "<img src=\"https://example.org/image.png\" loading=\"lazy\">"
+}
+
+test "non img with fetch priority attribute" {
+    assert clean("<p fetchpriority=\"high\">Text</p>") == "<p>Text</p>"
+}
+
+test "non img with decoding attribute" {
+    assert clean("<p decoding=\"async\">Text</p>") == "<p>Text</p>"
+}
+
+test "medium img with srcset" {
+    assert clean("<img alt=\"Image for post\" class=\"t u v ef aj\" src=\"https://miro.medium.com/max/5460/1*aJ9JibWDqO81qMfNtqgqrw.jpeg\" srcset=\"https://miro.medium.com/max/552/1*aJ9JibWDqO81qMfNtqgqrw.jpeg 276w, https://miro.medium.com/max/1000/1*aJ9JibWDqO81qMfNtqgqrw.jpeg 500w\" sizes=\"500px\" width=\"2730\" height=\"3407\">") == "<img alt=\"Image for post\" src=\"https://miro.medium.com/max/5460/1*aJ9JibWDqO81qMfNtqgqrw.jpeg\" srcset=\"https://miro.medium.com/max/552/1*aJ9JibWDqO81qMfNtqgqrw.jpeg 276w, https://miro.medium.com/max/1000/1*aJ9JibWDqO81qMfNtqgqrw.jpeg 500w\" sizes=\"500px\" width=\"2730\" height=\"3407\" loading=\"lazy\">"
+}
+
+test "self closing tags" {
+    assert clean("<p>Line<br>Break</p>") == "<p>Line<br>Break</p>"
+    assert clean("<p>Before</p><hr><p>After</p>") == "<p>Before</p><hr><p>After</p>"
+    assert clean("<p>Image <img src=\"http://example.org/image.png\" alt=\"Test\"></p>") == "<p>Image <img src=\"http://example.org/image.png\" alt=\"Test\" loading=\"lazy\"></p>"
+    assert clean("<picture><source src=\"http://example.org/video.mp4\" type=\"video/mp4\"></picture>") == "<picture><source src=\"http://example.org/video.mp4\" type=\"video/mp4\"></picture>"
+    assert clean("<p>soft<wbr>break</p>") == "<p>soft<wbr>break</p>"
+}
+
+test "table" {
+    assert clean("<table><tr><th>A</th><th colspan=\"2\">B</th></tr><tr><td>C</td><td>D</td><td>E</td></tr></table>") == "<table><tr><th>A</th><th colspan=\"2\">B</th></tr><tr><td>C</td><td>D</td><td>E</td></tr></table>"
+}
+
+test "relative url" {
+    assert clean("This <a href=\"/test.html\">link is relative</a> and this image: <img src=\"../folder/image.png\">") == "This <a href=\"http://example.org/test.html\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">link is relative</a> and this image: <img src=\"http://example.org/folder/image.png\" loading=\"lazy\">"
+}
+
+test "protocol relative url" {
+    assert clean("This <a href=\"//static.example.org/index.html\">link is relative</a>.") == "This <a href=\"https://static.example.org/index.html\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">link is relative</a>."
+}
+
+test "invalid tag" {
+    assert clean("<p>My invalid <z>tag</z>.</p>") == "<p>My invalid tag.</p>"
+}
+
+test "source sanitization" {
+    assert clean("<picture><source media=\"(min-width: 800px)\" srcset=\"elva-800w.jpg\"></picture>") == "<picture><source media=\"(min-width: 800px)\" srcset=\"http://example.org/elva-800w.jpg\"></picture>"
+    assert clean("<picture><source src=\"video.mp4\" type=\"video/mp4\"></picture>") == "<picture><source src=\"http://example.org/video.mp4\" type=\"video/mp4\"></picture>"
+    assert clean("<picture><source srcset=\"https://stats.wordpress.com/tracker.png 1x, /elva-800w.jpg 2x\"></picture>") == "<picture><source srcset=\"http://example.org/elva-800w.jpg 2x\"></picture>"
+    assert clean("<picture><source srcset=\"javascript:alert(1) 1x, data:text/plain;base64,SGVsbG8= 2x\"></picture>") == "<picture></picture>"
+}
+
+test "video tag" {
+    assert clean("<p>My valid <video src=\"videofile.webm\" autoplay poster=\"posterimage.jpg\">fallback</video>.</p>") == "<p>My valid <video src=\"http://example.org/videofile.webm\" poster=\"http://example.org/posterimage.jpg\" controls>fallback</video>.</p>"
+}
+
+test "audio and source tag" {
+    assert clean("<p>My music <audio controls=\"controls\"><source src=\"foo.wav\" type=\"audio/wav\"></audio>.</p>") == "<p>My music <audio controls><source src=\"http://example.org/foo.wav\" type=\"audio/wav\"></audio>.</p>"
+}
+
+test "unknown tag" {
+    assert clean("<p>My invalid <unknown>tag</unknown>.</p>") == "<p>My invalid tag.</p>"
+}
+
+test "invalid nested tag" {
+    assert clean("<p>My invalid <z>tag with some <em>valid</em> tag</z>.</p>") == "<p>My invalid tag with some <em>valid</em> tag.</p>"
+}
+
+test "invalid iframe" {
+    assert clean("<iframe src=\"http://example.org/\"></iframe>") == ""
+}
+
+test "blocked iframe with child elements" {
+    assert clean("<iframe src=\"http://example.org/\"><p>test</p></iframe>") == ""
+}
+
+test "same domain iframe" {
+    assert clean("<iframe src=\"http://example.com/test\"></iframe>") == ""
+}
+
+test "invidious iframe" {
+    assert clean("<iframe src=\"https://yewtu.be/watch?v=video_id\"></iframe>") == "<iframe src=\"https://yewtu.be/watch?v=video_id\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+}
+
+test "invidious iframe with port" {
+    assert clean_with(CleaningOptions { invidious_host: "invidious.example.com:3000" }, "<iframe src=\"https://invidious.example.com:3000/embed/1234\"></iframe>") == "<iframe src=\"https://invidious.example.com:3000/embed/1234\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+}
+
+test "iframe allow list" {
+    for host in [
+        "bandcamp.com", "cdn.embedly.com", "dailymotion.com", "framatube.org", "open.spotify.com", "player.bilibili.com",
+        "player.twitch.tv", "player.vimeo.com", "soundcloud.com", "vk.com", "w.soundcloud.com", "youtube-nocookie.com", "youtube.com",
+    ] { assert clean("<iframe src=\"https://$host/video/test\"></iframe>").starts_with("<iframe src=") }
+}
+
+test "iframe rejects non web schemes" {
+    for address in [
+        "javascript://youtube.com/%0Aalert(document.domain)", "JAVASCRIPT://youtube.com/%0Aalert(document.domain)",
+        "data://youtube.com/text/html,<script>alert(1)</script>", "vbscript://youtube.com/alert(1)", "ftp://youtube.com/embed/test",
+    ] { assert clean("<iframe src=\"$address\"></iframe>") == "" }
+}
+
+test "custom youtube embed url" {
+    assert clean_with(CleaningOptions { youtube_embed_address: "https://www.invidious.custom/embed/" }, "<iframe src=\"https://www.invidious.custom/embed/1234\"></iframe>") == "<iframe src=\"https://www.invidious.custom/embed/1234\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+}
+
+test "iframe with child elements" {
+    assert clean("<iframe src=\"https://www.youtube.com/\"><p>test</p></iframe>") == "<iframe src=\"https://www.youtube.com/\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\" referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
+}
+
+test "iframe with referrer policy" {
+    assert clean("<iframe src=\"https://www.youtube.com/embed/test123\" referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>") == "<iframe src=\"https://www.youtube-nocookie.com/embed/test123\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\" referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
+}
+
+test "link with target" {
+    assert clean("<p>This link is <a href=\"http://example.org/index.html\">an anchor</a></p>") == "<p>This link is <a href=\"http://example.org/index.html\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">an anchor</a></p>"
+}
+
+test "link with no target" {
+    assert clean_with(CleaningOptions { opens_new_tab: false }, "<p>This link is <a href=\"http://example.org/index.html\">an anchor</a></p>") == "<p>This link is <a href=\"http://example.org/index.html\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\">an anchor</a></p>"
+}
+
+test "anchor link" {
+    assert clean("<p>This link is <a href=\"#some-anchor\">an anchor</a></p>") == "<p>This link is <a href=\"#some-anchor\">an anchor</a></p>"
+}
+
+test "invalid url scheme" {
+    assert clean("<p>This link is <a src=\"file:///etc/passwd\">not valid</a></p>") == "<p>This link is not valid</p>"
+}
+
+test "uri schemes" {
+    assert clean("<p>This link is <a href=\"apt:some-package?channel=test\">valid</a></p>") == "<p>This link is <a href=\"apt:some-package?channel=test\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W\">valid</a></p>") == "<p>This link is <a href=\"bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"callto:12345679\">valid</a></p>") == "<p>This link is <a href=\"callto:12345679\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"feed://example.com/rss.xml\">valid</a></p>") == "<p>This link is <a href=\"feed://example.com/rss.xml\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"feed:https://example.com/rss.xml\">valid</a></p>") == "<p>This link is <a href=\"feed:https://example.com/rss.xml\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"geo:13.4125,103.8667\">valid</a></p>") == "<p>This link is <a href=\"geo:13.4125,103.8667\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"itms://itunes.com/apps/my-app-name\">valid</a></p>") == "<p>This link is <a href=\"itms://itunes.com/apps/my-app-name\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"itms-apps://itunes.com/apps/my-app-name\">valid</a></p>") == "<p>This link is <a href=\"itms-apps://itunes.com/apps/my-app-name\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"magnet:?xt.1=urn:sha1:YNCKHTQCWBTRNJIV4WNAE52SJUQCZO5C&amp;xt.2=urn:sha1:TXGCZQTH26NL6OUQAJJPFALHG2LTGBC7\">valid</a></p>") == "<p>This link is <a href=\"magnet:?xt.1=urn:sha1:YNCKHTQCWBTRNJIV4WNAE52SJUQCZO5C&amp;xt.2=urn:sha1:TXGCZQTH26NL6OUQAJJPFALHG2LTGBC7\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"mailto:jsmith@example.com?subject=A%20Test&amp;body=My%20idea%20is%3A%20%0A\">valid</a></p>") == "<p>This link is <a href=\"mailto:jsmith@example.com?subject=A%20Test&amp;body=My%20idea%20is%3A%20%0A\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"nano:nano_3wm37qz19zhei7nzscjcopbrbnnachs4p1gnwo5oroi3qonw6inwgoeuufdp?amount=1000\">valid</a></p>") == "<p>This link is <a href=\"nano:nano_3wm37qz19zhei7nzscjcopbrbnnachs4p1gnwo5oroi3qonw6inwgoeuufdp?amount=1000\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"news://news.server.example/*\">valid</a></p>") == "<p>This link is <a href=\"news://news.server.example/*\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"news:example.group.this\">valid</a></p>") == "<p>This link is <a href=\"news:example.group.this\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"nntp://news.server.example/example.group.this\">valid</a></p>") == "<p>This link is <a href=\"nntp://news.server.example/example.group.this\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"rtmp://mycompany.com/vod/mp4:mycoolvideo.mov\">valid</a></p>") == "<p>This link is <a href=\"rtmp://mycompany.com/vod/mp4:mycoolvideo.mov\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"sip:+1-212-555-1212:1234@gateway.com;user=phone\">valid</a></p>") == "<p>This link is <a href=\"sip:+1-212-555-1212:1234@gateway.com;user=phone\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"sips:alice@atlanta.com?subject=project%20x&amp;priority=urgent\">valid</a></p>") == "<p>This link is <a href=\"sips:alice@atlanta.com?subject=project%20x&amp;priority=urgent\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"skype:echo123?call\">valid</a></p>") == "<p>This link is <a href=\"skype:echo123?call\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"spotify:track:2jCnn1QPQ3E8ExtLe6INsx\">valid</a></p>") == "<p>This link is <a href=\"spotify:track:2jCnn1QPQ3E8ExtLe6INsx\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"steam://settings/account\">valid</a></p>") == "<p>This link is <a href=\"steam://settings/account\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"svn://example.org\">valid</a></p>") == "<p>This link is <a href=\"svn://example.org\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"svn+ssh://example.org\">valid</a></p>") == "<p>This link is <a href=\"svn+ssh://example.org\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"tel:+1-201-555-0123\">valid</a></p>") == "<p>This link is <a href=\"tel:+1-201-555-0123\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"webcal://example.com/calendar.ics\">valid</a></p>") == "<p>This link is <a href=\"webcal://example.com/calendar.ics\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+    assert clean("<p>This link is <a href=\"xmpp:user@host?subscribe&amp;type=subscribed\">valid</a></p>") == "<p>This link is <a href=\"xmpp:user@host?subscribe&amp;type=subscribed\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">valid</a></p>"
+}
+
+test "blacklisted link" {
+    assert clean("<p>This image is not valid <img src=\"https://stats.wordpress.com/some-tracker\"></p>") == "<p>This image is not valid </p>"
+}
+
+test "link with trackers" {
+    assert clean("<p>This link has trackers <a href=\"https://example.com/page?utm_source=newsletter\">Test</a></p>") == "<p>This link has trackers <a href=\"https://example.com/page\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">Test</a></p>"
+}
+
+test "image src with trackers" {
+    assert clean("<p>This image has trackers <img src=\"https://example.org/?id=123&utm_source=newsletter&utm_medium=email&fbclid=abc123\"></p>") == "<p>This image has trackers <img src=\"https://example.org/?id=123\" loading=\"lazy\"></p>"
+}
+
+test "1x1 pixel tracker" {
+    assert clean("<p><img src=\"https://tracker1.example.org/\" height=\"1\" width=\"1\"> and <img src=\"https://tracker2.example.org/\" height=\"1\" width=\"1\"/></p>") == "<p> and </p>"
+}
+
+test "0x0 pixel tracker" {
+    assert clean("<p><img src=\"https://tracker1.example.org/\" height=\"0\" width=\"0\"> and <img src=\"https://tracker2.example.org/\" height=\"0\" width=\"0\"/></p>") == "<p> and </p>"
+}
+
+test "xml entities" {
+    assert clean("<pre>echo \"test\" &gt; /etc/hosts</pre>") == "<pre>echo &#34;test&#34; &gt; /etc/hosts</pre>"
+}
+
+test "escaped attributes" {
+    assert clean("<td rowspan=\"<b>injection</b>\">text</td>") == "text"
+}
+
+test "replace youtube url" {
+    assert clean("<iframe src=\"http://www.youtube.com/embed/test123?version=3&#038;rel=1&#038;fs=1&#038;autohide=2&#038;showsearch=0&#038;showinfo=1&#038;iv_load_policy=1&#038;wmode=transparent\"></iframe>") == "<iframe src=\"https://www.youtube-nocookie.com/embed/test123?version=3&amp;rel=1&amp;fs=1&amp;autohide=2&amp;showsearch=0&amp;showinfo=1&amp;iv_load_policy=1&amp;wmode=transparent\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\" referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
+}
+
+test "replace secure youtube url" {
+    assert clean("<iframe src=\"https://www.youtube.com/embed/test123\"></iframe>") == "<iframe src=\"https://www.youtube-nocookie.com/embed/test123\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\" referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
+}
+
+test "replace secure youtube url with parameters" {
+    assert clean("<iframe src=\"https://www.youtube.com/embed/test123?rel=0&amp;controls=0\"></iframe>") == "<iframe src=\"https://www.youtube-nocookie.com/embed/test123?rel=0&amp;controls=0\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\" referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
+}
+
+test "replace youtube url already replaced" {
+    assert clean("<iframe src=\"https://www.youtube-nocookie.com/embed/test123?rel=0&amp;controls=0\" sandbox=\"allow-scripts allow-same-origin\"></iframe>") == "<iframe src=\"https://www.youtube-nocookie.com/embed/test123?rel=0&amp;controls=0\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\" referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
+}
+
+test "replace protocol relative youtube url" {
+    assert clean("<iframe src=\"//www.youtube.com/embed/Bf2W84jrGqs\" width=\"560\" height=\"314\" allowfullscreen=\"allowfullscreen\"></iframe>") == "<iframe src=\"https://www.youtube-nocookie.com/embed/Bf2W84jrGqs\" width=\"560\" height=\"314\" allowfullscreen=\"allowfullscreen\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\" referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
+}
+
+test "replace youtube url with custom url" {
+    assert clean_with(CleaningOptions { youtube_embed_address: "https://invidious.custom/embed/" }, "<iframe src=\"https://www.youtube.com/embed/test123?version=3&#038;rel=1&#038;fs=1&#038;autohide=2&#038;showsearch=0&#038;showinfo=1&#038;iv_load_policy=1&#038;wmode=transparent\"></iframe>") == "<iframe src=\"https://invidious.custom/embed/test123?version=3&amp;rel=1&amp;fs=1&amp;autohide=2&amp;showsearch=0&amp;showinfo=1&amp;iv_load_policy=1&amp;wmode=transparent\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\" referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
+}
+
+test "vimeo iframe rewrite" {
+    assert clean("<iframe src=\"https://player.vimeo.com/video/123456#chapter\"></iframe>") == "<iframe src=\"https://player.vimeo.com/video/123456?dnt=1#chapter\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+    assert clean("<iframe src=\"https://player.vimeo.com/video/123456?title=0&amp;byline=0#chapter\"></iframe>") == "<iframe src=\"https://player.vimeo.com/video/123456?title=0&amp;byline=0&amp;dnt=1#chapter\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+    assert clean("<iframe src=\"https://player.vimeo.com/video/123456?dnt=0&amp;title=0#chapter\"></iframe>") == "<iframe src=\"https://player.vimeo.com/video/123456?title=0&amp;dnt=1#chapter\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+    assert clean("<iframe src=\"https://player.vimeo.com/video/123456?title=0&amp;dnt=1\"></iframe>") == "<iframe src=\"https://player.vimeo.com/video/123456?title=0&amp;dnt=1\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+    assert clean("<iframe src=\"https://player.vimeo.com/video/123456?dnt=1&amp;dnt=0&amp;title=0\"></iframe>") == "<iframe src=\"https://player.vimeo.com/video/123456?title=0&amp;dnt=1\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+    assert clean("<iframe src=\"https://player.vimeo.com/video/123456?title=0&amp;byline=0\"></iframe>") == "<iframe src=\"https://player.vimeo.com/video/123456?title=0&amp;byline=0&amp;dnt=1\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+    assert clean("<iframe src=\"https://player.vimeo.com/video/123456\"></iframe>") == "<iframe src=\"https://player.vimeo.com/video/123456?dnt=1\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+    assert clean("<iframe src=\"https://player.vimeo.com/video/123456?title=0;byline=0#chapter\"></iframe>") == "<iframe src=\"https://player.vimeo.com/video/123456?title=0;byline=0&amp;dnt=1#chapter\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+    assert clean("<iframe src=\"https://player.vimeo.com/video/123456?dnt=0&amp;x=%zz\"></iframe>") == "<iframe src=\"https://player.vimeo.com/video/123456?x=%zz&amp;dnt=1\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+    assert clean("<iframe src=\"https://player.vimeo.com/video/123456?autoplay&amp;muted\"></iframe>") == "<iframe src=\"https://player.vimeo.com/video/123456?autoplay&amp;muted&amp;dnt=1\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+    assert clean("<iframe src=\"https://player.vimeo.com/video/123456?h=abc,d:e&amp;dnt=0\"></iframe>") == "<iframe src=\"https://player.vimeo.com/video/123456?h=abc,d:e&amp;dnt=1\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"></iframe>"
+}
+
+test "replace no script" {
+    assert clean("<p>Before paragraph.</p><noscript>Inside <code>noscript</code> tag with an image: <img src=\"http://example.org/\" alt=\"Test\" loading=\"lazy\"></noscript><p>After paragraph.</p>") == "<p>Before paragraph.</p><p>After paragraph.</p>"
+}
+
+test "replace script" {
+    assert clean("<p>Before paragraph.</p><script type=\"text/javascript\">alert(\"1\");</script><p>After paragraph.</p>") == "<p>Before paragraph.</p><p>After paragraph.</p>"
+}
+
+test "replace style" {
+    assert clean("<p>Before paragraph.</p><style>body { background-color: #ff0000; }</style><p>After paragraph.</p>") == "<p>Before paragraph.</p><p>After paragraph.</p>"
+}
+
+test "hidden paragraph" {
+    assert clean("<p>Before paragraph.</p><p hidden>This should <em>not</em> appear in the <strong>output</strong></p><p>After paragraph.</p>") == "<p>Before paragraph.</p><p>After paragraph.</p>"
+}
+
+test "attributes are stripped" {
+    assert clean("<p style=\"color: red;\">Some text.<hr style=\"color: blue\"/>Test.</p>") == "<p>Some text.</p><hr>Test.<p></p>"
+}
+
+test "math ml" {
+    assert clean("<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><msup><mi>x</mi><mn>2</mn></msup></math>") == "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><msup><mi>x</mi><mn>2</mn></msup></math>"
+}
+
+test "a wrong MathML namespace is corrected" {
+    assert clean("<math xmlns=\"http://example.org\"><msup><mi>x</mi><mn>2</mn></msup></math>") == "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><msup><mi>x</mi><mn>2</mn></msup></math>"
+}
+
+test "blocked resources substrings" {
+    assert clean("<p>Before paragraph.</p><img src=\"http://stats.wordpress.com/something.php\" alt=\"Blocked Resource\"><p>After paragraph.</p>") == "<p>Before paragraph.</p><p>After paragraph.</p>"
+    assert clean("<p>Before paragraph.</p><img src=\"http://twitter.com/share?text=This+is+google+a+search+engine&url=https%3A%2F%2Fwww.google.com\" alt=\"Blocked Resource\"><p>After paragraph.</p>") == "<p>Before paragraph.</p><p>After paragraph.</p>"
+    assert clean("<p>Before paragraph.</p><img src=\"http://www.facebook.com/sharer.php?u=https%3A%2F%2Fwww.google.com%[title]=This+Is%2C+Google+a+search+engine\" alt=\"Blocked Resource\"><p>After paragraph.</p>") == "<p>Before paragraph.</p><p>After paragraph.</p>"
+}
+
+test "attr lower case" {
+    assert clean("<a HrEF=\"http://example.com\" HIddEN>test</a>") == ""
+    assert clean("<a HrEF=\"http://example.com\">test</a>") == "<a href=\"http://example.com\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">test</a>"
+}
+
+test "deeply nested page" {
+    assert clean("${"<div>".repeat(510)}test${"</div>".repeat(510)}") == "test"
+    assert clean("${"<div>".repeat(511)}test${"</div>".repeat(511)}") == "refused: more than 512 elements are open"
+}
+
+test "code and pre language class" {
+    assert clean("<pre><code class=\"language-rust\">fn main() {}</code></pre>") == "<pre><code class=\"language-rust\">fn main() {}</code></pre>"
+    assert clean("<pre class=\"language-go\">package main</pre>") == "<pre class=\"language-go\">package main</pre>"
+    assert clean("<code class=\"language-c++\">int main() {}</code>") == "<code class=\"language-c++\">int main() {}</code>"
+    assert clean("<code class=\"hljs\">fn main() {}</code>") == "<code>fn main() {}</code>"
+    assert clean("<pre class=\"hljs language-python line-numbers\">print(\"hi\")</pre>") == "<pre class=\"language-python\">print(&#34;hi&#34;)</pre>"
+    assert clean("<code class=\"language- language-rust! Language-go\">fn main() {}</code>") == "<code>fn main() {}</code>"
+    assert clean("<p class=\"language-rust\">text</p>") == "<p>text</p>"
+}
+
+test "has valid uri scheme" {
+    for address in [
+        "http://example.org/article", "https://example.org/article", "mailto:author@example.org", "magnet:?xt=urn:btih:abc",
+        "tel:+15551234567", "ftp://example.org/file", "feed:https://example.org/", "webcal://example.org/cal",
+        "HTTPS://example.org", "MailTo:author@host", "SVN+SSH://example.org",
+    ] { assert has_valid_scheme(address) }
+    for address in [
+        "javascript:alert(1)", "data:text/html,<script>alert(1)</script>", "vbscript:msgbox(1)", "file:///etc/passwd", "",
+        "example.org", "/relative/path", "//evil.example.org/path", "JavaScript:alert(1)", "VBScript:msgbox(1)",
+    ] { assert !has_valid_scheme(address) }
+}
+
+// Our own cases.
+
+test "no spelling of an address runs code" {
+    for address in [
+        "javascript:run()", " javascript:run()", "java&#9;script:run()", "java&NewLine;script:run()", "&#1;javascript:run()",
+        "&#x6a&#x61vascript:run()", "javascript&colon;run()", "JAVASCRIPT:run()", "vbscript:run()", "data:text/html,<script>run()</script>",
+        "data:image/png,x", "view-source:javascript:run()", "java\0script:run()",
+    ] { assert clean("<a href=\"$address\">x</a>") == "x" }
+    assert clean("<video poster='javascript:run()' src='data:video/mp4,x'></video>") == "<video controls></video>"
+    assert clean("<img src='data:text/html,x'>") == ""
+}
+
+test "broken markup hides nothing" {
+    assert clean("<noscript><p title=\"</noscript><img src=x onerror=run()>\">") == "<img src=\"http://example.org/x\" loading=\"lazy\">&#34;&gt;"
+    assert clean("<svg><title><style></title><img src=x onerror=run()>") == ""
+    assert clean("<svg><style><img src=x onerror=run()></style>") == "<img src=\"http://example.org/x\" loading=\"lazy\">"
+    assert clean("<!--><img src=x onerror=run()>-->") == "<img src=\"http://example.org/x\" loading=\"lazy\">--&gt;"
+    assert clean("<script><!--<script></script>--></script><b>x</b>") == "<b>x</b>"
+    assert clean("<title>&lt;/title&gt;<script></title>x") == "&lt;/title&gt;&lt;script&gt;x"
+    assert clean("<textarea><script>run()</textarea>") == "&lt;script&gt;run()"
+    assert clean("<math><annotation-xml encoding='text/html'><style><img src=x></style></annotation-xml></math>")
+        == "<math><annotation-xml></annotation-xml></math>"
+    assert clean("<plaintext></plaintext><script>") == "&lt;/plaintext&gt;&lt;script&gt;&lt;/body&gt;"
+}
+
+test "elements end where a browser ends them" {
+    assert clean("<b>1<i>2</b>3</i>") == "<b>1<i>2</i></b><i>3</i>"
+    assert clean("<table>lost<tr><td>cell</table>") == "lost<table><tr><td>cell</td></tr></table>"
+    assert clean("<p>1<p>2") == "<p>1</p><p>2</p>"
+    assert clean("<a href='#1'>1<a href='#2'>2") == "<a href=\"#1\">1</a><a href=\"#2\">2</a>"
+    assert clean("</body></html>after") == "after"
+    assert clean("a\0b&#0;\r\nc&#13;") == "ab\u{fffd}\nc&#13;"
+}
+
+test "a table takes out what does not belong in it" {
+    assert clean("<table>1<p>2<tr><b>3<td>4</table>5") == "1<p>2</p><b>3</b><table><tr><td>4</td></tr></table><b>5</b>"
+    assert clean("<table><td>1<caption>2<th>3") == "<table><tr><td>1</td></tr><caption>23</caption></table>"
+    assert clean("<table><a href=#1>1<table><a href=#2>2") == "<a href=\"#1\">1</a><table></table><a href=\"#2\">2</a><table></table>"
+    assert clean("<table><colgroup><col><img src=x><tr><td>1") == "<img src=\"http://example.org/x\" loading=\"lazy\"><table><tr><td>1</td></tr></table>"
+    assert clean("<table><td><table>1</table>2</table>3") == "<table><tr><td>1<table></table>2</td></tr></table>3"
+    assert clean("<table><input type=hidden><select><td>1") == "<table><tr><td>1</td></tr></table>"
+}
+
+test "a wrong end tag moves the elements that it crosses" {
+    assert clean("<a href=#1>1<div>2</a>3</div>4") == "<a href=\"#1\">1</a><a href=\"#1\">2</a>34"
+    assert clean("<b>1<p>2<i>3</b>4</i>5</p>6") == "<b>1</b><p><b>2<i>3</i></b><i>4</i>5</p>6"
+    assert clean("<b><i><u>1</b>2</u>3</i>4") == "<b><i><u>1</u></i></b><i><u>2</u>3</i>4"
+    assert clean("<em><em><em><em><p>1</em>2") == "<em><em><em><em></em><p><em>1</em>2</p></em></em></em>"
+    assert clean("<b><b><b><b>1<p>2") == "<b><b><b><b>1<p>2</p></b></b></b></b>"
+    assert clean("<ul><li><b>1<li>2</b></ul>3") == "<ul><li><b>1</b></li><li><b>2</b></li></ul>3"
+    assert clean("<p><em>1<h1>2</p>3</em></h1>4") == "<p><em>1</em></p><h1><em>2<p></p>3</em></h1>4"
+}
+
+test "the other kinds of elements have rules of their own" {
+    assert clean("<svg><p>1</svg>2") == "<p>12</p>"
+    assert clean("<math><mi>1<p>2</mi>3</math>4") == "<math><mi>1<p>234</p></mi></math>"
+    assert clean("<svg><desc><table><tr><td>1</svg>2") == "<table><tr><td>12</td></tr></table>"
+    assert clean("<math><mfrac><mn>1</mn><b>2</b></mfrac></math>3") == "<math><mfrac><mn>1</mn></mfrac></math><b>2</b>3"
+    assert clean("<svg><![CDATA[<b>1]]></svg><![CDATA[<b>2]]>") == "&lt;b&gt;12]]&gt;"
+    assert clean("<math><annotation-xml encoding=text/html><p>1</annotation-xml>2") == "<math><annotation-xml><p>12</p></annotation-xml></math>"
+}
+
+test "forms, lists and ruby end by themselves" {
+    assert clean("<select><option>1<option>2<select>3") == "123"
+    assert clean("<form>1<form>2</form>3") == "123"
+    assert clean("<ruby>1<rt>2<rp>3<rtc>4<rt>5</ruby>6") == "<ruby>1<rt>2</rt><rp>3</rp><rtc>4<rt>5</rt></rtc></ruby>6"
+    assert clean("<dl><dt>1<dd>2<dt>3</dl>4") == "<dl><dt>1</dt><dd>2</dd><dt>3</dt></dl>4"
+    assert clean("<h1>1<h2>2</h1>3") == "<h1>1</h1><h2>2</h2>3"
+    assert clean("<template><td>1</template>2<td>3") == "<td>1</td>23"
+}
+
+test "a frameset can replace what came before" {
+    assert clean("1<frameset>2") == "12"
+    assert clean("<p></p><frameset>1") == "<p></p>1"
+    assert clean("<svg><html><desc><table></table><frameset>1</frameset>2") == "<table></table>"
+    assert clean("<svg><head><desc><table></table>1") == "<table></table>1"
+}
+
+test "the base can be missing or broken" {
+    let room = Room {}
+    assert sanitize("", "<a href='/x'>1</a><a href='http://x.example/?utm_a=1'>2</a>", mut room)?
+        == "1<a href=\"http://x.example/\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">2</a>"
+    assert sanitize("http://[", "<a href='/x'>1</a><a href='http://x.example/?utm_a=1'>2</a>", mut room)?
+        == "1<a href=\"http://x.example/?utm_a=1\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">2</a>"
+}
+
+test "only what is written counts towards the limit on the content" {
+    let text = "<a href=\"http://x.example/\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">1</a>"
+    let room = Room { left: text.len() }
+    assert sanitize("", "<font><a href=http://x.example/>1</a></font><img srcset='${std.text.repeat("http://x.com/share, http://x.example/, ", 20)}' src=http://x.com/share>", mut room)? == text
+    assert room.left == 0
+}
+
+test "a value that is too long only matters in an element that stays" {
+    let room = Room { left: 60 }
+    let title = std.text.repeat("&", 12)
+    assert sanitize("", "<a title='$title'>1</a>", mut room)? == "1"
+    assert room.left == 59
+    assert (try sanitize("", "<abbr title='$title'>1</abbr>", mut room)) is .Err(_)
+    assert room.left == 0
+}
+
+test "the content has a limit on its addresses" {
+    let room = Room { addresses_left: 40 }
+    assert sanitize("", "1<img srcset='http://x.com/share, http://x.com/share'>", mut room)? == "1"
+    assert room.addresses_left == 4
+    assert (try sanitize("", "<a href=http://x.example/>1</a>", mut room)) is .Err(_)
+    assert room.addresses_left == 0
+}
+
+test "the tree of an entry has a limit on its nodes" {
+    let room = Room {}
+    let text = std.text.repeat("<hr>", MAX_NODES_OF_ENTRY)
+    assert sanitize("", text, mut room)? == text
+    assert room.nodes_left == MAX_NODES_OF_FEED - MAX_NODES_OF_ENTRY
+    assert (try sanitize("", "$text<hr>", mut room)) is .Err(_)
+}
+
+test "the trees of a feed have a limit on their nodes" {
+    let room = Room { nodes_left: 5 }
+    assert sanitize("", "<b>1</b>2", mut room)? == "<b>1</b>2"
+    assert room.nodes_left == 2
+    assert (try sanitize("", "<b>1</b>2", mut room)) is .Err(_)
+    assert room.nodes_left == 0
+}
+
+test "a very long address of a page is not used" {
+    let room = Room {}
+    let base = "http://site.example/${std.text.repeat("a", 8 * 1024 - 20)}"
+    assert sanitize(base, "<img src=x>", mut room)? == "<img src=\"http://site.example/x\" loading=\"lazy\">"
+    assert sanitize("${base}a", "<img src=x>1", mut room)? == "1"
+}
+
+test "the cleaned content has a limit on its size" {
+    let text = std.text.repeat("Some words. ", 1_000)
+    let room = Room { left: 12_005 }
+    assert sanitize("", text, mut room)? == text
+    assert room.left == 5
+    assert (try sanitize("", "words", mut room)) == .Ok("words")
+    assert (try sanitize("", "w", mut room)) is .Err(_)
+}
+
+test "damaged HTML never gets harmful or crashes the program" (seed: u64, mut t: std.Tape) {
+    let pieces = [
+        "<", ">", "</", "/>", "<!--", "-->", "\"", "'", "=", " ", "x", "\0", "&#", "&lt;", "<b>", "</b>", "<p>", "</p>", "<table>", "<tr>", "<td>",
+        "</table>", "<svg>", "</svg>", "<math>", "<mtext>", "<title>", "</title>", "<style>", "</style>", "<script>run()", "</script>",
+        "<template>", "</template>", "<select>", "<frameset>", "<form>", "<a href=\"javascript:run()\" onclick=run()>", "</a>",
+        "<img src=x onerror=run()>", "<noscript>", "<textarea>", "<![CDATA[", "]]>", "<annotation-xml encoding=text/html>", "<desc>",
+    ]
+    let input = ""
+    for _ in 0..t.pick(60) { input.push(pieces[t.pick(pieces.len())]) }
+    let out = clean(input)
+    for harm in ["<script", "<style", "<svg", "<template", "<noscript", "<textarea", "<form", "href=\"javascript", "\0"] { assert !out.contains(harm) }
+    let tokens = Tokens.new(out)
+    let kind = tokens.next()
+    while kind != .End {
+        assert kind is .Text | .StartTag | .EndTag
+        if kind == .StartTag {
+            assert is_allowed_element(tokens.tag_name())
+            for attribute in tokens.tag_attributes() { assert !attribute.name.starts_with("on") }
+        }
+        kind = tokens.next()
+    }
+}

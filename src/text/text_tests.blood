@@ -3,6 +3,7 @@ namespace miniflux_blood.text
 test "spaces outside of ASCII count as spaces" {
     assert trim("\u{a0}\u{3000} a\u{a0}b \u{2003}\n") == "a\u{a0}b"
     assert trim("\u{a0}\u{85}") == ""
+    assert words("\u{2003}a\u{a0}b  c\n") == ["a", "b", "c"]
     assert is_space("\u{a0}") && is_space(" ") && !is_space("a") && !is_space("") && !is_space("  ")
 }
 

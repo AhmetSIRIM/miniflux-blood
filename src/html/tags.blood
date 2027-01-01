@@ -1,0 +1,178 @@
+// SPDX-FileCopyrightText: Copyright 2011 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.html
+
+/// The elements that have rules of their own in the algorithm that reads HTML.
+@derive(Copy, Eq, Show)
+priv enum Tag {
+    A, Address, AnnotationXml, Applet, Area, Article, Aside, B, Base, Basefont, Bgsound, Big, Blockquote, Body, Br,
+    Button, Caption, Center, Code, Col, Colgroup, Dd, Desc, Details, Dialog, Dir, Div, Dl, Dt, Em, Embed, Fieldset,
+    Figcaption, Figure, Font, Footer, Form, Frame, Frameset, H1, H2, H3, H4, H5, H6, Head, Header, Hgroup, Hr,
+    Html, I, Iframe, Image, Img, Input, Keygen, Li, Link, Listing, Main, Malignmark, Marquee, Math, Menu, Meta,
+    Mglyph, Mi, Mn, Mo, Ms, Mtext, Nav, Nobr, Noembed, Noframes, Noscript, Object, Ol, Optgroup, Option, P, Param,
+    Plaintext, Pre, Rb, Rp, Rt, Rtc, Ruby, S, Script, Search, Section, Select, Small, Source, Span, Strike, Strong,
+    Style, Sub, Summary, Sup, Svg, Table, Tbody, Td, Template, Textarea, Tfoot, Th, Thead, Title, Tr, Track, Tt, U,
+    Ul, Var, Wbr, Xmp, ForeignObject, Other,
+}
+
+priv fn tag_of(name: str) -> Tag {
+    match name {
+        "a" => .A,
+        "address" => .Address,
+        "annotation-xml" => .AnnotationXml,
+        "applet" => .Applet,
+        "area" => .Area,
+        "article" => .Article,
+        "aside" => .Aside,
+        "b" => .B,
+        "base" => .Base,
+        "basefont" => .Basefont,
+        "bgsound" => .Bgsound,
+        "big" => .Big,
+        "blockquote" => .Blockquote,
+        "body" => .Body,
+        "br" => .Br,
+        "button" => .Button,
+        "caption" => .Caption,
+        "center" => .Center,
+        "code" => .Code,
+        "col" => .Col,
+        "colgroup" => .Colgroup,
+        "dd" => .Dd,
+        "desc" => .Desc,
+        "details" => .Details,
+        "dialog" => .Dialog,
+        "dir" => .Dir,
+        "div" => .Div,
+        "dl" => .Dl,
+        "dt" => .Dt,
+        "em" => .Em,
+        "embed" => .Embed,
+        "fieldset" => .Fieldset,
+        "figcaption" => .Figcaption,
+        "figure" => .Figure,
+        "font" => .Font,
+        "footer" => .Footer,
+        "form" => .Form,
+        "frame" => .Frame,
+        "frameset" => .Frameset,
+        "h1" => .H1,
+        "h2" => .H2,
+        "h3" => .H3,
+        "h4" => .H4,
+        "h5" => .H5,
+        "h6" => .H6,
+        "head" => .Head,
+        "header" => .Header,
+        "hgroup" => .Hgroup,
+        "hr" => .Hr,
+        "html" => .Html,
+        "i" => .I,
+        "iframe" => .Iframe,
+        "image" => .Image,
+        "img" => .Img,
+        "input" => .Input,
+        "keygen" => .Keygen,
+        "li" => .Li,
+        "link" => .Link,
+        "listing" => .Listing,
+        "main" => .Main,
+        "malignmark" => .Malignmark,
+        "marquee" => .Marquee,
+        "math" => .Math,
+        "menu" => .Menu,
+        "meta" => .Meta,
+        "mglyph" => .Mglyph,
+        "mi" => .Mi,
+        "mn" => .Mn,
+        "mo" => .Mo,
+        "ms" => .Ms,
+        "mtext" => .Mtext,
+        "nav" => .Nav,
+        "nobr" => .Nobr,
+        "noembed" => .Noembed,
+        "noframes" => .Noframes,
+        "noscript" => .Noscript,
+        "object" => .Object,
+        "ol" => .Ol,
+        "optgroup" => .Optgroup,
+        "option" => .Option,
+        "p" => .P,
+        "param" => .Param,
+        "plaintext" => .Plaintext,
+        "pre" => .Pre,
+        "rb" => .Rb,
+        "rp" => .Rp,
+        "rt" => .Rt,
+        "rtc" => .Rtc,
+        "ruby" => .Ruby,
+        "s" => .S,
+        "script" => .Script,
+        "search" => .Search,
+        "section" => .Section,
+        "select" => .Select,
+        "small" => .Small,
+        "source" => .Source,
+        "span" => .Span,
+        "strike" => .Strike,
+        "strong" => .Strong,
+        "style" => .Style,
+        "sub" => .Sub,
+        "summary" => .Summary,
+        "sup" => .Sup,
+        "svg" => .Svg,
+        "table" => .Table,
+        "tbody" => .Tbody,
+        "td" => .Td,
+        "template" => .Template,
+        "textarea" => .Textarea,
+        "tfoot" => .Tfoot,
+        "th" => .Th,
+        "thead" => .Thead,
+        "title" => .Title,
+        "tr" => .Tr,
+        "track" => .Track,
+        "tt" => .Tt,
+        "u" => .U,
+        "ul" => .Ul,
+        "var" => .Var,
+        "wbr" => .Wbr,
+        "xmp" => .Xmp,
+        _ => .Other,
+    }
+}
+
+/// The language of an element. HTML can hold the other two.
+@derive(Copy, Eq, Show)
+priv enum Space { Html, Math, Svg }
+
+/// Whether an element ends the search for an open element that an end tag may close.
+priv fn is_special(tag: Tag, space: Space) -> bool {
+    match space {
+        .Html => match tag {
+            .Address | .Applet | .Area | .Article | .Aside | .Base | .Basefont | .Bgsound | .Blockquote | .Body |
+            .Br | .Button | .Caption | .Center | .Col | .Colgroup | .Dd | .Details | .Dir | .Div | .Dl | .Dt |
+            .Embed | .Fieldset | .Figcaption | .Figure | .Footer | .Form | .Frame | .Frameset | .H1 | .H2 | .H3 |
+            .H4 | .H5 | .H6 | .Head | .Header | .Hgroup | .Hr | .Html | .Iframe | .Img | .Input | .Keygen | .Li |
+            .Link | .Listing | .Main | .Marquee | .Menu | .Meta | .Nav | .Noembed | .Noframes | .Noscript |
+            .Object | .Ol | .P | .Param | .Plaintext | .Pre | .Script | .Section | .Select | .Source | .Style |
+            .Summary | .Table | .Tbody | .Td | .Template | .Textarea | .Tfoot | .Th | .Thead | .Title | .Tr |
+            .Track | .Ul | .Wbr | .Xmp => true,
+            _ => false,
+        },
+        .Math => tag is .Mi | .Mo | .Mn | .Ms | .Mtext | .AnnotationXml,
+        .Svg => tag is .ForeignObject | .Desc | .Title,
+    }
+}
+
+/// Whether a start tag ends MathML and SVG, because authors forgot to close them.
+priv fn breaks_out(tag: Tag) -> bool {
+    match tag {
+        .B | .Big | .Blockquote | .Body | .Br | .Center | .Code | .Dd | .Div | .Dl | .Dt | .Em | .Embed | .H1 |
+        .H2 | .H3 | .H4 | .H5 | .H6 | .Head | .Hr | .I | .Img | .Li | .Listing | .Menu | .Meta | .Nobr | .Ol | .P |
+        .Pre | .Ruby | .S | .Small | .Span | .Strong | .Strike | .Sub | .Sup | .Table | .Tt | .U | .Ul | .Var => true,
+        _ => false,
+    }
+}

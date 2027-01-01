@@ -1,0 +1,389 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-FileCopyrightText: Copyright 2010 The Go Authors.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.html
+
+/// What a user or the owner of the server can set.
+pub struct CleaningOptions {
+    pub opens_new_tab: bool = true,
+    /// A host that shows videos of YouTube, and can be in a frame.
+    pub invidious_host: str = "yewtu.be",
+    /// Replaces the start of the address of a YouTube video in a frame.
+    pub youtube_embed_address: str = "https://www.youtube-nocookie.com/embed/",
+}
+
+/// Our own limit on the cleaned content of one feed, in bytes.
+pub const MAX_CONTENT_BYTES: u64 = 60 * 1024 * 1024
+
+/// Our own limit on the address of a page, in bytes. Servers rarely take longer ones.
+priv const MAX_BASE_BYTES: u64 = 8 * 1024
+
+/// Our own limit on the addresses in the content of one feed, in bytes.
+pub const MAX_ADDRESS_BYTES: u64 = 2 * MAX_CONTENT_BYTES
+
+/// Our own limits on the nodes of the trees of one feed, and of one entry.
+pub const MAX_NODES_OF_FEED: u64 = 10_000_000
+priv const MAX_NODES_OF_ENTRY: u64 = 1_000_000
+
+/// What the content of a feed can still have. All of its entries share it.
+@derive(Copy)
+pub struct Room {
+    /// The bytes that can still be written.
+    pub left: u64 = MAX_CONTENT_BYTES,
+    /// The bytes that addresses can still have.
+    pub addresses_left: u64 = MAX_ADDRESS_BYTES,
+    /// The nodes that can still be added to trees.
+    pub nodes_left: u64 = MAX_NODES_OF_FEED,
+}
+
+/// Takes bytes away before they are written.
+pub fn Room.take(mut r: Room, bytes: u64) fails { Unreadable } {
+    if bytes > r.left { fail r.exceeded() }
+    r.left -= bytes
+}
+
+/// Leaves no bytes, and says so.
+priv fn Room.exceeded(mut r: Room) -> Unreadable {
+    r.left = 0
+    Unreadable { reason: "the content of the feed has more than $MAX_CONTENT_BYTES bytes" }
+}
+
+priv struct Cleaner {
+    options: CleaningOptions,
+    /// The address of the page that the content belongs to, if it can be used.
+    base: Option<miniflux_blood.url.Url>,
+    room: Room,
+    out: std.bytes.Bytes,
+}
+
+/// How an element ends up in the result.
+@derive(Eq)
+priv enum Rendering {
+    /// Without its content.
+    Nothing,
+    /// Without its tags.
+    Content,
+    /// With this start tag.
+    Whole(str),
+}
+
+/// Returns only the harmless part of HTML from a stranger: tags and attributes that show content, with absolute addresses.
+/// The result is safe inside of a page. It is no proof against a browser that reads HTML unlike the standard.
+/// What it writes is taken from `room`, also if it fails.
+pub fn sanitize(base: str, text: str, mut room: Room, options: CleaningOptions = CleaningOptions {}) -> str fails { Unreadable } {
+    let body = parse_body(text, mut room)?
+    let c = Cleaner {
+        options: options.clone(),
+        base: if base.len() > MAX_BASE_BYTES { .None } else { try miniflux_blood.url.Url.parse(base) },
+        room: room,
+        out: std.bytes.Bytes.new(),
+    }
+    let result: Result<(), Unreadable> = try c.write_children(body)
+    room = c.room
+    result?
+    c.out.to_str() catch { std.Malformed { .. } => fail Unreadable { reason: "the content is no text" } }
+}
+
+priv fn Cleaner.write(mut c: Cleaner, text: str) fails { Unreadable } {
+    c.room.take(text.len())?
+    c.out.push_str(text)
+}
+
+/// Writes all that is inside of the root.
+priv fn Cleaner.write_children(mut c: Cleaner, body: Body) fails { Unreadable } {
+    let nodes = body.tree.nodes.view_of()
+    let known: Vec<Option<Rendering>> = Vec.filled(body.tree.attributes.len(), .None)
+    let parents: Vec<(u64, bool)> = [(body.root, false)]
+    let at = nodes[body.root].first
+    while true {
+        while at == NONE {
+            let (parent, is_whole) = parents.pop() catch { NotFound { .. } => return }
+            if is_whole { c.write("</${nodes[parent].text}>")? }
+            if parents.len() == 0 { return }
+            at = nodes[parent].next
+        }
+        let node = nodes[at]
+        if node.kind == .Text {
+            let .Some(text) = escape(node.text, c.room.left) else { fail c.room.exceeded() }
+            c.write(text)?
+        }
+        if node.kind != .Element { at = node.next; continue }
+        let rendering = if known[node.attributes] is .Some(rendering) { rendering.clone() } else {
+            c.rendering(node.text, body.tree.attributes[node.attributes])?
+        }
+        if node.attributes != 0 { known[node.attributes] = .Some(rendering.clone()) }
+        if rendering is .Whole(start) { c.write(start)? }
+        let has_content = rendering != .Nothing && node.text != "iframe" && !(rendering is .Whole(_) && is_empty_element(node.text))
+        if has_content {
+            parents.push((at, rendering is .Whole(_)))
+            at = node.first
+        } else {
+            if rendering is .Whole(_) && node.text == "iframe" { c.write("</iframe>")? }
+            at = node.next
+        }
+    }
+}
+
+/// Writes the characters that have a meaning in HTML as references to them, or returns none if the result is over the limit.
+priv fn escape(text: str, limit: u64) -> Option<str> {
+    if text.len() > limit { return .None }
+    let data: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let from: u64 = 0
+    for at in 0..data.len() {
+        let reference = match data[at] {
+            '&' => "&amp;",
+            '\'' => "&#39;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&#34;",
+            '\r' => "&#13;",
+            _ => continue,
+        }
+        out.push_bytes(data[from..at])
+        out.push_str(reference)
+        if out.len() > limit { return .None }
+        from = at + 1
+    }
+    if from == 0 { return .Some(text.clone()) }
+    out.push_bytes(data[from..])
+    if out.len() > limit { .None } else { .Some(std.text.from_utf8_lossy(out.view_of())) }
+}
+
+priv fn is_empty_element(name: str) -> bool { name is "br" | "hr" | "img" | "source" | "wbr" }
+
+priv fn is_allowed_element(name: str) -> bool {
+    match name {
+        "a" | "abbr" | "acronym" | "aside" | "audio" | "b" | "blockquote" | "br" | "caption" | "cite" | "code" | "dd" | "del"
+        | "dfn" | "dl" | "dt" | "em" | "figcaption" | "figure" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "hr" | "i" | "iframe"
+        | "img" | "ins" | "kbd" | "li" | "ol" | "p" | "picture" | "pre" | "q" | "rp" | "rt" | "rtc" | "ruby" | "s" | "samp"
+        | "small" | "source" | "strong" | "sub" | "sup" | "table" | "td" | "tfoot" | "th" | "thead" | "time" | "tr" | "u" | "ul"
+        | "var" | "video" | "wbr" => true,
+        "annotation" | "annotation-xml" | "maction" | "math" | "merror" | "mfrac" | "mi" | "mmultiscripts" | "mn" | "mo" | "mover"
+        | "mpadded" | "mphantom" | "mprescripts" | "mroot" | "mrow" | "ms" | "mspace" | "msqrt" | "mstyle" | "msub" | "msubsup"
+        | "msup" | "mtable" | "mtd" | "mtext" | "mtr" | "munder" | "munderover" | "semantics" => true,
+        _ => false,
+    }
+}
+
+priv fn is_allowed_attribute(element: str, name: str) -> bool {
+    match element {
+        "a" => name is "href" | "title" | "id",
+        "abbr" | "acronym" => name == "title",
+        "audio" => name == "src",
+        "code" | "pre" => name == "class",
+        "dd" | "dl" | "dt" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "ol" | "ul" => name == "id",
+        "iframe" => name is "width" | "height" | "frameborder" | "src" | "allowfullscreen",
+        "img" => name is "alt" | "title" | "src" | "srcset" | "sizes" | "width" | "height" | "fetchpriority" | "decoding",
+        "math" => name == "xmlns",
+        "q" => name == "cite",
+        "source" => name is "src" | "type" | "srcset" | "sizes" | "media",
+        "sup" => name == "id",
+        "td" | "th" => name is "rowspan" | "colspan",
+        "time" => name == "datetime",
+        "video" => name is "poster" | "height" | "width" | "src",
+        _ => false,
+    }
+}
+
+/// A picture of one pixel only tells its server that someone reads the page.
+priv fn is_tracking_pixel(attributes: Vec<Attribute>) -> bool {
+    let has_width = false
+    let has_height = false
+    for attribute in attributes {
+        if !(attribute.value is "0" | "1") { continue }
+        if attribute.name == "width" { has_width = true }
+        if attribute.name == "height" { has_height = true }
+    }
+    has_width && has_height
+}
+
+priv fn Cleaner.rendering(mut c: Cleaner, name: str, attributes: Vec<Attribute>) -> Rendering fails { Unreadable } {
+    if name is "noscript" | "script" | "style" || name == "img" && is_tracking_pixel(attributes) { return .Nothing }
+    for attribute in attributes { if attribute.name == "hidden" { return .Nothing } }
+    if !is_allowed_element(name) { return .Content }
+    if c.start_tag(name, attributes)? is .Some(text) { return .Whole(text.clone()) }
+    if name == "iframe" { .Nothing } else { .Content }
+}
+
+/// The start tag with its harmless attributes, or none if an attribute is missing that the element needs.
+priv fn Cleaner.start_tag(mut c: Cleaner, name: str, attributes: Vec<Attribute>) -> Option<str> fails { Unreadable } {
+    let out = "<$name"
+    let has_address = false
+    let is_too_long = false
+    let is_anchor = false
+    let is_youtube = false
+    for attribute in attributes {
+        if !is_allowed_attribute(name, attribute.name) { continue }
+        let value = attribute.value.clone()
+        let is_fine = match (name, attribute.name) {
+            ("math", "xmlns") => { value = "http://www.w3.org/1998/Math/MathML"; true },
+            ("img", "fetchpriority") => value is "high" | "low" | "auto",
+            ("img", "decoding") => value is "sync" | "async" | "auto",
+            ("img", "width" | "height") => is_positive(value),
+            ("img" | "source", "srcset") => { value = c.clean_srcset(value)?; value != "" },
+            ("code" | "pre", "class") => { value = language_classes(value); value != "" },
+            ("iframe", "src") => {
+                let .Some(host) = c.frame_host(value) else { return .None }
+                is_youtube = host is "youtube.com" | "youtube-nocookie.com"
+                value = c.frame_address(value)
+                true
+            },
+            ("a", "href") if value.starts_with("#") => { is_anchor = true; true },
+            ("img", "src") if is_data_picture(value) => true,
+            (_, "src" | "href" | "poster" | "cite") => {
+                if is_blocked(value) { return .None }
+                let address = c.clean_address(value)?
+                if address is .Some(text) { value = text.clone() }
+                address is .Some(_)
+            },
+            _ => true,
+        }
+        if !is_fine { continue }
+        if name == "a" && attribute.name == "href" || attribute.name is "src" | "srcset" { has_address = true }
+        // That matters only if the element stays, which another attribute can decide.
+        if out.len() > c.room.left { is_too_long = true; continue }
+        match escape(value, c.room.left - out.len()) {
+            .Some(text) => out.push(" ${attribute.name}=\"$text\""),
+            .None => is_too_long = true,
+        }
+    }
+    if name is "a" | "iframe" | "source" | "img" && !has_address { return .None }
+    if is_too_long { fail c.room.exceeded() }
+    match name {
+        "a" if !is_anchor => {
+            out.push(" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\"")
+            if c.options.opens_new_tab { out.push(" target=\"_blank\"") }
+        },
+        "video" | "audio" => out.push(" controls"),
+        "iframe" => {
+            out.push(" sandbox=\"allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox\" loading=\"lazy\"")
+            // The player of YouTube refuses to start without this.
+            if is_youtube { out.push(" referrerpolicy=\"strict-origin-when-cross-origin\"") }
+        },
+        "img" => out.push(" loading=\"lazy\""),
+        _ => {},
+    }
+    out.push(">")
+    .Some(out)
+}
+
+priv fn is_positive(text: str) -> bool { (std.num.parse_i64(text) ?? 0) > 0 }
+
+/// Keeps the classes that name a programming language.
+priv fn language_classes(value: str) -> str {
+    std.text.join([word.clone() for word in miniflux_blood.text.words(value) if is_language_class(word)], " ")
+}
+
+priv fn is_language_class(word: str) -> bool {
+    if !word.starts_with("language-") || word == "language-" { return false }
+    for byte in std.bytes.of_str(word) {
+        if !std.text.is_ascii_alnum(byte) && !(byte == '_' || byte == '+' || byte == '#' || byte == '.' || byte == '-') { return false }
+    }
+    true
+}
+
+priv fn is_data_picture(address: str) -> bool {
+    for kind in ["avif", "apng", "png", "svg", "jpg", "jpeg", "gif", "webp"] {
+        if address.starts_with("data:image/$kind") { return true }
+    }
+    false
+}
+
+/// Whether an address only counts readers, or shares a page.
+priv fn is_blocked(address: str) -> bool {
+    for part in [
+        "api.flattr.com", "www.facebook.com/sharer.php", "feeds.feedburner.com", "feedsportal.com", "linkedin.com/shareArticle",
+        "pinterest.com/pin/create/button/", "stats.wordpress.com", "twitter.com/intent/tweet", "twitter.com/share",
+        "x.com/intent/tweet", "x.com/share",
+    ] { if address.contains(part) { return true } }
+    false
+}
+
+/// Whether an address has a scheme that runs no code and reads no local file.
+pub fn has_valid_scheme(address: str) -> bool {
+    let .Ok(end) = try address.find(":") else { return false }
+    match std.text.ascii_lower_str(address[0..end].clone()) {
+        "https" | "http" | "apt" | "bitcoin" | "callto" | "dav" | "davs" | "ed2k" | "facetime" | "feed" | "ftp" | "geo" | "git"
+        | "gopher" | "irc" | "irc6" | "ircs" | "itms-apps" | "itms" | "magnet" | "mailto" | "nano" | "news" | "nntp" | "rtmp"
+        | "sftp" | "sip" | "sips" | "shortcuts" | "skype" | "spotify" | "ssh" | "steam" | "svn" | "svn+ssh" | "tel" | "webcal"
+        | "xmpp" | "opener" | "hack" => true,
+        _ => false,
+    }
+}
+
+priv fn Cleaner.absolute(mut c: Cleaner, link: str) -> Option<str> fails { Unreadable } {
+    let address: Option<str> = match c.base {
+        .Some(base) => try base.resolve_link(link),
+        .None => try miniflux_blood.url.resolve_link("", link),
+    }
+    let .Some(text) = address else { return .None }
+    if text.len() > c.room.addresses_left {
+        c.room.addresses_left = 0
+        fail Unreadable { reason: "the addresses in the content of the feed have more than $MAX_ADDRESS_BYTES bytes" }
+    }
+    c.room.addresses_left -= text.len()
+    if has_valid_scheme(text) { .Some(text) } else { .None }
+}
+
+/// The absolute address without tracking parameters, or none if it is not harmless.
+priv fn Cleaner.clean_address(mut c: Cleaner, link: str) -> Option<str> fails { Unreadable } {
+    let .Some(address) = c.absolute(link)? else { return .None }
+    if !address.contains("?") { return .Some(address) }
+    let .Some(base) = c.base else { return .Some(address) }
+    let .Ok(url) = try miniflux_blood.url.Url.parse(address) else { return .Some(address) }
+    .Some(url.without_tracking([base.host_name()]))
+}
+
+priv fn Cleaner.clean_srcset(mut c: Cleaner, value: str) -> str fails { Unreadable } {
+    let kept: Vec<Candidate> = []
+    for candidate in parse_srcset(value) {
+        let .Some(address) = c.absolute(candidate.address)? else { continue }
+        if !is_blocked(address) { kept.push(Candidate { address, size: candidate.size.clone() }) }
+    }
+    candidates_text(kept)
+}
+
+priv fn without_www(host: str) -> str { if host.starts_with("www.") { host[4..].clone() } else { host.clone() } }
+
+/// The host of a frame, if it is one that can be trusted.
+priv fn Cleaner.frame_host(c: Cleaner, link: str) -> Option<str> {
+    let .Ok(url) = try miniflux_blood.url.Url.parse(link) else { return .None }
+    if !(url.scheme is "" | "http" | "https") { return .None }
+    let host = without_www(url.host)
+    let is_trusted = match host {
+        "bandcamp.com" | "cdn.embedly.com" | "dailymotion.com" | "framatube.org" | "open.spotify.com" | "player.bilibili.com"
+        | "player.twitch.tv" | "player.vimeo.com" | "soundcloud.com" | "vk.com" | "w.soundcloud.com" | "youtube-nocookie.com"
+        | "youtube.com" => true,
+        "" => false,
+        _ => host == without_www(c.options.invidious_host) || host == without_www(c.youtube_embed_host()),
+    }
+    if is_trusted { .Some(host) } else { .None }
+}
+
+priv fn Cleaner.youtube_embed_host(c: Cleaner) -> str {
+    match try miniflux_blood.url.Url.parse(c.options.youtube_embed_address) {
+        .Ok(url) => miniflux_blood.text.from_bytes(url.host_name()),
+        .Err(_) => "",
+    }
+}
+
+/// Asks video sites to follow viewers less.
+priv fn Cleaner.frame_address(c: Cleaner, link: str) -> str {
+    let .Ok(url) = try miniflux_blood.url.Url.parse(link) else { return link.clone() }
+    let host = without_www(miniflux_blood.text.from_bytes(url.host_name()))
+    let path = url.plain_path()
+    if host == "youtube.com" && std.bytes.starts_with(path, b"/embed/") {
+        let address = "${c.options.youtube_embed_address}${miniflux_blood.text.from_bytes(path.view_of()[7..])}"
+        return if url.query is .Some(query) && query != "" { "$address?$query" } else { address }
+    }
+    if host == "player.vimeo.com" && std.bytes.starts_with(path, b"/video/") {
+        let parameters = [part.clone() for part in (url.query ?? "").split("&") if part != "" && part != "dnt" && !part.starts_with("dnt=")]
+        parameters.push("dnt=1")
+        url.query = .Some(std.text.join(parameters, "&"))
+        return url.text()
+    }
+    link.clone()
+}

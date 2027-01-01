@@ -4,7 +4,7 @@
     {
       "author": "Ali, Zoe",
       "comments_url": "https://workshop.example/chair#comments",
-      "content": "<h:p>Four legs &amp; a <h:b>seat</h:b>.</h:p><!-- draft -->",
+      "content": "Four legs &amp; a seat.",
       "enclosures": [
         {
           "mime_type": "application/pdf",
@@ -41,7 +41,7 @@
     {
       "author": "Ali, Zoe",
       "comments_url": "",
-      "content": "Part 1 (see <a href=\"https://workshop.example/wool_(white)\">https://workshop.example/wool_(white)</a>).<br>Part 2 follows.",
+      "content": "Part 1 (see <a href=\"https://workshop.example/wool_(white)\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">https://workshop.example/wool_(white)</a>).<br>Part 2 follows.",
       "enclosures": [
         {
           "mime_type": "image/*",

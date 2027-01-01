@@ -14,6 +14,7 @@ import (
 	"miniflux.app/v2/internal/config"
 	"miniflux.app/v2/internal/reader/fetcher"
 	"miniflux.app/v2/internal/reader/parser"
+	"miniflux.app/v2/internal/reader/sanitizer"
 	"miniflux.app/v2/internal/reader/urlcleaner"
 )
 
@@ -102,7 +103,7 @@ func read(address string) (*feed, error) {
 		Entries:     []entry{},
 	}
 	// What follows is the part of processor.ProcessFeedEntries that cleans entries, with the settings of a new user and a
-	// new feed. Its filters, rewrite rules, scraper, cleaning of the content and reading time are left out.
+	// new feed. Its filters, rewrite rules, scraper and reading time are left out.
 	feedURL, _ := url.Parse(source.FeedURL)
 	siteURL, _ := url.Parse(source.SiteURL)
 	for _, item := range source.Entries {
@@ -110,6 +111,7 @@ func read(address string) (*feed, error) {
 		if cleaned, err := urlcleaner.RemoveTrackingParameters(feedURL, siteURL, entryURL); err == nil {
 			item.URL = cleaned
 		}
+		item.Content = sanitizer.SanitizeHTML(item.URL, item.Content, &sanitizer.SanitizerOptions{OpenLinksInNewTab: true})
 
 		enclosures := []enclosure{}
 		for _, file := range item.Enclosures {

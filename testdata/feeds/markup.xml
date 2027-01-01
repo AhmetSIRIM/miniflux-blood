@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+<title>Markup of every kind</title>
+<link>https://markup.example/blog/?utm_source=feed</link>
+<item>
+<title>Harmless content</title>
+<link>https://markup.example/harmless?utm_source=feed&amp;page=2&amp;ref=markup.example&amp;part=a%20b</link>
+<description><![CDATA[
+<h2 id="start" class="big">Start</h2>
+<p>A <a href="../other?fbclid=1&x=2" title="Say &quot;hi&quot;" onclick="run()">link</a>, a <a href="#start">jump</a>,
+and a <a href="mailto:writer@markup.example">letter</a>.</p>
+<figure><picture><source srcset="/wide.webp 2x, /small.webp" type="image/webp"><img src="small.png" width="20" alt="A lamp"></picture></figure>
+<pre><code class="language-go wide">if a < b && c { return }</code></pre>
+<table><tr><td colspan="2">One<th>Two</table>
+<math><mfrac><mi>a</mi><mn>2</mn></mfrac></math>
+]]></description>
+</item>
+<item>
+<title>Frames</title>
+<link>https://markup.example/frames</link>
+<description><![CDATA[
+<iframe src="https://www.youtube.com/embed/lamp?start=3" width="640" onload="run()"></iframe>
+<iframe src="https://player.vimeo.com/video/1?dnt=0&amp;loop=1">No frames here</iframe>
+<iframe src="https://frames.example/"></iframe>
+]]></description>
+</item>
+<item>
+<title>Harmful content</title>
+<link>https://markup.example/harmful</link>
+<description><![CDATA[
+<script>run()</script><style>p { color: red }</style>
+<p hidden>Secret</p>
+<a href="java&#9;script:run()">One</a> <a href="&#x6a;avascript:run()">Two</a> <a href="data:text/html,<script>">Three</a>
+<img src="https://stats.example/count" width="1" height="1"><img src=x onerror=run()>
+<svg><title><style></title><img src="two.png" onerror="run()"></svg>
+<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=x onerror=run()&gt;">
+]]></description>
+</item>
+<item>
+<title>Broken content</title>
+<link>https://markup.example/broken</link>
+<description><![CDATA[
+<b>Bold <i>both</b> slanted</i> <p>open <em>twice<p>again
+<table>lost<tr><td>cell</table></p></div></section>
+<ul><li>one<li>two</ul> < > & &copy &nope; <a href="x
+]]></description>
+</item>
+</channel>
+</rss>
