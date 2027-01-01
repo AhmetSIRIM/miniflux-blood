@@ -59,8 +59,10 @@ priv fn Fields.moment(f: Fields, value: str) -> Option<Moment> {
         .None => f.hour,
     }
     let seconds = std.time.days_from_civil(date) * 86400 + (hour * 3600 + f.minute * 60 + f.second).to_i64()
-    let offset = f.offset ?? 0
-    if f.offset is .None {
+    // Go marks a date without an offset with -1, so it takes an offset of one second west for none.
+    let offset = f.offset ?? -1
+    if offset == -1 {
+        offset = 0
         for (name, hours) in ABBREVIATIONS { if f.zone == name && value.ends_with(name) { offset = hours * 3600 } }
     }
     if f.is_utc { offset = 0 }

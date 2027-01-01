@@ -66,3 +66,10 @@ test "years outside of four digits" {
         assert read("9223372036854775807")? == "292277026596-12-04T15:30:07Z"
     }
 }
+
+test "an offset of one second west counts as none" {
+    provide { std.sys.Host } {
+        assert read("2006-01-02T15:04:05-00:00:01")? == "2006-01-02T15:04:05Z"
+        assert read("2006-01-02T15:04:05-00:00:02")? == "2006-01-02T15:04:07Z"
+    }
+}
