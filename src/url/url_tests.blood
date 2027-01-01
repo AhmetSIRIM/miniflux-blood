@@ -61,3 +61,12 @@ test "the user of an address" {
     assert Url.parse("http://ada:a%20b@x.example/")?.credentials() == Option.Some(std.bytes.of_str("ada:a b"))
     assert Url.parse("http://x.example/")?.credentials() is .None
 }
+
+test "a percent sign that starts no escape is escaped in a request" {
+    assert Url.parse("http://x.example/?a=100%&b=%zz&c=%20%4")?.request_text()? == "http://x.example/?a=100%25&b=%25zz&c=%20%254"
+}
+
+test "a referrer keeps its fragment and gets no path" {
+    assert Url.parse("http://a:b@x.example?a=b#c")?.referrer_text()? == "http://x.example?a=b#c"
+    assert Url.parse("http://x.example")?.referrer_text()? == "http://x.example"
+}

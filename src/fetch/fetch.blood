@@ -111,7 +111,8 @@ priv fn request_for(url: miniflux_blood.url.Url, referrer: str, remaining: u64) 
     request
 }
 
-/// Returns the first header of that name, or an empty text. Bytes that are no UTF-8 are escaped, as in an address.
+/// Returns the first header of that name, or an empty text. Bytes that are no UTF-8 are escaped, because a text
+/// cannot hold them.
 priv fn first_value(headers: http.ClientHeaders, name: str) -> str {
     for header in headers.entries() {
         if !std.text.eq_ignore_ascii_case(header.name, name) { continue }
@@ -130,8 +131,8 @@ priv fn read_all(move body: http.BodyHandle) -> Vec<u8> needs { http.Client } fa
         match try http.Client.read_body(mut body, CHUNK_BYTES) {
             .Ok(chunk) => {
                 out.append_copy(chunk.data)
-                if chunk.done { break }
                 if out.len() > MAX_PACKED_BYTES { failure = "the server sent more than $MAX_PACKED_BYTES bytes" }
+                if chunk.done { break }
             },
             .Err(e) => { failure = description(e) },
         }
