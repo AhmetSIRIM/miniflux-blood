@@ -1,0 +1,33 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Atom, and the parts of it that feeds in RSS also have.
+namespace miniflux_blood.atom
+
+pub struct Link { pub address: str, pub relation: str }
+
+pub fn link_of(element: miniflux_blood.xml.Element) -> Link {
+    Link { address: element.attribute("href") ?? "", relation: element.attribute("rel") ?? "" }
+}
+
+/// An author. If a text comes again, the last one counts.
+pub struct Person { pub name: str = "", pub email: str = "" }
+
+/// Reads what is in the element of a person.
+pub fn Person.read(mut p: Person, mut d: miniflux_blood.xml.Decoder) fails { miniflux_blood.xml.Error } {
+    while d.next_child()? is .Some(element) {
+        let text = d.text_to_end()?
+        match element.name.local {
+            "name" => { p.name = text },
+            "email" => { p.email = text },
+            _ => {},
+        }
+    }
+}
+
+/// The name of the person, or the email address if there is none.
+pub fn Person.label(p: Person) -> str {
+    let name = miniflux_blood.text.trim(p.name)
+    if name == "" { miniflux_blood.text.trim(p.email) } else { name }
+}

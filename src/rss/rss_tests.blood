@@ -50,6 +50,13 @@ test "an entry without an author or tags takes those of the channel" {
     }
 }
 
+test "an enclosure with a known address is left out" {
+    provide { std.sys.Host } {
+        let feed = channel("<item><enclosure url='/a' length='1'/><enclosure url='https://x.example/a' length='2'/><media:content url='/a'/></item>")?
+        assert [file.size for file in feed.entries[0].enclosures] == [1]
+    }
+}
+
 test "an entry without a date is from now" {
     provide { std.sys.Host } {
         assert channel("<item/>")?.entries[0].published_at.seconds == 1_136_214_245

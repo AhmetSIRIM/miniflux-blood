@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Files and descriptions of them in Media RSS, which feeds in RSS and Atom have.
+namespace miniflux_blood.media
+
+pub const SPACE: str = "http://search.yahoo.com/mrss/"
+
+/// A file as an element describes it. `size` is not always a number.
+pub struct File { pub address: str, pub mime_type: str, pub size: str }
+
+/// What an entry or a group in it has, in the order of the document.
+pub struct Media {
+    pub thumbnails: Vec<File> = [],
+    pub contents: Vec<File> = [],
+    pub peer_links: Vec<File> = [],
+}
+
+/// Reads one element that describes a file or the entry.
+pub fn Media.read(mut m: Media, element: miniflux_blood.xml.Element, mut d: miniflux_blood.xml.Decoder) fails { miniflux_blood.xml.Error } {
+    if d.is_space(element.name.space, SPACE) {
+        let mime_type = element.attribute("type") ?? ""
+        match element.name.local {
+            "thumbnail" => m.thumbnails.push(file_of(element, "url", "image/*", "")),
+            "content" => {
+                if mime_type == "" {
+                    mime_type = match element.attribute("medium") ?? "" {
+                        "image" => "image/*",
+                        "video" => "video/*",
+                        "audio" => "audio/*",
+                        _ => "application/octet-stream",
+                    }
+                }
+                m.contents.push(file_of(element, "url", mime_type, "fileSize"))
+            },
+            "peerLink" => {
+                if mime_type == "" { mime_type = "application/octet-stream" }
+                m.peer_links.push(file_of(element, "href", mime_type, ""))
+            },
+            _ => {},
+        }
+    }
+    d.skip_to_end()?
+}
+
+/// Reads the elements in a group of files.
+pub fn read_group(mut d: miniflux_blood.xml.Decoder) -> Media fails { miniflux_blood.xml.Error } {
+    let group = Media {}
+    while d.next_child()? is .Some(part) { group.read(part, mut d)? }
+    group
+}
+
+/// Returns the file whose address and size are in the attributes with these names.
+pub fn file_of(element: miniflux_blood.xml.Element, address: str, mime_type: str, size: str) -> File {
+    File { address: element.attribute(address) ?? "", mime_type: mime_type.clone(), size: element.attribute(size) ?? "" }
+}
+
+/// The file as an enclosure with its absolute address. A size that is no number gives 0, and one that does not fit the
+/// nearest one that does.
+pub fn File.enclosure(file: File, url: str) -> miniflux_blood.feed.Enclosure {
+    let size = std.num.parse_i64(file.size) catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => if file.size.starts_with("-") { std.i64.MIN } else { std.i64.MAX },
+    }
+    miniflux_blood.feed.Enclosure { url: url.clone(), mime_type: file.mime_type.clone(), size }
+}
+
+/// The files of an entry, in the order in which they were added.
+pub struct Files {
+    priv known: std.BTreeMap<str, bool>,
+    pub all: Vec<miniflux_blood.feed.Enclosure>,
+}
+
+pub fn Files.new() -> Files { Files { known: std.BTreeMap.new<str, bool>(), all: [] } }
+
+/// Whether there is a file with this absolute address.
+pub fn Files.has(f: Files, url: str) -> bool { f.known.get_cloned(url) is .Some(_) }
+
+pub fn Files.add(mut f: Files, file: File, url: str) {
+    f.known.insert(url.clone(), true)
+    f.all.push(file.enclosure(url))
+}
+
+/// Adds the files whose absolute address is not known yet, and leaves out malformed ones.
+pub fn Files.add_all(mut f: Files, files: [File], site_url: str) {
+    for file in files {
+        let address = miniflux_blood.text.trim(file.address)
+        if address == "" { continue }
+        let url = miniflux_blood.url.resolved(site_url, address, "")
+        if url != "" && !f.has(url) { f.add(file, url) }
+    }
+}

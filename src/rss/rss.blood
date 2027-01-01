@@ -119,14 +119,14 @@ priv fn Item.author_name(item: Item) -> str {
     let plain = if item.author.markup.contains("<![CDATA[") { item.author.text.clone() } else { item.author.markup.clone() }
     let author = first_of([
         item.google_play_author.clone(), item.itunes_author.clone(), item.dublin_core_creator.clone(),
-        trim(item.atom_author.name), trim(item.atom_author.email), plain,
+        item.atom_author.label(), plain,
     ])
     miniflux_blood.html.strip_tags(author)
 }
 
 /// The files of the item, each address once.
 priv fn Item.files(item: Item, site_url: str) -> Vec<miniflux_blood.feed.Enclosure> {
-    let out = Files { known: std.BTreeMap.new<str, bool>(), files: [] }
+    let out = miniflux_blood.media.Files.new()
     out.add_all(item.media.thumbnails, site_url)
     for group in item.groups { out.add_all(group.thumbnails, site_url) }
     for file in item.enclosures {
@@ -135,36 +135,15 @@ priv fn Item.files(item: Item, site_url: str) -> Vec<miniflux_blood.feed.Enclosu
             address = item.original_enclosure_link.clone()
         }
         // Unlike those of the other elements, a malformed address stays here.
-        if trim(address) != "" { out.add(file, miniflux_blood.url.resolved(site_url, trim(address), trim(address))) }
+        if trim(address) == "" { continue }
+        let url = miniflux_blood.url.resolved(site_url, trim(address), trim(address))
+        if !out.has(url) { out.add(file, url) }
     }
     out.add_all(item.media.contents, site_url)
     for group in item.groups { out.add_all(group.contents, site_url) }
     out.add_all(item.media.peer_links, site_url)
     for group in item.groups { out.add_all(group.peer_links, site_url) }
-    out.files.clone()
-}
-
-priv struct Files {
-    known: std.BTreeMap<str, bool>,
-    files: Vec<miniflux_blood.feed.Enclosure>,
-}
-
-priv fn Files.add_all(mut f: Files, files: Vec<Enclosure>, site_url: str) {
-    for file in files { if trim(file.address) != "" { f.add(file, miniflux_blood.url.resolved(site_url, trim(file.address), "")) } }
-}
-
-priv fn Files.add(mut f: Files, file: Enclosure, url: str) {
-    if url == "" || f.known.get_cloned(url) is .Some(_) { return }
-    f.known.insert(url.clone(), true)
-    f.files.push(miniflux_blood.feed.Enclosure { url: url.clone(), mime_type: file.mime_type.clone(), size: size_of(file.size) })
-}
-
-/// Reads a size in bytes. What is no number gives 0, and a number that does not fit the nearest one that does.
-priv fn size_of(text: str) -> i64 {
-    std.num.parse_i64(text) catch {
-        std.Malformed { .. } => 0,
-        std.Overflow { .. } => if text.starts_with("-") { std.i64.MIN } else { std.i64.MAX },
-    }
+    out.all.clone()
 }
 
 /// The last part of a path, as the function `path.Base` of Go has it.
