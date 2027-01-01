@@ -22,6 +22,17 @@ pub fn is_space(character: [u8]) -> bool {
 /// The size of the character at a position, or 1 for a byte that is no UTF-8.
 pub fn character_size(text: [u8], at: u64) -> u64 { std.bytes.utf8_step(text, at) catch { std.Malformed { .. } => 1 } }
 
+/// Returns the pieces of the text between spaces.
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for char in text.chars() {
+        if !std.text.is_whitespace(char) { word.push_char(char) } else if word != "" { out.push(word.clone()); word = "" }
+    }
+    if word != "" { out.push(word) }
+    out
+}
+
 priv fn first_not_space(text: [u8]) -> u64 {
     let at: u64 = 0
     while at < text.len() {

@@ -34,7 +34,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 
 struct Failure { message: str }
 
-fn json_of(address: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Failure } {
+fn json_of(address: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure } {
     let zones = miniflux_blood.date.Zones.load() catch {
         time.TzError { kind, .. } => fail Failure { message: "cannot read the time zones: $kind" },
         std.sys.IoError { .. } => fail Failure { message: "cannot find the time zones of the system" },
@@ -50,6 +50,7 @@ fn json_of(address: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs }
         miniflux_blood.json.Error { message } => fail Failure { message },
         miniflux_blood.xml.Error { message, line } => fail Failure { message: "line $line: $message" },
     }
+    miniflux_blood.processor.process(mut feed)
     std.json.encode(feed)
 }
 

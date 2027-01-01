@@ -1,0 +1,334 @@
+// SPDX-FileCopyrightText: Copyright 2010 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Splits HTML as the tokenizer of golang.org/x/net/html does. Damaged HTML never fails; it only gives other tokens.
+namespace miniflux_blood.html
+
+@derive(Copy, Eq, Show)
+pub enum TokenKind { Text, StartTag, EndTag, Comment, Doctype, End }
+
+@derive(Eq, Show)
+pub struct Attribute { pub name: str, pub value: str }
+
+/// The elements whose content is text, whatever it looks like.
+priv const RAW_ELEMENTS: [str; 10] = [
+    "iframe", "noembed", "noframes", "noscript", "plaintext", "script", "style", "textarea", "title", "xmp",
+]
+
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+@derive(Copy)
+priv struct AttributeSpan { name: Span, value: Span }
+
+pub struct Tokens {
+    priv data: Vec<u8>,
+    priv at: u64,
+    /// The element of `RAW_ELEMENTS` that has just started, or empty.
+    priv raw: str,
+    /// Whether "<![CDATA[" starts text, as it does inside of MathML and SVG.
+    pub allows_cdata: bool,
+    /// The text of the current token, or the name of its tag.
+    priv span: Span,
+    priv attributes: Vec<AttributeSpan>,
+    priv is_self_closing: bool,
+    priv has_entities: bool,
+    priv replaces_nul: bool,
+}
+
+/// The input can be broken, because Miniflux also cuts tags out of text with broken bytes.
+pub fn Tokens.new(text: [u8]) -> Tokens {
+    Tokens {
+        data: text.to_vec(), at: 0, raw: "", allows_cdata: false, span: Span { from: 0, to: 0 }, attributes: [],
+        is_self_closing: false, has_entities: true, replaces_nul: false,
+    }
+}
+
+/// Goes to the next token and returns its kind. A tag that the end of the input cuts off is lost.
+pub fn Tokens.next(mut t: Tokens) -> TokenKind {
+    t.has_entities = true
+    t.replaces_nul = false
+    let from = t.at
+    if t.raw != "" {
+        let name = std.mem.take(mut t.raw)
+        t.at = if name == "plaintext" { t.data.len() } else if name == "script" { t.script_end() } else { t.raw_end(from, name) }
+        if t.at > from {
+            t.has_entities = name == "title" || name == "textarea"
+            t.replaces_nul = true
+            return t.text_from(from)
+        }
+    }
+    let size = t.data.len()
+    while t.at < size {
+        t.at = std.bytes.find_byte(t.data.view_of(), t.at, size, '<')
+        let next = t.byte(t.at + 1)
+        let is_markup = std.text.is_ascii_alpha(next) || next == '/' || next == '!' || next == '?'
+        if !is_markup || t.at + 1 >= size { t.at = std.num.min(t.at + 1, size); continue }
+        if t.at > from { return t.text_from(from) }
+        if next == '!' { return t.markup_declaration() }
+        if next == '?' { return t.comment_to_angle(t.at + 1) }
+        if next != '/' { return t.start_tag() }
+        if t.at + 2 >= size { t.at = size; break }
+        if std.text.is_ascii_alpha(t.byte(t.at + 2)) { return if t.read_tag(2, false) { .EndTag } else { .End } }
+        return t.comment_to_angle(t.at + 2)
+    }
+    if t.at > from { t.text_from(from) } else { .End }
+}
+
+/// The text of the current token.
+pub fn Tokens.text(t: Tokens) -> str { t.decoded(t.span) }
+
+/// The text of the current token, with the bytes that are no UTF-8 as they are.
+pub fn Tokens.text_bytes(t: Tokens) -> Vec<u8> {
+    let bytes = t.data.view_of()[t.span.from..t.span.to]
+    if std.bytes.is_valid_utf8(bytes) { return std.bytes.of_str(t.text()) }
+    let out: Vec<u8> = []
+    let from = t.span.from
+    let at: u64 = 0
+    while at < bytes.len() {
+        at += std.bytes.utf8_step(bytes, at) catch {
+            std.Malformed { .. } => {
+                out.append_copy(std.bytes.of_str(t.decoded(Span { from, to: t.span.from + at })))
+                out.push(bytes[at])
+                from = t.span.from + at + 1
+                1
+            },
+        }
+    }
+    out.append_copy(std.bytes.of_str(t.decoded(Span { from, to: t.span.to })))
+    out
+}
+
+priv fn Tokens.decoded(t: Tokens, span: Span) -> str {
+    let text = t.slice(span)
+    if t.replaces_nul && text.contains("\0") { text = text.replace("\0", "\u{fffd}") }
+    if t.has_entities && text.contains("&") { html.decode_entities(text) } else { text }
+}
+
+/// The name of the current tag, in lower case.
+pub fn Tokens.tag_name(t: Tokens) -> str { name_of(t.slice(t.span)) }
+
+/// The attributes of the current tag. Of those with the same name, only the first counts.
+pub fn Tokens.tag_attributes(t: Tokens) -> Vec<Attribute> {
+    [Attribute { name: name_of(t.slice(span.name)), value: t.attribute_value(span.value) } for span in t.attributes]
+}
+
+/// Whether the current tag ends with "/>".
+pub fn Tokens.closes_itself(t: Tokens) -> bool { t.is_self_closing }
+
+/// Reads on as if the tag that has just started could hold other tags.
+pub fn Tokens.skip_raw(mut t: Tokens) { t.raw = "" }
+
+priv fn name_of(text: str) -> str {
+    let name = std.text.ascii_lower_str(text)
+    if name.contains("\0") { name.replace("\0", "\u{fffd}") } else { name }
+}
+
+priv fn Tokens.attribute_value(t: Tokens, span: Span) -> str {
+    let value = t.slice(span)
+    if value.contains("\0") { value = value.replace("\0", "\u{fffd}") }
+    if value.contains("&") { html.decode_entities_in(value, .Attribute) } else { value }
+}
+
+/// A part of the input with a single "\n" for every kind of line end.
+priv fn Tokens.slice(t: Tokens, span: Span) -> str {
+    let text = std.text.from_utf8_lossy(t.data.view_of()[span.from..span.to])
+    if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text }
+}
+
+/// The byte at a position, or 0 behind the end.
+priv fn Tokens.byte(t: Tokens, at: u64) -> u8 { if at < t.data.len() { t.data[at] } else { 0 } }
+
+priv fn Tokens.text_from(mut t: Tokens, from: u64) -> TokenKind { t.span = Span { from, to: t.at }; .Text }
+
+/// Skips to the next ">", or to the end. Its content has no use, so a comment keeps none.
+priv fn Tokens.comment_to_angle(mut t: Tokens, from: u64) -> TokenKind {
+    t.span = Span { from, to: from }
+    t.at = std.num.min(std.bytes.find_byte(t.data.view_of(), from, t.data.len(), '>') + 1, t.data.len())
+    .Comment
+}
+
+priv fn Tokens.markup_declaration(mut t: Tokens) -> TokenKind {
+    let from = t.at + 2
+    if t.byte(from) == '-' && t.byte(from + 1) == '-' {
+        t.at = from + 2
+        t.skip_comment()
+        t.span = Span { from, to: from }
+        return .Comment
+    }
+    if t.has_at(from, "doctype") { let _ = t.comment_to_angle(from); return .Doctype }
+    if !t.allows_cdata || !t.data.view_of()[from..].starts_with(b"[CDATA[") { return t.comment_to_angle(from) }
+    let start = from + 7
+    let size = t.data.len()
+    let end = std.bytes.find(t.data.view_of(), start, size, b"]]>")
+    t.at = std.num.min(end + 3, size)
+    t.span = Span { from: start, to: end }
+    t.replaces_nul = true
+    .Text
+}
+
+priv fn Tokens.skip_comment(mut t: Tokens) {
+    let dashes: u64 = 0
+    let is_empty = true
+    while t.at < t.data.len() {
+        let byte = t.byte(t.at)
+        t.at += 1
+        if byte == '-' { dashes += 1; continue }
+        if byte == '>' && (dashes >= 2 || is_empty) { return }
+        if byte == '!' && dashes >= 2 {
+            let next = t.byte(t.at)
+            if next == '>' { t.at += 1; return }
+            if next == '-' { t.at += 1; dashes = 1; is_empty = false; continue }
+            // As in Go, the character behind "--!" is lost, even if it is a part of the end.
+            if t.at < t.data.len() { t.at += 1 }
+        }
+        dashes = 0
+        is_empty = false
+    }
+}
+
+priv fn is_space(byte: u8) -> bool { byte == ' ' || byte == '\n' || byte == '\r' || byte == '\t' || byte == 12 }
+
+priv fn Tokens.skip_space(mut t: Tokens) { while is_space(t.byte(t.at)) { t.at += 1 } }
+
+/// Skips a part of a tag that ends with a space, with ">", or with one of two more characters.
+priv fn Tokens.skip_word(mut t: Tokens, stop: u8, other_stop: u8) -> Span {
+    let from = t.at
+    while t.at < t.data.len() {
+        let byte = t.data[t.at]
+        if is_space(byte) || byte == '>' || byte == stop || byte == other_stop { break }
+        t.at += 1
+    }
+    Span { from, to: t.at }
+}
+
+priv fn Tokens.start_tag(mut t: Tokens) -> TokenKind {
+    if !t.read_tag(1, true) { return .End }
+    // The slash of `<a href=/>` belongs to the value.
+    let is_slash_value = t.attributes.len() > 0 && t.attributes[t.attributes.len() - 1].value.to == t.at - 1
+    t.is_self_closing = t.data[t.at - 2] == '/' && !is_slash_value
+    if t.span.to - t.span.from <= 9 {
+        let name = t.tag_name()
+        for element in RAW_ELEMENTS { if element == name { t.raw = name.clone() } }
+    }
+    .StartTag
+}
+
+/// Reads a tag whose name starts `offset` bytes from here. Returns false if the input ends before the tag.
+priv fn Tokens.read_tag(mut t: Tokens, offset: u64, keeps_attributes: bool) -> bool {
+    t.attributes.clear()
+    t.is_self_closing = false
+    t.at += offset
+    t.span = t.skip_word('/', '/')
+    let size = t.data.len()
+    while true {
+        t.skip_space()
+        if t.at >= size { return false }
+        if t.data[t.at] == '>' { break }
+        let from = t.at
+        // The name of an attribute can start with "=".
+        if t.data[t.at] == '=' { t.at += 1 }
+        let name = Span { from, to: t.skip_word('/', '=').to }
+        let value = t.read_value()
+        if keeps_attributes && name.to > name.from { t.attributes.push(AttributeSpan { name, value }) }
+    }
+    t.at += 1
+    if t.attributes.len() > 1 { t.drop_repeated() }
+    true
+}
+
+priv fn Tokens.read_value(mut t: Tokens) -> Span {
+    let none = Span { from: t.at, to: t.at }
+    t.skip_space()
+    if t.byte(t.at) == '/' { t.at += 1; return none }
+    if t.byte(t.at) != '=' { return none }
+    t.at += 1
+    t.skip_space()
+    let quote = t.byte(t.at)
+    if quote == '>' { return none }
+    if quote != '"' && quote != '\'' { return t.skip_word('>', '>') }
+    let from = t.at + 1
+    let to = std.bytes.find_byte(t.data.view_of(), from, t.data.len(), quote)
+    t.at = std.num.min(to + 1, t.data.len())
+    Span { from, to }
+}
+
+/// Drops every attribute whose name came before.
+priv fn Tokens.drop_repeated(mut t: Tokens) {
+    let names = [std.text.ascii_lower_str(t.slice(span.name)) for span in t.attributes]
+    let order = [at for at in 0..names.len()]
+    order.sort_by() { (a: u64, b: u64) -> Ordering => names[a].cmp(names[b]) }
+    let repeated = Vec.filled(names.len(), false)
+    let has_repeated = false
+    for at in 1..order.len() {
+        if names[order[at]] == names[order[at - 1]] { repeated[order[at]] = true; has_repeated = true }
+    }
+    if has_repeated { t.attributes = [t.attributes[at] for at in 0..names.len() if !repeated[at]] }
+}
+
+/// Whether a word is at a position, in any case.
+priv fn Tokens.has_at(t: Tokens, at: u64, word: str) -> bool {
+    at + word.len() <= t.data.len() && std.bytes.eq_ignore_ascii_case(t.data.view_of(), at, at + word.len(), word)
+}
+
+/// Whether the name of a tag is at a position, and ends there.
+priv fn Tokens.has_name_at(t: Tokens, at: u64, name: str) -> bool {
+    if !t.has_at(at, name) { return false }
+    let after = t.byte(at + name.len())
+    is_space(after) || after == '/' || after == '>'
+}
+
+priv fn Tokens.ends_at(t: Tokens, at: u64, name: str) -> bool { t.byte(at + 1) == '/' && t.has_name_at(at + 2, name) }
+
+priv fn Tokens.raw_end(t: Tokens, from: u64, name: str) -> u64 {
+    let size = t.data.len()
+    let at = from
+    while at < size {
+        at = std.bytes.find_byte(t.data.view_of(), at, size, '<')
+        if at == size || t.ends_at(at, name) { return at }
+        at += 1
+    }
+    size
+}
+
+@derive(Copy)
+priv enum Script { Plain, InComment, InNestedScript }
+
+/// The position where a script ends. The text "</script>" does not end it in a comment that opens
+/// another script.
+priv fn Tokens.script_end(t: Tokens) -> u64 {
+    let state = Script.Plain
+    let dashes: u64 = 0
+    let at = t.at
+    while at < t.data.len() {
+        let byte = t.byte(at)
+        if byte == '<' {
+            dashes = 0
+            match state {
+                .Plain => {
+                    if t.ends_at(at, "script") { return at }
+                    if t.byte(at + 1) == '!' && t.byte(at + 2) == '-' && t.byte(at + 3) == '-' {
+                        state = .InComment
+                        dashes = 2
+                        at += 3
+                    }
+                },
+                .InComment => {
+                    if t.ends_at(at, "script") { return at }
+                    let next = t.byte(at + 1)
+                    if t.has_name_at(at + 1, "script") { state = .InNestedScript; at += 7 }
+                    else if next != '/' && !std.text.is_ascii_alpha(next) { state = .Plain }
+                },
+                .InNestedScript => if t.ends_at(at, "script") { state = .InComment; at += 8 },
+            }
+        } else if byte == '-' {
+            dashes += 1
+        } else {
+            if byte == '>' && dashes >= 2 { state = .Plain }
+            dashes = 0
+        }
+        at += 1
+    }
+    t.data.len()
+}

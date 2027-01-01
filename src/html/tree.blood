@@ -1,0 +1,1301 @@
+// SPDX-FileCopyrightText: Copyright 2010 The Go Authors.
+// SPDX-FileCopyrightText: Copyright 2011 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Reads HTML into a tree as golang.org/x/net/html does, which follows the algorithm of the HTML standard with a few
+/// deviations. `html.parse` gives another tree for broken HTML.
+namespace miniflux_blood.html
+
+/// HTML that gives no tree.
+@derive(Eq, Show)
+pub struct Unreadable { pub reason: str }
+
+@derive(Copy, Eq)
+priv enum NodeKind { Document, Element, Text, Comment }
+
+priv struct Node {
+    kind: NodeKind,
+    tag: Tag,
+    space: Space,
+    /// The name of an element, or the content of a text.
+    text: str,
+    /// The place of its attributes in `Tree.attributes`. Several elements can have the same ones.
+    attributes: u64,
+    parent: u64,
+    first: u64,
+    last: u64,
+    previous: u64,
+    next: u64,
+    /// Whether MathML or SVG holds HTML in this element.
+    holds_html: bool,
+    /// Whether the element is in `Builder.formatting`.
+    is_formatting: bool,
+}
+
+/// Nodes that name each other by their places.
+priv struct Tree { nodes: Vec<Node>, attributes: Vec<Vec<Attribute>> }
+
+/// Stands for no node, and marks a border in the list of formatting elements.
+priv const NONE: u64 = 0
+priv const DOCUMENT: u64 = 1
+priv const HTML: u64 = 2
+priv const HEAD: u64 = 3
+
+/// A limit of golang.org/x/net/html.
+priv const MAX_OPEN: u64 = 512
+
+
+@derive(Copy, Eq)
+priv enum Mode {
+    InHead, AfterHead, InBody, InText, InTable, InCaption, InColumnGroup, InTableBody, InRow, InCell, InTemplate,
+    AfterBody, InFrameset, AfterFrameset, AfterAfterBody, AfterAfterFrameset, IgnoreRest,
+}
+
+@derive(Copy, Eq)
+priv enum Scope { Default, ListItem, Button, Table }
+
+priv struct Token { kind: TokenKind, tag: Tag, text: str, attributes: Vec<Attribute> }
+
+priv struct Builder {
+    tokens: Tokens,
+    token: Token,
+    /// Whether the current tag ends with "/>", until an element without content takes note of it.
+    closes_itself: bool,
+    tree: Tree,
+    /// The elements that are open, from the outermost one on.
+    open: Vec<u64>,
+    /// The elements such as `<b>` that reach into the next block if nothing closes them.
+    formatting: Vec<u64>,
+    form: u64,
+    allows_frameset: bool,
+    templates: Vec<Mode>,
+    mode: Option<Mode>,
+    /// The mode behind a text that started in the middle of another one.
+    original: Option<Mode>,
+    /// Whether content that must not stand in a table goes before it.
+    fosters: bool,
+}
+
+priv struct Body { tree: Tree, root: u64 }
+
+/// Reads HTML as the content of a `<body>`. The root of the result holds that content.
+priv fn parse_body(text: str, mut room: Room) -> Body fails { Unreadable } {
+    let b = Builder {
+        tokens: Tokens.new("$text</body>"),
+        token: Token { kind: .End, tag: .Other, text: "", attributes: [] },
+        closes_itself: false,
+        tree: Tree { nodes: [], attributes: [[]] },
+        open: [], formatting: [], form: NONE, allows_frameset: false, templates: [], mode: .Some(.InBody), original: .None,
+        fosters: false,
+    }
+    for kind in [NodeKind.Document, .Document] { let _ = b.add_node(kind, .Other, "", 0) }
+    for (tag, name) in [(Tag.Html, "html"), (.Head, "head"), (.Body, "body")] {
+        let node = b.add_node(.Element, tag, name, 0)
+        b.append(if tag == .Html { DOCUMENT } else { HTML }, node)?
+        if tag != .Head { b.open.push(node) }
+    }
+    let own = b.tree.nodes.len()
+    while true {
+        let is_foreign = b.open.len() > 0 && b.node(b.open[b.open.len() - 1]).space != .Html
+        b.tokens.allows_cdata = is_foreign
+        let kind = b.tokens.next()
+        b.token = Token { kind, tag: .Other, text: "", attributes: [] }
+        b.closes_itself = false
+        match kind {
+            .Text => b.token.text = b.tokens.text(),
+            .StartTag | .EndTag => {
+                b.token.text = b.tokens.tag_name()
+                b.token.tag = tag_of(b.token.text)
+                b.token.attributes = b.tokens.tag_attributes()
+                b.closes_itself = b.tokens.closes_itself()
+            },
+            .Comment | .Doctype | .End => {},
+        }
+        let count = b.tree.nodes.len()
+        b.read_token()?
+        let added = b.tree.nodes.len() - count
+        if added > room.nodes_left {
+            room.nodes_left = 0
+            fail Unreadable { reason: "the trees of the feed have more than $MAX_NODES_OF_FEED nodes" }
+        }
+        room.nodes_left -= added
+        if b.tree.nodes.len() - own > MAX_NODES_OF_ENTRY {
+            fail Unreadable { reason: "its tree has more than $MAX_NODES_OF_ENTRY nodes" }
+        }
+        if kind == .End { break }
+    }
+    // A `<frameset>` can take the place of the body.
+    let root = b.node(HEAD).next
+    Body { tree: b.tree, root }
+}
+
+priv fn Builder.broken(_b: Builder) -> Unreadable { Unreadable { reason: "the elements do not fit together" } }
+
+priv fn Builder.node(b: Builder, at: u64) -> view Node { b.tree.nodes[at] }
+
+priv fn Builder.add_node(mut b: Builder, kind: NodeKind, tag: Tag, text: str, attributes: u64) -> u64 {
+    b.tree.nodes.push(Node {
+        kind, tag, space: .Html, text: text.clone(), attributes, parent: NONE, first: NONE, last: NONE, previous: NONE,
+        next: NONE, holds_html: false, is_formatting: false,
+    })
+    b.tree.nodes.len() - 1
+}
+
+priv fn Builder.append(mut b: Builder, parent: u64, child: u64) fails { Unreadable } { b.insert_before(parent, child, NONE)? }
+
+/// Adds a child before another one, or as the last one.
+priv fn Builder.insert_before(mut b: Builder, parent: u64, child: u64, next: u64) fails { Unreadable } {
+    let is_attached = b.node(child).parent != NONE || b.node(child).previous != NONE || b.node(child).next != NONE
+    if is_attached { fail b.broken() }
+    let previous = if next != NONE { b.node(next).previous } else { b.node(parent).last }
+    if previous != NONE { b.tree.nodes[previous].next = child } else { b.tree.nodes[parent].first = child }
+    if next != NONE { b.tree.nodes[next].previous = child } else { b.tree.nodes[parent].last = child }
+    b.tree.nodes[child].parent = parent
+    b.tree.nodes[child].previous = previous
+    b.tree.nodes[child].next = next
+}
+
+priv fn Builder.detach(mut b: Builder, child: u64) {
+    let (parent, previous, next) = (b.node(child).parent, b.node(child).previous, b.node(child).next)
+    if parent == NONE { return }
+    if previous != NONE { b.tree.nodes[previous].next = next } else { b.tree.nodes[parent].first = next }
+    if next != NONE { b.tree.nodes[next].previous = previous } else { b.tree.nodes[parent].last = previous }
+    b.tree.nodes[child].parent = NONE
+    b.tree.nodes[child].previous = NONE
+    b.tree.nodes[child].next = NONE
+}
+
+/// Makes an element with the same name and attributes, but without children.
+priv fn Builder.copy_element(mut b: Builder, at: u64) -> u64 {
+    let (tag, text, attributes) = (b.node(at).tag, b.node(at).text.clone(), b.node(at).attributes)
+    b.add_node(.Element, tag, text, attributes)
+}
+
+/// The innermost open element.
+priv fn Builder.current(b: Builder) -> u64 fails { Unreadable } {
+    if b.open.len() == 0 { fail b.broken() }
+    b.open[b.open.len() - 1]
+}
+
+/// The tag of the innermost open element.
+priv fn Builder.current_tag(b: Builder) -> Tag fails { Unreadable } { b.node(b.current()?).tag }
+
+/// The innermost open element, or the document.
+priv fn Builder.top(b: Builder) -> u64 { if b.open.len() == 0 { DOCUMENT } else { b.open[b.open.len() - 1] } }
+
+priv fn Builder.pop(mut b: Builder) -> u64 fails { Unreadable } {
+    let node = b.current()?
+    b.open.truncate(b.open.len() - 1)
+    node
+}
+
+priv fn Builder.push_open(mut b: Builder, node: u64) fails { Unreadable } {
+    b.open.push(node)
+    if b.open.len() > MAX_OPEN { fail Unreadable { reason: "more than $MAX_OPEN elements are open" } }
+}
+
+priv fn last_index_of(items: Vec<u64>, item: u64) -> Option<u64> {
+    let at = items.len()
+    while at > 0 {
+        at -= 1
+        if items[at] == item { return .Some(at) }
+    }
+    .None
+}
+
+priv fn Builder.open_index(b: Builder, node: u64) -> Option<u64> { last_index_of(b.open, node) }
+
+priv fn Builder.remove_open(mut b: Builder, node: u64) fails { Unreadable } {
+    if b.open_index(node) is .Some(at) { let _ = b.open.remove(at) catch { NotFound { .. } => fail b.broken() } }
+}
+
+priv fn Builder.insert_open(mut b: Builder, at: u64, node: u64) fails { Unreadable } {
+    b.open.insert(at, node) catch { NotFound { .. } => fail b.broken() }
+}
+
+priv fn Builder.formatting_index(b: Builder, node: u64) -> Option<u64> {
+    if b.node(node).is_formatting { last_index_of(b.formatting, node) } else { .None }
+}
+
+priv fn Builder.push_formatting(mut b: Builder, node: u64) {
+    b.formatting.push(node)
+    b.tree.nodes[node].is_formatting = true
+}
+
+priv fn Builder.push_border(mut b: Builder) { b.formatting.push(NONE) }
+
+priv fn Builder.replace_formatting(mut b: Builder, at: u64, node: u64) {
+    let old = b.formatting[at]
+    b.tree.nodes[old].is_formatting = false
+    b.formatting[at] = node
+    b.tree.nodes[node].is_formatting = true
+}
+
+priv fn Builder.insert_formatting(mut b: Builder, at: u64, node: u64) fails { Unreadable } {
+    b.formatting.insert(at, node) catch { NotFound { .. } => fail b.broken() }
+    b.tree.nodes[node].is_formatting = true
+}
+
+priv fn Builder.remove_formatting(mut b: Builder, node: u64) fails { Unreadable } {
+    let .Some(at) = b.formatting_index(node) else { return }
+    let _ = b.formatting.remove(at) catch { NotFound { .. } => fail b.broken() }
+    b.tree.nodes[node].is_formatting = false
+}
+
+/// Forgets the formatting elements behind the last border, and the border.
+priv fn Builder.clear_formatting(mut b: Builder) fails { Unreadable } {
+    while true {
+        let node = b.formatting.pop() catch { NotFound { .. } => fail b.broken() }
+        b.tree.nodes[node].is_formatting = false
+        if b.formatting.len() == 0 || node == NONE { return }
+    }
+}
+
+priv fn has_tag(tags: [Tag], tag: Tag) -> bool {
+    for item in tags { if item == tag { return true } }
+    false
+}
+
+/// The place of the innermost open element with one of the tags, unless an element that ends the scope is further in.
+priv fn Builder.index_in_scope(b: Builder, scope: Scope, tags: [Tag]) -> Option<u64> {
+    let at = b.open.len()
+    while at > 0 {
+        at -= 1
+        let (tag, space) = (b.node(b.open[at]).tag, b.node(b.open[at]).space)
+        if space == .Html {
+            if has_tag(tags, tag) { return .Some(at) }
+            let ends_scope = match scope {
+                .Default => false,
+                .ListItem => tag is .Ol | .Ul,
+                .Button => tag == .Button,
+                .Table => tag is .Html | .Table | .Template,
+            }
+            if ends_scope { return .None }
+        }
+        let ends_every_scope = match space {
+            .Html => tag is .Applet | .Caption | .Html | .Table | .Td | .Th | .Marquee | .Object | .Template | .Select,
+            .Math => tag is .AnnotationXml | .Mi | .Mn | .Mo | .Ms | .Mtext,
+            .Svg => tag is .Desc | .ForeignObject | .Title,
+        }
+        if ends_every_scope && scope != .Table { return .None }
+    }
+    .None
+}
+
+priv fn Builder.has_in_scope(b: Builder, scope: Scope, tags: [Tag]) -> bool { b.index_in_scope(scope, tags) is .Some(_) }
+
+/// Closes the innermost element with one of the tags and all inside of it, if it is in scope.
+priv fn Builder.pop_until(mut b: Builder, scope: Scope, tags: [Tag]) -> bool {
+    let .Some(at) = b.index_in_scope(scope, tags) else { return false }
+    b.open.truncate(at)
+    true
+}
+
+priv fn Builder.close_paragraph(mut b: Builder) { let _ = b.pop_until(.Button, [.P]) }
+
+/// Closes every element inside of the innermost one with one of the tags.
+priv fn Builder.clear_to(mut b: Builder, tags: [Tag]) {
+    let at = b.open.len()
+    while at > 0 {
+        let tag = b.node(b.open[at - 1]).tag
+        if has_tag(tags, tag) || tag is .Html | .Template { b.open.truncate(at); return }
+        at -= 1
+    }
+}
+
+priv fn Builder.clear_to_table(mut b: Builder) { b.clear_to([.Table]) }
+priv fn Builder.clear_to_table_body(mut b: Builder) { b.clear_to([.Tbody, .Tfoot, .Thead]) }
+priv fn Builder.clear_to_row(mut b: Builder) { b.clear_to([.Tr]) }
+
+/// Closes the elements whose end tag can be left out, up to one with the tag `except`.
+priv fn Builder.close_implied(mut b: Builder, except: Tag = .Other) {
+    while b.open.len() > 0 {
+        let tag = b.node(b.open[b.open.len() - 1]).tag
+        if tag == except || !(tag is .Dd | .Dt | .Li | .Optgroup | .Option | .P | .Rb | .Rp | .Rt | .Rtc) { return }
+        b.open.truncate(b.open.len() - 1)
+    }
+}
+
+priv fn Builder.has_open_template(b: Builder) -> bool {
+    for at in b.open { if b.node(at).tag == .Template && b.node(at).space == .Html { return true } }
+    false
+}
+
+priv fn is_table_part(tag: Tag) -> bool { tag is .Table | .Tbody | .Tfoot | .Thead | .Tr }
+
+priv fn Builder.must_foster(b: Builder) -> bool { b.fosters && is_table_part(b.node(b.top()).tag) }
+
+priv fn Builder.add_child(mut b: Builder, node: u64) fails { Unreadable } {
+    if b.must_foster() { b.foster(node)? } else { b.append(b.top(), node)? }
+    if b.node(node).kind == .Element { b.push_open(node)? }
+}
+
+/// Adds a node before the innermost open table.
+priv fn Builder.foster(mut b: Builder, node: u64) fails { Unreadable } {
+    let table = b.open.len()
+    while table > 0 && b.node(b.open[table - 1]).tag != .Table { table -= 1 }
+    let template = b.open.len()
+    while template > 0 && b.node(b.open[template - 1]).tag != .Template { template -= 1 }
+    if template > table { b.append(b.open[template - 1], node)?; return }
+    let parent = NONE
+    let next = NONE
+    if table == 0 {
+        if b.open.len() == 0 { fail b.broken() }
+        parent = b.open[0]
+    } else {
+        next = b.open[table - 1]
+        parent = b.node(next).parent
+        if parent == NONE {
+            if table == 1 { fail b.broken() }
+            parent = b.open[table - 2]
+        }
+    }
+    let previous = if next != NONE { b.node(next).previous } else { b.node(parent).last }
+    if previous != NONE && b.node(previous).kind == .Text && b.node(node).kind == .Text {
+        let text = b.node(node).text.clone()
+        b.tree.nodes[previous].text.push(text)
+        return
+    }
+    b.insert_before(parent, node, next)?
+}
+
+priv fn Builder.add_text(mut b: Builder, text: str) fails { Unreadable } {
+    if text == "" { return }
+    if !b.must_foster() {
+        let last = b.node(b.top()).last
+        if last != NONE && b.node(last).kind == .Text { b.tree.nodes[last].text.push(text); return }
+    }
+    let node = b.add_node(.Text, .Other, text, 0)
+    b.add_child(node)?
+}
+
+priv fn Builder.add_comment(mut b: Builder) fails { Unreadable } {
+    let node = b.add_node(.Comment, .Other, "", 0)
+    b.add_child(node)?
+}
+
+/// Adds an element for the current tag and opens it.
+priv fn Builder.add_element(mut b: Builder) -> u64 fails { Unreadable } {
+    let attributes: u64 = 0
+    if b.token.attributes.len() > 0 {
+        b.tree.attributes.push(std.mem.take(mut b.token.attributes))
+        attributes = b.tree.attributes.len() - 1
+    }
+    let (tag, text) = (b.token.tag, b.token.text.clone())
+    let node = b.add_node(.Element, tag, text, attributes)
+    b.add_child(node)?
+    node
+}
+
+/// Adds an element that cannot have content.
+priv fn Builder.add_empty_element(mut b: Builder) fails { Unreadable } {
+    let _ = b.add_element()?
+    let _ = b.pop()?
+    b.closes_itself = false
+}
+
+/// Adds an element of MathML or SVG.
+priv fn Builder.add_foreign_element(mut b: Builder, space: Space) fails { Unreadable } {
+    for attribute in mut b.token.attributes {
+        match attribute.name {
+            "xlink:href" | "xlink:title" | "xlink:type" => attribute.name = attribute.name[6..].clone(),
+            _ => {},
+        }
+    }
+    let encodes_html = false
+    for attribute in b.token.attributes {
+        let value = attribute.value
+        if attribute.name == "encoding" && (std.text.eq_ignore_ascii_case(value, "text/html")
+            || std.text.eq_ignore_ascii_case(value, "application/xhtml+xml")) { encodes_html = true }
+    }
+    let node = b.add_element()?
+    let tag = b.node(node).tag
+    b.tree.nodes[node].space = space
+    b.tree.nodes[node].holds_html = match space {
+        .Math => tag == .AnnotationXml && encodes_html,
+        .Svg => tag is .Desc | .ForeignObject | .Title,
+        .Html => false,
+    }
+    if b.closes_itself { let _ = b.pop()?; b.closes_itself = false }
+}
+
+priv fn Attribute.cmp(a: Attribute, b: Attribute) -> Ordering {
+    let order = a.name.cmp(b.name)
+    if order == .Equal { a.value.cmp(b.value) } else { order }
+}
+
+priv fn Builder.add_formatting_element(mut b: Builder) fails { Unreadable } {
+    // Go compares the attributes in this order, and writes them in it too.
+    b.token.attributes.sort_by() { (a: Attribute, c: Attribute) -> Ordering => a.cmp(c) }
+    let node = b.add_element()?
+    let same: u64 = 0
+    let at = b.formatting.len()
+    while at > 0 && b.formatting[at - 1] != NONE {
+        at -= 1
+        let other = b.formatting[at]
+        if b.node(other).tag != b.node(node).tag || b.node(other).space != .Html { continue }
+        if b.tree.attributes[b.node(other).attributes] != b.tree.attributes[b.node(node).attributes] { continue }
+        same += 1
+        if same >= 3 { b.remove_formatting(other)? }
+    }
+    b.push_formatting(node)
+}
+
+/// Opens copies of the formatting elements that were cut off.
+priv fn Builder.reopen_formatting(mut b: Builder) fails { Unreadable } {
+    let at = b.formatting.len()
+    while at > 0 && b.formatting[at - 1] != NONE && b.open_index(b.formatting[at - 1]) is .None { at -= 1 }
+    for i in at..b.formatting.len() {
+        let copy = b.copy_element(b.formatting[i])
+        b.add_child(copy)?
+        b.replace_formatting(i, copy)
+    }
+}
+
+/// Chooses the mode that fits the open elements.
+priv fn Builder.reset_mode(mut b: Builder) {
+    let at = b.open.len()
+    while at > 0 {
+        at -= 1
+        let node = b.node(b.open[at])
+        let mode: Option<Mode> = match node.tag {
+            .Td | .Th => .Some(.InCell),
+            .Tr => .Some(.InRow),
+            .Tbody | .Thead | .Tfoot => .Some(.InTableBody),
+            .Caption => .Some(.InCaption),
+            .Colgroup => .Some(.InColumnGroup),
+            .Table => .Some(.InTable),
+            .Head => .Some(.InHead),
+            .Body => .Some(.InBody),
+            .Frameset => .Some(.InFrameset),
+            .Html => .Some(.AfterHead),
+            .Template if node.space == .Html => {
+                b.mode = if b.templates.len() > 0 { .Some(b.templates[b.templates.len() - 1]) } else { .None }
+                return
+            },
+            _ => if at == 0 { .Some(.InBody) } else { .None },
+        }
+        if mode is .Some(_) { b.mode = mode; return }
+    }
+}
+
+/// Runs the current token through the modes until one of them takes it.
+priv fn Builder.read_token(mut b: Builder) fails { Unreadable } {
+    while !(if b.is_in_foreign_content() { b.read_foreign()? } else { b.read_in_mode()? }) {}
+    b.closes_itself = false
+}
+
+/// Acts as if a tag without attributes stood before the current token.
+priv fn Builder.read_implied(mut b: Builder, kind: TokenKind, tag: Tag, name: str) fails { Unreadable } {
+    let token = std.mem.replace(mut b.token, Token { kind, tag, text: name.clone(), attributes: [] })
+    let closes_itself = b.closes_itself
+    b.closes_itself = false
+    b.read_token()?
+    b.token = move token
+    b.closes_itself = closes_itself
+}
+
+/// Each mode returns whether it took the current token.
+priv fn Builder.read_in_mode(mut b: Builder) -> bool fails { Unreadable } {
+    let .Some(mode) = b.mode else { fail b.broken() }
+    match mode {
+        .InHead => b.read_in_head()?,
+        .AfterHead => b.read_after_head()?,
+        .InBody => b.read_in_body()?,
+        .InText => b.read_in_text()?,
+        .InTable => b.read_in_table()?,
+        .InCaption => b.read_in_caption()?,
+        .InColumnGroup => b.read_in_column_group()?,
+        .InTableBody => b.read_in_table_body()?,
+        .InRow => b.read_in_row()?,
+        .InCell => b.read_in_cell()?,
+        .InTemplate => b.read_in_template()?,
+        .AfterBody => b.read_after_body()?,
+        .InFrameset => b.read_in_frameset()?,
+        .AfterFrameset => b.read_after_frameset()?,
+        .AfterAfterBody => b.read_after_after_body()?,
+        .AfterAfterFrameset => b.read_after_after_frameset()?,
+        .IgnoreRest => true,
+    }
+}
+
+priv fn leading_space(text: str) -> u64 {
+    let at: u64 = 0
+    while at < text.len() && is_space(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn is_blank(text: str) -> bool { leading_space(text) == text.len() }
+
+priv fn only_space(text: str) -> str {
+    let out = ""
+    for byte in std.bytes.of_str(text) { if byte < 128 && is_space(byte) { out.push_byte(byte) } }
+    out
+}
+
+/// Adds the space at the start of the current text, and returns whether that is all of it.
+priv fn Builder.take_leading_space(mut b: Builder) -> bool fails { Unreadable } {
+    let size = leading_space(b.token.text)
+    if size == 0 { return false }
+    let space = b.token.text[0..size].clone()
+    b.add_text(space)?
+    b.token.text = b.token.text[size..].clone()
+    b.token.text == ""
+}
+
+/// Reads a text that holds no tags, until its end tag.
+priv fn Builder.start_text(mut b: Builder) fails { Unreadable } {
+    let _ = b.add_element()?
+    b.original = b.mode
+    b.mode = .Some(.InText)
+}
+
+/// As `start_text`, where a text cannot start inside of another one.
+priv fn Builder.start_only_text(mut b: Builder) fails { Unreadable } {
+    if b.original is .Some(_) { fail b.broken() }
+    b.start_text()?
+}
+
+priv fn Builder.end_template(mut b: Builder) fails { Unreadable } {
+    b.close_implied()
+    let at = b.open.len()
+    while at > 0 {
+        at -= 1
+        let node = b.node(b.open[at])
+        if node.tag == .Template && node.space == .Html { b.open.truncate(at); break }
+    }
+    b.clear_formatting()?
+    let _ = b.templates.pop() catch { NotFound { .. } => fail b.broken() }
+    b.reset_mode()
+}
+
+priv fn Builder.read_in_head(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match b.token.kind {
+        .Text => if b.take_leading_space()? { return true },
+        .StartTag => match tag {
+            .Html => return b.read_in_body()?,
+            .Base | .Basefont | .Bgsound | .Link | .Meta => { b.add_empty_element()?; return true },
+            .Noscript | .Noframes | .Style => { b.start_text()?; return true },
+            .Script | .Title => { b.start_only_text()?; return true },
+            .Head => return true,
+            .Template => {
+                // Go ignores everything behind a template in MathML or SVG.
+                for at in b.open { if b.node(at).space != .Html { b.mode = .Some(.IgnoreRest); return true } }
+                let _ = b.add_element()?
+                b.push_border()
+                b.allows_frameset = false
+                b.mode = .Some(.InTemplate)
+                b.templates.push(.InTemplate)
+                return true
+            },
+            _ => {},
+        },
+        .EndTag => match tag {
+            .Head => { let _ = b.pop()?; b.mode = .Some(.AfterHead); return true },
+            .Body | .Html | .Br => {},
+            .Template => { if b.has_open_template() { b.end_template()? }; return true },
+            _ => return true,
+        },
+        .Comment => { b.add_comment()?; return true },
+        .Doctype => return true,
+        .End => {},
+    }
+    b.read_implied(.EndTag, .Head, "head")?
+    false
+}
+
+priv fn Builder.read_after_head(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match b.token.kind {
+        .Text => if b.take_leading_space()? { return true },
+        .StartTag => match tag {
+            .Html => return b.read_in_body()?,
+            .Body => { let _ = b.add_element()?; b.allows_frameset = false; b.mode = .Some(.InBody); return true },
+            .Frameset => { let _ = b.add_element()?; b.mode = .Some(.InFrameset); return true },
+            .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => {
+                b.push_open(HEAD)?
+                let is_taken = b.read_in_head()?
+                b.remove_open(HEAD)?
+                return is_taken
+            },
+            .Head => return true,
+            _ => {},
+        },
+        .EndTag => match tag {
+            .Body | .Html | .Br => {},
+            .Template => return b.read_in_head()?,
+            _ => return true,
+        },
+        .Comment => { b.add_comment()?; return true },
+        .Doctype => return true,
+        .End => {},
+    }
+    b.read_implied(.StartTag, .Body, "body")?
+    b.allows_frameset = true
+    b.token.kind == .End
+}
+
+priv fn without_first_line_end(text: str) -> str {
+    let from: u64 = if text.starts_with("\r\n") { 2 } else if text.starts_with("\r") || text.starts_with("\n") { 1 } else { 0 }
+    text[from..].clone()
+}
+
+priv fn Builder.read_in_body(mut b: Builder) -> bool fails { Unreadable } {
+    match b.token.kind {
+        .Text => {
+            let text = b.token.text.clone()
+            let node = b.node(b.current()?)
+            if node.tag is .Pre | .Listing && node.first == NONE { text = without_first_line_end(text) }
+            if text.contains("\0") { text = text.replace("\0", "") }
+            if text == "" { return true }
+            b.reopen_formatting()?
+            b.add_text(text)?
+            if b.allows_frameset && !is_blank(text) { b.allows_frameset = false }
+            true
+        },
+        .StartTag => b.read_start_in_body()?,
+        .EndTag => b.read_end_in_body()?,
+        .Comment => { b.add_comment()?; true },
+        .Doctype => true,
+        .End => {
+            if b.templates.len() == 0 { return true }
+            b.mode = .Some(.InTemplate)
+            false
+        },
+    }
+}
+
+/// Opens an element in the text, with copies of the formatting elements that were cut off.
+priv fn Builder.add_phrase(mut b: Builder) fails { Unreadable } {
+    b.reopen_formatting()?
+    let _ = b.add_element()?
+}
+
+/// Opens an element that ends a paragraph.
+priv fn Builder.add_block(mut b: Builder) fails { Unreadable } {
+    b.close_paragraph()
+    let _ = b.add_element()?
+}
+
+/// Opens an item of a list, after the one before it.
+priv fn Builder.add_item(mut b: Builder, tags: [Tag]) fails { Unreadable } {
+    b.allows_frameset = false
+    let at = b.open.len()
+    while at > 0 {
+        at -= 1
+        let node = b.node(b.open[at])
+        if has_tag(tags, node.tag) { b.open.truncate(at); break }
+        if is_special(node.tag, node.space) && !(node.tag is .Address | .Div | .P) { break }
+    }
+    b.add_block()?
+}
+
+priv fn Builder.read_start_in_body(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match tag {
+        // The attributes of these two elements have no use here.
+        .Html => {},
+        .Body => if !b.has_open_template() && b.open.len() >= 2 && b.node(b.open[1]).tag == .Body { b.allows_frameset = false },
+        .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => return b.read_in_head()?,
+        .Frameset => {
+            if !b.allows_frameset || b.open.len() < 2 || b.node(b.open[1]).tag != .Body { return true }
+            b.detach(b.open[1])
+            b.open.truncate(1)
+            let _ = b.add_element()?
+            b.mode = .Some(.InFrameset)
+        },
+        .Address | .Article | .Aside | .Blockquote | .Center | .Details | .Dialog | .Dir | .Div | .Dl | .Fieldset | .Figcaption
+        | .Figure | .Footer | .Header | .Hgroup | .Main | .Menu | .Nav | .Ol | .P | .Search | .Section | .Summary | .Ul
+        | .Plaintext => b.add_block()?,
+        .H1 | .H2 | .H3 | .H4 | .H5 | .H6 => {
+            b.close_paragraph()
+            if b.node(b.top()).tag is .H1 | .H2 | .H3 | .H4 | .H5 | .H6 { let _ = b.pop()? }
+            let _ = b.add_element()?
+        },
+        .Pre | .Listing => { b.add_block()?; b.allows_frameset = false },
+        .Form => {
+            let has_template = b.has_open_template()
+            if b.form != NONE && !has_template { return true }
+            b.close_paragraph()
+            let node = b.add_element()?
+            if !has_template { b.form = node }
+        },
+        .Li => b.add_item([.Li])?,
+        .Dd | .Dt => b.add_item([.Dd, .Dt])?,
+        .Button => {
+            if b.has_in_scope(.Default, [.Button]) { b.close_implied(); let _ = b.pop_until(.Default, [.Button]) }
+            b.add_phrase()?
+            b.allows_frameset = false
+        },
+        .A => {
+            let at = b.formatting.len()
+            while at > 0 && b.formatting[at - 1] != NONE {
+                at -= 1
+                let node = b.formatting[at]
+                if b.node(node).tag == .A {
+                    b.end_formatting(.A, "a")?
+                    b.remove_open(node)?
+                    b.remove_formatting(node)?
+                    break
+                }
+            }
+            b.reopen_formatting()?
+            b.add_formatting_element()?
+        },
+        .B | .Big | .Code | .Em | .Font | .I | .S | .Small | .Strike | .Strong | .Tt | .U => {
+            b.reopen_formatting()?
+            b.add_formatting_element()?
+        },
+        .Nobr => {
+            b.reopen_formatting()?
+            if b.has_in_scope(.Default, [.Nobr]) { b.end_formatting(.Nobr, "nobr")?; b.reopen_formatting()? }
+            b.add_formatting_element()?
+        },
+        .Applet | .Marquee | .Object => { b.add_phrase()?; b.push_border(); b.allows_frameset = false },
+        // Without a doctype, a table can stand in a paragraph.
+        .Table => { let _ = b.add_element()?; b.allows_frameset = false; b.mode = .Some(.InTable) },
+        .Area | .Br | .Embed | .Img | .Keygen | .Wbr => { b.reopen_formatting()?; b.add_empty_element()?; b.allows_frameset = false },
+        .Input => {
+            let _ = b.pop_until(.Default, [.Select])
+            b.reopen_formatting()?
+            let is_hidden = b.is_hidden_input()
+            b.add_empty_element()?
+            if !is_hidden { b.allows_frameset = false }
+        },
+        .Param | .Source | .Track => b.add_empty_element()?,
+        .Hr => {
+            if b.has_in_scope(.Button, [.P]) { b.close_implied(.P); let _ = b.pop_until(.Default, [.P]) }
+            if b.has_in_scope(.Default, [.Select]) { b.close_implied() }
+            b.add_empty_element()?
+            b.allows_frameset = false
+        },
+        .Image => { b.token.tag = .Img; b.token.text = "img"; return false },
+        .Textarea => { b.start_only_text()?; b.allows_frameset = false },
+        .Xmp => { b.close_paragraph(); b.reopen_formatting()?; b.allows_frameset = false; b.start_text()? },
+        .Iframe => { b.allows_frameset = false; b.start_text()? },
+        .Noembed | .Noscript => b.start_text()?,
+        .Select => if !b.pop_until(.Default, [.Select]) { b.add_phrase()?; b.allows_frameset = false },
+        .Option | .Optgroup => {
+            if b.has_in_scope(.Default, [.Select]) { b.close_implied(if tag == .Option { .Optgroup } else { .Other }) }
+            else if b.node(b.top()).tag == .Option { let _ = b.pop()? }
+            b.add_phrase()?
+        },
+        .Rb | .Rtc => { if b.has_in_scope(.Default, [.Ruby]) { b.close_implied() }; let _ = b.add_element()? },
+        .Rp | .Rt => { if b.has_in_scope(.Default, [.Ruby]) { b.close_implied(.Rtc) }; let _ = b.add_element()? },
+        .Math | .Svg => { b.reopen_formatting()?; b.add_foreign_element(if tag == .Math { .Math } else { .Svg })? },
+        .Caption | .Col | .Colgroup | .Frame | .Head | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr => {},
+        _ => b.add_phrase()?,
+    }
+    true
+}
+
+priv fn Builder.is_hidden_input(b: Builder) -> bool {
+    for attribute in b.token.attributes {
+        if attribute.name == "type" && std.text.eq_ignore_ascii_case(attribute.value, "hidden") { return true }
+    }
+    false
+}
+
+priv fn Builder.read_end_in_body(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match tag {
+        .Body => if b.has_in_scope(.Default, [.Body]) { b.mode = .Some(.AfterBody) },
+        .Html => {
+            if !b.has_in_scope(.Default, [.Body]) { return true }
+            b.read_implied(.EndTag, .Body, "body")?
+            return false
+        },
+        .Address | .Article | .Aside | .Blockquote | .Button | .Center | .Details | .Dialog | .Dir | .Div | .Dl | .Fieldset
+        | .Figcaption | .Figure | .Footer | .Header | .Hgroup | .Listing | .Main | .Menu | .Nav | .Ol | .Pre | .Search | .Section
+        | .Select | .Summary | .Ul => if b.has_in_scope(.Default, [tag]) { b.close_implied(); let _ = b.pop_until(.Default, [tag]) },
+        .Form => b.end_form()?,
+        .P => {
+            if !b.has_in_scope(.Button, [.P]) { b.read_implied(.StartTag, .P, "p")? }
+            b.close_paragraph()
+        },
+        .Li => { let _ = b.pop_until(.ListItem, [.Li]) },
+        .Dd | .Dt => { let _ = b.pop_until(.Default, [tag]) },
+        .H1 | .H2 | .H3 | .H4 | .H5 | .H6 => { let _ = b.pop_until(.Default, [.H1, .H2, .H3, .H4, .H5, .H6]) },
+        .A | .B | .Big | .Code | .Em | .Font | .I | .Nobr | .S | .Small | .Strike | .Strong | .Tt | .U => {
+            let name = b.token.text.clone()
+            b.end_formatting(tag, name)?
+        },
+        .Applet | .Marquee | .Object => if b.pop_until(.Default, [tag]) { b.clear_formatting()? },
+        .Br => { b.token.kind = .StartTag; return false },
+        .Template => return b.read_in_head()?,
+        _ => { let name = b.token.text.clone(); b.end_other(tag, name) },
+    }
+    true
+}
+
+priv fn Builder.end_form(mut b: Builder) fails { Unreadable } {
+    let found = b.index_in_scope(.Default, [.Form])
+    if b.has_open_template() {
+        let .Some(at) = found else { return }
+        b.close_implied()
+        if at >= b.open.len() { fail b.broken() }
+        if b.node(b.open[at]).tag == .Form { let _ = b.pop_until(.Default, [.Form]) }
+        return
+    }
+    let form = b.form
+    b.form = NONE
+    let .Some(at) = found else { return }
+    if form == NONE || b.open[at] != form { return }
+    b.close_implied()
+    b.remove_open(form)?
+}
+
+/// Closes a formatting element even if it overlaps with a block. Both are split up so that they nest. The HTML standard
+/// calls this the adoption agency algorithm.
+priv fn Builder.end_formatting(mut b: Builder, tag: Tag, name: str) fails { Unreadable } {
+    let current = b.current()?
+    if b.node(current).kind == .Element && b.node(current).text == name && !b.node(current).is_formatting { let _ = b.pop()?; return }
+    for _ in 0..8u64 {
+        let element = NONE
+        let at = b.formatting.len()
+        while at > 0 && b.formatting[at - 1] != NONE && element == NONE {
+            at -= 1
+            if b.node(b.formatting[at]).tag == tag { element = b.formatting[at] }
+        }
+        if element == NONE { b.end_other(tag, name); return }
+        let .Some(element_at) = b.open_index(element) else { b.remove_formatting(element)?; return }
+        if !b.has_in_scope(.Default, [tag]) { return }
+        let block = NONE
+        for node in b.open.view_of()[element_at..] {
+            if is_special(b.node(node).tag, b.node(node).space) { block = node; break }
+        }
+        if block == NONE { b.open.truncate(element_at); b.remove_formatting(element)?; return }
+        if element_at == 0 { fail b.broken() }
+        let ancestor = b.open[element_at - 1]
+        let .Some(bookmark) = b.formatting_index(element) else { fail b.broken() }
+
+        // Put copies of the formatting elements in between around the block.
+        let last = block
+        let .Some(place) = b.open_index(block) else { fail b.broken() }
+        let count: u64 = 0
+        while true {
+            count += 1
+            if place == 0 { fail b.broken() }
+            place -= 1
+            let node = b.open[place]
+            if node == element { break }
+            let found = b.formatting_index(node)
+            if count > 3 && found is .Some(found_at) {
+                b.remove_formatting(node)?
+                if found_at <= bookmark { bookmark -= 1 }
+                continue
+            }
+            let .Some(found_at) = found else { b.remove_open(node)?; continue }
+            let copy = b.copy_element(node)
+            b.replace_formatting(found_at, copy)
+            b.open[place] = copy
+            if last == block { bookmark = found_at + 1 }
+            b.detach(last)
+            b.append(copy, last)?
+            last = copy
+        }
+        b.detach(last)
+        if is_table_part(b.node(ancestor).tag) { b.foster(last)? } else { b.append(ancestor, last)? }
+
+        // Put a copy of the element around the content of the block.
+        let copy = b.copy_element(element)
+        b.move_children(copy, block)
+        b.append(block, copy)?
+        if b.formatting_index(element) is .Some(old) && old < bookmark { bookmark -= 1 }
+        b.remove_formatting(element)?
+        b.insert_formatting(bookmark, copy)?
+        b.remove_open(element)?
+        let .Some(block_at) = b.open_index(block) else { fail b.broken() }
+        b.insert_open(block_at + 1, copy)?
+    }
+}
+
+/// Moves all children to an element that has none yet.
+priv fn Builder.move_children(mut b: Builder, to: u64, from: u64) {
+    let (first, last) = (b.node(from).first, b.node(from).last)
+    let child = first
+    while child != NONE { b.tree.nodes[child].parent = to; child = b.node(child).next }
+    b.tree.nodes[to].first = first
+    b.tree.nodes[to].last = last
+    b.tree.nodes[from].first = NONE
+    b.tree.nodes[from].last = NONE
+}
+
+priv fn Builder.end_other(mut b: Builder, tag: Tag, name: str) {
+    let at = b.open.len()
+    while at > 0 {
+        at -= 1
+        let node = b.node(b.open[at])
+        if node.space == .Html && node.tag == tag && (tag != .Other || node.text == name) { b.open.truncate(at); return }
+        if is_special(node.tag, node.space) { return }
+    }
+}
+
+priv fn Builder.read_in_text(mut b: Builder) -> bool fails { Unreadable } {
+    match b.token.kind {
+        .Text => {
+            let text = b.token.text.clone()
+            let node = b.node(b.current()?)
+            if node.tag == .Textarea && node.first == NONE { text = without_first_line_end(text) }
+            b.add_text(text)?
+            return true
+        },
+        .End | .EndTag => { let _ = b.pop()? },
+        .StartTag | .Comment | .Doctype => {},
+    }
+    b.mode = b.original
+    b.original = .None
+    b.token.kind == .EndTag
+}
+
+priv fn Builder.read_in_table(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match b.token.kind {
+        .Text => {
+            if b.token.text.contains("\0") { b.token.text = b.token.text.replace("\0", "") }
+            if is_table_part(b.current_tag()?) && is_blank(b.token.text) {
+                let text = b.token.text.clone()
+                b.add_text(text)?
+                return true
+            }
+        },
+        .StartTag => match tag {
+            .Caption => {
+                b.clear_to_table()
+                b.push_border()
+                let _ = b.add_element()?
+                b.mode = .Some(.InCaption)
+                return true
+            },
+            .Colgroup => { b.clear_to_table(); let _ = b.add_element()?; b.mode = .Some(.InColumnGroup); return true },
+            .Col => { b.read_implied(.StartTag, .Colgroup, "colgroup")?; return false },
+            .Tbody | .Tfoot | .Thead => { b.clear_to_table(); let _ = b.add_element()?; b.mode = .Some(.InTableBody); return true },
+            .Td | .Th | .Tr => { b.read_implied(.StartTag, .Tbody, "tbody")?; return false },
+            .Table => {
+                if !b.pop_until(.Table, [.Table]) { return true }
+                b.reset_mode()
+                return false
+            },
+            .Style | .Script | .Template => return b.read_in_head()?,
+            .Input => if b.is_hidden_input() { let _ = b.add_element()?; let _ = b.pop()?; return true },
+            .Form => {
+                if b.has_open_template() || b.form != NONE { return true }
+                let _ = b.add_element()?
+                b.form = b.pop()?
+            },
+            _ => {},
+        },
+        .EndTag => match tag {
+            .Table => { if b.pop_until(.Table, [.Table]) { b.reset_mode() }; return true },
+            .Body | .Caption | .Col | .Colgroup | .Html | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr => return true,
+            .Template => return b.read_in_head()?,
+            _ => {},
+        },
+        .Comment => { b.add_comment()?; return true },
+        .Doctype => return true,
+        .End => return b.read_in_body()?,
+    }
+    b.fosters = true
+    let is_taken = b.read_in_body()?
+    b.fosters = false
+    is_taken
+}
+
+/// Closes the caption and goes back to the table. Returns false if there is none.
+priv fn Builder.end_caption(mut b: Builder) -> bool fails { Unreadable } {
+    if !b.pop_until(.Table, [.Caption]) { return false }
+    b.clear_formatting()?
+    b.mode = .Some(.InTable)
+    true
+}
+
+priv fn Builder.read_in_caption(mut b: Builder) -> bool fails { Unreadable } {
+    match (b.token.kind, b.token.tag) {
+        (.StartTag, .Caption | .Col | .Colgroup | .Tbody | .Td | .Tfoot | .Thead | .Tr) | (.EndTag, .Table) => !b.end_caption()?,
+        (.EndTag, .Caption) => { let _ = b.end_caption()?; true },
+        (.EndTag, .Body | .Col | .Colgroup | .Html | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr) => true,
+        _ => b.read_in_body()?,
+    }
+}
+
+priv fn Builder.read_in_column_group(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match b.token.kind {
+        .Text => if b.take_leading_space()? { return true },
+        .Comment => { b.add_comment()?; return true },
+        .Doctype => return true,
+        .StartTag => match tag {
+            .Html => return b.read_in_body()?,
+            .Col => { b.add_empty_element()?; return true },
+            .Template => return b.read_in_head()?,
+            _ => {},
+        },
+        .EndTag => match tag {
+            .Colgroup => {
+                if b.current_tag()? == .Colgroup { let _ = b.pop()?; b.mode = .Some(.InTable) }
+                return true
+            },
+            .Col => return true,
+            .Template => return b.read_in_head()?,
+            _ => {},
+        },
+        .End => return b.read_in_body()?,
+    }
+    if b.current_tag()? != .Colgroup { return true }
+    let _ = b.pop()?
+    b.mode = .Some(.InTable)
+    false
+}
+
+priv fn Builder.read_in_table_body(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match (b.token.kind, tag) {
+        (.StartTag, .Tr) => { b.clear_to_table_body(); let _ = b.add_element()?; b.mode = .Some(.InRow); true },
+        (.StartTag, .Td | .Th) => { b.read_implied(.StartTag, .Tr, "tr")?; false },
+        (.StartTag, .Caption | .Col | .Colgroup | .Tbody | .Tfoot | .Thead) | (.EndTag, .Table) => {
+            if !b.pop_until(.Table, [.Tbody, .Thead, .Tfoot]) { return true }
+            b.mode = .Some(.InTable)
+            false
+        },
+        (.EndTag, .Tbody | .Tfoot | .Thead) => {
+            if b.has_in_scope(.Table, [tag]) {
+                b.clear_to_table_body()
+                let _ = b.pop()?
+                b.mode = .Some(.InTable)
+            }
+            true
+        },
+        (.EndTag, .Body | .Caption | .Col | .Colgroup | .Html | .Td | .Th | .Tr) => true,
+        (.Comment, _) => { b.add_comment()?; true },
+        _ => b.read_in_table()?,
+    }
+}
+
+/// Closes the row and goes back to the body of the table. Returns false if there is none.
+priv fn Builder.end_row(mut b: Builder) -> bool fails { Unreadable } {
+    if !b.has_in_scope(.Table, [.Tr]) { return false }
+    b.clear_to_row()
+    let _ = b.pop()?
+    b.mode = .Some(.InTableBody)
+    true
+}
+
+priv fn Builder.read_in_row(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match (b.token.kind, tag) {
+        (.StartTag, .Td | .Th) => {
+            b.clear_to_row()
+            let _ = b.add_element()?
+            b.push_border()
+            b.mode = .Some(.InCell)
+            true
+        },
+        (.StartTag, .Caption | .Col | .Colgroup | .Tbody | .Tfoot | .Thead | .Tr) | (.EndTag, .Table) => !b.end_row()?,
+        (.EndTag, .Tr) => { let _ = b.end_row()?; true },
+        (.EndTag, .Tbody | .Tfoot | .Thead) => !b.has_in_scope(.Table, [tag]) || !b.end_row()?,
+        (.EndTag, .Body | .Caption | .Col | .Colgroup | .Html | .Td | .Th) => true,
+        _ => b.read_in_table()?,
+    }
+}
+
+priv fn Builder.read_in_cell(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match (b.token.kind, tag) {
+        (.StartTag, .Caption | .Col | .Colgroup | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr) => {
+            if !b.pop_until(.Table, [.Td, .Th]) { return true }
+            b.clear_formatting()?
+            b.mode = .Some(.InRow)
+            false
+        },
+        (.EndTag, .Td | .Th) => {
+            if !b.pop_until(.Table, [tag]) { return true }
+            b.clear_formatting()?
+            b.mode = .Some(.InRow)
+            true
+        },
+        (.EndTag, .Body | .Caption | .Col | .Colgroup | .Html) => true,
+        (.EndTag, .Table | .Tbody | .Tfoot | .Thead | .Tr) => {
+            if !b.has_in_scope(.Table, [tag]) { return true }
+            if b.pop_until(.Table, [.Td, .Th]) { b.clear_formatting()? }
+            b.mode = .Some(.InRow)
+            false
+        },
+        _ => b.read_in_body()?,
+    }
+}
+
+priv fn Builder.read_in_template(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match b.token.kind {
+        .Text | .Comment | .Doctype => b.read_in_body()?,
+        .StartTag => {
+            let mode: Mode = match tag {
+                .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => return b.read_in_head()?,
+                .Caption | .Colgroup | .Tbody | .Tfoot | .Thead => .InTable,
+                .Col => .InColumnGroup,
+                .Tr => .InTableBody,
+                .Td | .Th => .InRow,
+                _ => .InBody,
+            }
+            if b.templates.len() == 0 { fail b.broken() }
+            b.templates[b.templates.len() - 1] = mode
+            b.mode = .Some(mode)
+            false
+        },
+        .EndTag => tag != .Template || b.read_in_head()?,
+        .End => {
+            if !b.has_open_template() { return true }
+            b.end_template()?
+            false
+        },
+    }
+}
+
+priv fn Builder.read_after_body(mut b: Builder) -> bool fails { Unreadable } {
+    let is_html = b.token.tag == .Html
+    match b.token.kind {
+        .End => return true,
+        .Text => if is_blank(b.token.text) { return b.read_in_body()? },
+        .StartTag => if is_html { return b.read_in_body()? },
+        .EndTag => if is_html { b.mode = .Some(.AfterAfterBody); return true },
+        .Comment => {
+            if b.open.len() == 0 || b.node(b.open[0]).tag != .Html { fail b.broken() }
+            let node = b.add_node(.Comment, .Other, "", 0)
+            b.append(b.open[0], node)?
+            return true
+        },
+        .Doctype => {},
+    }
+    b.mode = .Some(.InBody)
+    false
+}
+
+priv fn Builder.read_in_frameset(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match b.token.kind {
+        .Comment => b.add_comment()?,
+        .Text => { let space = only_space(b.token.text); b.add_text(space)? },
+        .StartTag => match tag {
+            .Html => return b.read_in_body()?,
+            .Frameset => { let _ = b.add_element()? },
+            .Frame => b.add_empty_element()?,
+            .Noframes => return b.read_in_head()?,
+            _ => {},
+        },
+        .EndTag => if tag == .Frameset && b.current_tag()? != .Html {
+            let _ = b.pop()?
+            if b.current_tag()? != .Frameset { b.mode = .Some(.AfterFrameset) }
+        },
+        .Doctype | .End => {},
+    }
+    true
+}
+
+priv fn Builder.read_after_frameset(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match b.token.kind {
+        .Comment => b.add_comment()?,
+        .Text => { let space = only_space(b.token.text); b.add_text(space)? },
+        .StartTag => match tag {
+            .Html => return b.read_in_body()?,
+            .Noframes => return b.read_in_head()?,
+            _ => {},
+        },
+        .EndTag => if tag == .Html { b.mode = .Some(.AfterAfterFrameset) },
+        .Doctype | .End => {},
+    }
+    true
+}
+
+priv fn Builder.read_after_after_body(mut b: Builder) -> bool fails { Unreadable } {
+    match b.token.kind {
+        // A comment here belongs to the document, which nobody reads.
+        .End | .Comment => return true,
+        .Text => if is_blank(b.token.text) { return b.read_in_body()? },
+        .StartTag => if b.token.tag == .Html { return b.read_in_body()? },
+        .Doctype => return b.read_in_body()?,
+        .EndTag => {},
+    }
+    b.mode = .Some(.InBody)
+    false
+}
+
+priv fn Builder.read_after_after_frameset(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match b.token.kind {
+        .Text => {
+            let space = only_space(b.token.text)
+            if space == "" { return true }
+            b.token.text = space
+            b.read_in_body()?
+        },
+        .StartTag => match tag {
+            .Html => b.read_in_body()?,
+            .Noframes => b.read_in_head()?,
+            _ => true,
+        },
+        .Doctype => b.read_in_body()?,
+        .Comment | .EndTag | .End => true,
+    }
+}
+
+/// Whether the current token stands in MathML or SVG.
+priv fn Builder.is_in_foreign_content(b: Builder) -> bool {
+    if b.open.len() == 0 { return false }
+    let node = b.node(b.open[b.open.len() - 1])
+    let (kind, tag) = (b.token.kind, b.token.tag)
+    if node.space == .Html || kind == .End { return false }
+    if is_math_text(node) && (kind == .Text || kind == .StartTag && !(tag is .Mglyph | .Malignmark)) { return false }
+    if node.space == .Math && node.tag == .AnnotationXml && kind == .StartTag && tag == .Svg { return false }
+    !(node.holds_html && (kind == .StartTag || kind == .Text))
+}
+
+priv fn is_math_text(node: Node) -> bool { node.space == .Math && node.tag is .Mi | .Mo | .Mn | .Ms | .Mtext }
+
+priv fn Builder.read_foreign(mut b: Builder) -> bool fails { Unreadable } {
+    match b.token.kind {
+        .Text => {
+            let text = b.token.text.clone()
+            if b.allows_frameset { b.allows_frameset = is_blank(text.replace("\0", "")) }
+            b.add_text(if text.contains("\0") { text.replace("\0", "\u{fffd}") } else { text })?
+            true
+        },
+        .Comment => { b.add_comment()?; true },
+        .StartTag => b.read_start_in_foreign()?,
+        .EndTag => b.read_end_in_foreign()?,
+        .Doctype | .End => true,
+    }
+}
+
+priv fn Builder.read_start_in_foreign(mut b: Builder) -> bool fails { Unreadable } {
+    let ends_foreign = breaks_out(b.token.tag)
+    if b.token.tag == .Font {
+        for attribute in b.token.attributes { if attribute.name is "color" | "face" | "size" { ends_foreign = true } }
+    }
+    if ends_foreign {
+        let at = b.open.len()
+        while at > 0 {
+            let node = b.node(b.open[at - 1])
+            if node.space == .Html || node.holds_html || is_math_text(node) { b.open.truncate(at); break }
+            at -= 1
+        }
+        return b.read_in_mode()?
+    }
+    let space = b.node(b.current()?).space
+    if space == .Svg && b.token.text == "foreignobject" { b.token.tag = .ForeignObject; b.token.text = "foreignObject" }
+    b.add_foreign_element(space)?
+    b.tokens.skip_raw()
+    true
+}
+
+priv fn Builder.read_end_in_foreign(mut b: Builder) -> bool fails { Unreadable } {
+    let at = b.open.len()
+    while at > 0 {
+        at -= 1
+        if std.text.eq_fold(b.node(b.open[at]).text, b.token.text) { b.open.truncate(at); return true }
+        if at > 0 && b.node(b.open[at - 1]).space == .Html { break }
+    }
+    b.read_in_mode()?
+}

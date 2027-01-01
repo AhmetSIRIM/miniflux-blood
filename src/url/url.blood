@@ -28,17 +28,27 @@ pub struct Url {
 
 /// Returns the absolute address of `link` in a document at `base`.
 pub fn resolve_link(base: str, link: str) -> str fails { Malformed } {
-    if link.starts_with("//") { return "https:$link" }
-    if link.starts_with("https://") || link.starts_with("http://") { return link.clone() }
-    let parsed = Url.parse(link)?
-    if parsed.scheme != "" { return link.clone() }
-    Url.parse(base)?.resolve(parsed).text()
+    if relative_link(link)? is .Some(parsed) { Url.parse(base)?.resolve(parsed).text() } else { absolute_link(link) }
 }
 
 /// Returns the absolute address of a link, or what `otherwise` is if the link is malformed.
 pub fn resolved(base: str, link: str, otherwise: str) -> str {
     resolve_link(base, link) catch { Malformed { .. } => otherwise.clone() }
 }
+
+/// Returns the absolute address of `link` in a document at an address that is parsed already.
+pub fn Url.resolve_link(base: Url, link: str) -> str fails { Malformed } {
+    if relative_link(link)? is .Some(parsed) { base.resolve(parsed).text() } else { absolute_link(link) }
+}
+
+/// The link in its parts, unless it says by itself which site it belongs to.
+priv fn relative_link(link: str) -> Option<Url> fails { Malformed } {
+    if link.starts_with("//") || link.starts_with("https://") || link.starts_with("http://") { return .None }
+    let parsed = Url.parse(link)?
+    if parsed.scheme == "" { .Some(parsed) } else { .None }
+}
+
+priv fn absolute_link(link: str) -> str { if link.starts_with("//") { "https:$link" } else { link.clone() } }
 
 /// Whether `link` is a complete address of a web page.
 pub fn is_absolute(link: str) -> bool {

@@ -1,0 +1,54 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.html
+
+priv fn read(text: str) -> str { candidates_text(parse_srcset(text)) }
+
+test "srcset with valid candidates" {
+    assert read("example-320w.jpg, example-480w.jpg 1.5x,   example-640,w.jpg 2x, example-640w.jpg 640w") == "example-320w.jpg, example-480w.jpg 1.5x, example-640,w.jpg 2x, example-640w.jpg 640w"
+    assert read("a.png 1x,b.png 2x") == "a.png 1x, b.png 2x"
+    assert read("  a.png   1x  ,   b.png    2x   ") == "a.png 1x, b.png 2x"
+    assert read("http://example.org/example-320w.jpg 320w, http://example.org/example-480w.jpg 1.5x") == "http://example.org/example-320w.jpg 320w, http://example.org/example-480w.jpg 1.5x"
+    assert read("http://example.org/example-320w.jpg 320w,http://example.org/example-480w.jpg 1.5x") == "http://example.org/example-320w.jpg 320w, http://example.org/example-480w.jpg 1.5x"
+    assert read("http://example.org/example-320w.jpg 320w, http://example.org/example-480w.jpg 1.5x, ") == "http://example.org/example-320w.jpg 320w, http://example.org/example-480w.jpg 1.5x"
+    assert read("http://example.org/example-320w.jpg") == "http://example.org/example-320w.jpg"
+    assert read("http://example.org/example,a:b/d.jpg , example-480w.jpg 1.5x") == "http://example.org/example,a:b/d.jpg, example-480w.jpg 1.5x"
+    assert read("http://example.org/example-320w.jpg 320w 240h") == "http://example.org/example-320w.jpg 320w"
+    assert read("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA 1x, image@2x.png 2x") == "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA 1x, image@2x.png 2x"
+    assert read("http://example.org/example(1).jpg 1x") == "http://example.org/example(1).jpg 1x"
+}
+
+test "srcset with invalid candidates" {
+    assert read("") == ""
+    assert read("http://example.org/example-320w.jpg test") == ""
+    assert read("http://example.org/example-320w.jpg 10w 1x") == ""
+    assert read("http://example.org/example-320w.jpg 20h") == ""
+    assert read("http://example.org/example-320w.jpg +1x") == ""
+    assert read("http://example.org/example-320w.jpg 1.x") == ""
+    assert read("http://example.org/example-320w.jpg -1x") == ""
+    assert read("http://example.org/example-320w.jpg 0w") == ""
+    assert read("http://example.org/example-320w.jpg -10w") == ""
+    assert read("http://example.org/example-320w.jpg 10.5w") == ""
+    assert read("http://example.org/example-320w.jpg (1x)") == ""
+    assert read("http://example.org/example-320w.jpg calc(1x, 2x)") == ""
+}
+
+// Our own cases.
+
+test "numbers are written as Go writes them" {
+    assert read("a 1e6x, b 999999x, c 0.0001x, d 0.00001x, e 1.50x, f -0x, g .5x, h 12345678x, i 1_0.5x")
+        == "a 1e+06x, b 999999x, c 0.0001x, d 1e-05x, e 1.5x, f -0x, g 0.5x, h 1.2345678e+07x, i 10.5x"
+    assert read("a 0x1p1x, b 0X1.8P+1x, c 0x_1_0p0_0x, d 0x.8p0x, e 0x1.p-1x, f -0x0p0x, g 0x1p-1074x, h 0x1p-1075x, i 0x1.8p-1075x")
+        == "a 2x, b 3x, c 16x, d 0.5x, e 0.5x, f -0x, g 5e-324x, h 0x, i 5e-324x"
+    assert read("a 0x1x, b 0xp1x, c 0x1p, d 0x1px, e 0x1p1024x, f -0x1p0x, g 0x1__0p0x, h 0x1_p0x, i 0x1p_1x, j 0x1p1_x, k 0x1.2.3p0x, l 0x1gp0x") == ""
+    assert read("a 0x20000000000001p0x, b 0x20000000000003p0x, c 0x10000000000000800000000000000001p0x")
+        == "a 9.007199254740992e+15x, b 9.007199254740996e+15x, c 2.126764793255866e+37x"
+    assert read("a 1e400x, b infx, c nanx, d 1__0x, e _1x, f x, g 1e400x") == ""
+}
+
+test "a comma behind an address ends it, and one in brackets ends nothing" {
+    assert read(",, a,, b 2x, c (1x, 2x) 3x, d 4x") == "a, b 2x, d 4x"
+    assert read("a 1x 2x, b 1w 1x, c 1h 1w, d 1w 1h 1h, e 1é") == "c 1w"
+}

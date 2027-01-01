@@ -1,0 +1,25 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Cleans the entries of a feed, as Miniflux does before it stores them.
+namespace miniflux_blood.processor
+
+/// Removes tracking from the addresses of the entries, and everything harmful from their content. Content that cannot be
+/// cleaned is left out, with a warning.
+pub fn process(mut feed: miniflux_blood.feed.Feed, move room: miniflux_blood.html.Room = miniflux_blood.html.Room {}) needs { std.sys.Stdio } {
+    let feed_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(feed.feed_url)
+    let site_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(feed.site_url)
+    for entry in mut feed.entries {
+        let entry_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(entry.url)
+        if feed_url is .Some(feed_url) && site_url is .Some(site_url) && entry_url is .Some(entry_url) {
+            entry.url = entry_url.without_tracking([feed_url.host_name(), site_url.host_name()])
+        }
+        entry.content = miniflux_blood.html.sanitize(entry.url, entry.content, mut room) catch {
+            miniflux_blood.html.Unreadable { reason } => {
+                std.sys.Stdio.eprintln("the content of ${std.json.encode(entry.url)} is left out: $reason")
+                ""
+            },
+        }
+    }
+}
