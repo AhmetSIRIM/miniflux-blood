@@ -16,6 +16,12 @@
   ],
   "packageRules": [
     {
+      // The character tables come from these modules, so they stay at the versions that Miniflux 2.3.7 has.
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["golang.org/x/net", "golang.org/x/text"],
+      "enabled": false
+    },
+    {
       // The version in the manifests and the setup action in the workflow move together.
       "matchPackageNames": ["anomalyco/blood"],
       "groupName": "Blood",
