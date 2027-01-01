@@ -6,6 +6,10 @@
   Why: our goal is to try Blood on a real kind of server, not to design a product. A difference shows a mistake of
   ours or a gap in Blood.
 
+- Stay on this version of Miniflux, even when a newer one is out. Keep everything else up to date.
+
+  Why: if Miniflux changed too, we could not tell whether a difference comes from us or from its update.
+
 - Keep the notices that the Apache 2.0 license of Miniflux asks for on everything taken over from it: its copyright
   and license lines stay at the top of the file, and a line below them says that we changed it.
 
