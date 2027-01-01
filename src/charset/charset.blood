@@ -1,0 +1,38 @@
+/// Converts documents to UTF-8.
+namespace miniflux_blood.charset
+
+@derive(Eq, Show)
+pub struct Unsupported { pub label: str }
+
+/// Returns `data` as UTF-8, if `label` names an encoding with one byte for each character. Data that is UTF-8 already
+/// stays as it is, because feeds often declare the wrong encoding.
+pub fn to_utf8(label: str, data: [u8]) -> Vec<u8> fails { Unsupported } {
+    if std.bytes.is_valid_utf8(data) { return data.to_vec() }
+    let .Some(upper) = table(std.text.ascii_lower_str(label.trim())) else { fail Unsupported { label: label.clone() } }
+    let text = ""
+    for byte in data {
+        if byte < 128 { text.push_byte(byte) } else { text.push_scalar(upper[(byte - 128).to_u64()].to_u32()) }
+    }
+    std.bytes.of_str(text)
+}
+
+/// Returns a UTF-16 document as UTF-8, or `.None` if `data` is no UTF-16 markup. Without a byte order mark, the "<" at
+/// the start gives the byte order.
+pub fn from_utf16(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 2 { return .None }
+    let little = (data[0] == 0xff && data[1] == 0xfe) || (data[0] == '<' && data[1] == 0)
+    let big = (data[0] == 0xfe && data[1] == 0xff) || (data[0] == 0 && data[1] == '<')
+    if !little && !big { return .None }
+    let units: Vec<u16> = []
+    let at: u64 = if data[0] >= 0xfe { 2 } else { 0 }
+    while at + 1 < data.len() {
+        let (low, high) = if little { (data[at], data[at + 1]) } else { (data[at + 1], data[at]) }
+        units.push(high.to_u16() * 256 + low.to_u16())
+        at += 2
+    }
+    let text = std.utf16.utf16_to_utf8_lossy(units)
+    // A stray byte before a UTF-8 document would turn markup into Chinese characters.
+    let markup = text.trim()
+    if markup.len() < 2 || markup.byte(0) != '<' || markup.byte(1) >= 128 { return .None }
+    .Some(std.bytes.of_str(text))
+}

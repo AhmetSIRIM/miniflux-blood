@@ -1,0 +1,114 @@
+namespace miniflux_blood.xml
+
+/// The document as one line: `<space|name key=value>`, `</space|name>` and the texts in brackets.
+priv fn read_bytes(data: [u8]) -> str fails { Error } {
+    let d = Decoder.new(data.to_vec(), "none")
+    let out = ""
+    while true {
+        let token = d.next()?
+        if token is .None { break }
+        match token {
+            .Some(.Start { name, attributes }) => {
+                out.push("<${name.space}|${name.local}")
+                for a in attributes { out.push(" ${if a.name.space == "" { "" } else { "${a.name.space}|" }}${a.name.local}=${a.value}") }
+                out.push(">")
+            },
+            .Some(.End { name }) => out.push("</${name.space}|${name.local}>"),
+            .Some(.Text(text)) => out.push("[$text]"),
+            .Some(.Instruction { target, .. }) => out.push("?$target"),
+            .Some(.Comment) => out.push("#"),
+            .Some(.Directive) => out.push("!"),
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn read(document: str) -> str fails { Error } { read_bytes(std.bytes.of_str(document))? }
+
+priv fn refusal(document: str) -> str {
+    match try read(document) { .Ok(text) => "read: $text", .Err(e) => "${e.line}: ${e.message}" }
+}
+
+test "a document gives its elements, attributes and texts" {
+    assert read("<?xml version=\"1.0\"?><!DOCTYPE a><a b='1' c=\"2\">x<!-- y --><d/></a>")? == "?xml!<none|a b=1 c=2>[x]#<none|d></none|d></none|a>"
+}
+
+test "brackets and quotes inside of a document type belong to it" {
+    assert read("<!DOCTYPE a [<!ENTITY b \"]>\"><!-- > -->]><a/>")? == "!<none|a></none|a>"
+}
+
+test "prefixes give the namespaces of elements and attributes" {
+    assert read("<a xmlns=\"u:a\" xmlns:p=\"u:p\" p:k=\"v\"><p:b xmlns:p=\"u:q\"/><p:c/></a><d/>")?
+        == "<u:a|a xmlns=u:a xmlns|p=u:p u:p|k=v><u:q|b xmlns|p=u:q></u:q|b><u:p|c></u:p|c></u:a|a><none|d></none|d>"
+}
+
+test "a prefix that nobody declared is its own namespace" { assert read("<dc:a/>")? == "<dc|a></dc|a>" }
+
+test "entities of XML and HTML 4 are read, and others stay" {
+    assert read("<a>&lt;&#65;&#x42;&eacute;&apos; &nope; &check; AT&T &amp</a>")? == "<none|a>[<ABé' &nope; &check; AT&T &amp]</none|a>"
+}
+
+test "attributes without a value, a space or quotes are read" {
+    assert read("<a b c=\"1\"d='2' c=3></a>")? == "<none|a b=b c=1 d=2 c=3></none|a>"
+}
+
+// As in Go, an end that had to be made up has the name as it was written, without its namespace.
+test "the end of an outer element also ends the inner ones" { assert read("<a><b>x</a>")? == "<none|a><none|b>[x]</|b></none|a>" }
+
+test "CDATA is text without entities" { assert read("<a><![CDATA[<b>&lt;]]]></a>")? == "<none|a>[<b>&lt;]]</none|a>" }
+
+test "every line ends with a line feed" {
+    assert read("<a>1\r\n2\r3\n4<![CDATA[\r\n]]></a>")? == "<none|a>[1\n2\n3\n4][\n]</none|a>"
+}
+
+test "characters that XML does not allow are left out" {
+    assert read_bytes([0x3c, 'a', '>', 'x', 1, 0xff, 'y', '<', '/', 'a', '>'])? == "<none|a>[xy]</none|a>"
+}
+
+test "the declared encoding is read" {
+    let latin = std.bytes.of_str("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>caf")
+    for byte in [0xe9u8, 1u8, 0x80u8, '<', '/', 'a', '>'] { latin.push(byte) }
+    assert read_bytes(latin)? == "?xml<none|a>[caf\u{e9}\u{20ac}]</none|a>"
+}
+
+test "a wrong encoding does not matter if the document is UTF-8" {
+    assert read("<?xml version=\"1.0\" encoding=\"koi8-r\"?><a>ü</a>")? == "?xml<none|a>[ü]</none|a>"
+}
+
+test "UTF-16 is read with and without a byte order mark" {
+    assert read_bytes(['<', 0, 'a', 0, '/', 0, '>', 0])? == "<none|a></none|a>"
+    assert read_bytes([0xfe, 0xff, 0, '<', 0, 'a', 0, '/', 0, '>'])? == "<none|a></none|a>"
+}
+
+test "what Miniflux refuses is refused, with the line" {
+    assert refusal("<a>\n") == "2: unexpected EOF"
+    assert refusal("<a>\n</b></a></a>") == "2: unexpected end element </b>"
+    assert refusal("<a>]]></a>") == "1: unescaped ]]> not in CDATA section"
+    assert refusal("<a><!-- -- --></a>") == "1: invalid sequence \"--\" not allowed in comments"
+    assert refusal("<a b=\"<\"/>") == "1: unescaped < inside quoted string"
+    assert refusal("<a b=http://x/>y</a>") == "1: expected /> in element"
+    assert refusal("<a>1 < 2</a>") == "1: expected element name after <"
+    assert refusal("<a>&#1;</a>") == "1: illegal character code"
+    assert refusal("<a><![CDATA[x</a>") == "1: unexpected EOF in CDATA section"
+    assert refusal("<?xml version=\"1.1\"?><a/>") == "1: unsupported version \"1.1\"; only version 1.0 is supported"
+}
+
+test "an encoding that we cannot read is an error and not a wrong text" {
+    let document = std.bytes.of_str("<?xml version=\"1.0\" encoding=\"gbk\"?><a>")
+    document.push(0xc4)
+    assert (try read_bytes(document)) == Result.Err(Error { message: "unsupported encoding \"gbk\"", line: 1 })
+}
+
+test "damaged documents never crash the reader" (seed: u64, mut t: std.Tape) {
+    let data = std.bytes.of_str("<?xml version=\"1.0\" encoding=\"koi8-r\"?><!DOCTYPE a [<!-- -->]><a xmlns:p='u'><p:b c=\"&#x41;\">&amp;<![CDATA[x]]></p:b><d/></a>")
+    for _ in 0..1 + t.pick(6) {
+        let at = t.pick(data.len())
+        if t.pick(3) == 0 { data.truncate(at + 1) } else { data[at] = t.pick(256).to_u8() }
+    }
+    let d = Decoder.new(data.clone())
+    // Every token takes at least one byte or ends an open element, so the reader must get to an end.
+    let steps: u64 = 0
+    while (try d.next()) is .Ok(.Some(_)) { steps += 1 }
+    assert steps <= 2 * data.len()
+}

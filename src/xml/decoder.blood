@@ -1,0 +1,433 @@
+/// A forgiving XML reader.
+///
+/// Miniflux reads feeds with the XML package of Go in its lenient mode. This reader accepts and refuses the same
+/// documents, so that a damaged feed gives the same result on both servers.
+namespace miniflux_blood.xml
+
+@derive(Eq, Show)
+pub struct Name {
+    pub space: str,
+    pub local: str,
+}
+
+@derive(Eq, Show)
+pub struct Attribute {
+    pub name: Name,
+    pub value: str,
+}
+
+/// A piece of a document. An empty element gives a `Start` and an `End`.
+@derive(Eq, Show)
+pub enum Token {
+    Start { name: Name, attributes: Vec<Attribute> },
+    End { name: Name },
+    Text(str),
+    /// The target and the content of `<?target content?>`.
+    Instruction { target: str, content: str },
+    Comment,
+    Directive,
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str,
+    pub line: u64,
+}
+
+/// What ending an element has to undo.
+priv enum Frame {
+    Element(Name),
+    /// The namespace that `prefix` had before the element, if any.
+    Binding { prefix: str, before: Option<str> },
+}
+
+pub struct Decoder {
+    priv data: Vec<u8>,
+    priv at: u64,
+    priv frames: Vec<Frame>,
+    priv spaces: std.BTreeMap<str, str>,
+    priv default_space: str,
+    /// The end that still follows an empty or a wrongly closed element.
+    priv closing: Option<Name>,
+    /// Whether the XML declaration can name an encoding that the rest of the document has.
+    priv converts: bool,
+}
+
+/// Returns a reader of a document as it came from the network. Elements without a namespace get `default_space`.
+///
+/// Characters that XML does not allow are left out: at once if the document counts as UTF-8, and otherwise when its
+/// declaration has told the encoding.
+pub fn Decoder.new(move data: Vec<u8>, default_space: str = "") -> Decoder {
+    if miniflux_blood.charset.from_utf16(data) is .Some(text) { data = text.clone() }
+    let encoding = first_encoding(data)
+    let converts = encoding != "" && !std.text.eq_ignore_ascii_case(encoding, "utf-8")
+    if !converts { data = allowed_only(data) }
+    Decoder { converts, data, at: 0, frames: [], spaces: std.BTreeMap.new<str, str>(), default_space: default_space.clone(), closing: .None }
+}
+
+/// The position after the last token.
+pub fn Decoder.position(d: Decoder) -> u64 { d.at }
+
+/// The part of the document between two positions.
+pub fn Decoder.between(d: Decoder, from: u64, to: u64) -> [u8] { d.data.view_of()[from..to] }
+
+/// Returns the next token, or `.None` at the end of the document.
+pub fn Decoder.next(mut d: Decoder) -> Option<Token> fails { Error } {
+    let closing = std.mem.take(mut d.closing)
+    if move closing is .Some(name) { return .Some(d.end(move name)?) }
+    if d.at >= d.data.len() {
+        if d.frames.len() > 0 { fail d.error("unexpected EOF") }
+        return .None
+    }
+    if d.data[d.at] != '<' { return .Some(.Text(d.text(.Content)?)) }
+    d.at += 1
+    match d.peek()? {
+        '/' => {
+            d.at += 1
+            let name = d.name("expected element name after </")?
+            d.space()
+            if d.take()? != '>' { fail d.error("invalid characters between </${name.local} and >") }
+            .Some(d.end(move name)?)
+        },
+        '?' => { d.at += 1; .Some(d.instruction()?) },
+        '!' => { d.at += 1; .Some(d.declaration()?) },
+        _ => .Some(d.start()?),
+    }
+}
+
+priv fn Decoder.error(d: Decoder, message: str) -> Error {
+    let line: u64 = 1
+    for byte in d.data.view_of()[0..std.num.min(d.at, d.data.len())] { if byte == '\n' { line += 1 } }
+    Error { message: message.clone(), line }
+}
+
+priv fn Decoder.peek(d: Decoder) -> u8 fails { Error } {
+    if d.at >= d.data.len() { fail d.error("unexpected EOF") }
+    d.data[d.at]
+}
+
+priv fn Decoder.take(mut d: Decoder) -> u8 fails { Error } {
+    let byte = d.peek()?
+    d.at += 1
+    byte
+}
+
+priv fn Decoder.space(mut d: Decoder) {
+    while d.at < d.data.len() && is_space(d.data[d.at]) { d.at += 1 }
+}
+
+priv fn Decoder.start(mut d: Decoder) -> Token fails { Error } {
+    let name = d.name("expected element name after <")?
+    let attributes: Vec<Attribute> = []
+    while true {
+        d.space()
+        match d.peek()? {
+            '/' => {
+                d.at += 1
+                if d.take()? != '>' { fail d.error("expected /> in element") }
+                d.closing = .Some(name.clone())
+                break
+            },
+            '>' => { d.at += 1; break },
+            _ => attributes.push(d.attribute()?),
+        }
+    }
+    for attribute in attributes {
+        if attribute.name.space == "xmlns" { d.bind(attribute.name.local, attribute.value) }
+        if attribute.name.space == "" && attribute.name.local == "xmlns" { d.bind("", attribute.value) }
+    }
+    d.frames.push(.Element(name.clone()))
+    for attribute in mut attributes {
+        if attribute.name.space != "" && attribute.name.space != "xmlns" { attribute.name.space = d.space_of(attribute.name.space) }
+    }
+    .Start { name: Name { space: d.space_of(name.space), local: name.local.clone() }, attributes }
+}
+
+priv fn Decoder.attribute(mut d: Decoder) -> Attribute fails { Error } {
+    let name = d.name("expected attribute name in element")?
+    d.space()
+    if d.peek()? != '=' { return Attribute { value: name.local.clone(), name } }
+    d.at += 1
+    d.space()
+    let quote = d.peek()?
+    if quote == '"' || quote == '\'' {
+        d.at += 1
+        return Attribute { name, value: d.text(.Quoted(quote))? }
+    }
+    let from = d.at
+    while true {
+        let byte = d.peek()?
+        if !is_letter(byte) && !is_digit(byte) && byte != '_' && byte != ':' && byte != '-' { break }
+        d.at += 1
+    }
+    Attribute { name, value: std.text.from_utf8_lossy(d.between(from, d.at)) }
+}
+
+priv fn Decoder.bind(mut d: Decoder, prefix: str, space: str) {
+    d.frames.push(.Binding { prefix: prefix.clone(), before: d.spaces.get_cloned(prefix) })
+    d.spaces.insert(prefix.clone(), space.clone())
+}
+
+priv fn Decoder.space_of(d: Decoder, prefix: str) -> str {
+    let wanted = if prefix == "xml" { "http://www.w3.org/XML/1998/namespace" } else { prefix.clone() }
+    match d.spaces.get_cloned(wanted) {
+        .Some(space) => space,
+        .None => if wanted == "" { d.default_space.clone() } else { wanted },
+    }
+}
+
+/// Ends the innermost element. If that has another name, the end of `name` comes again after it.
+priv fn Decoder.end(mut d: Decoder, move name: Name) -> Token fails { Error } {
+    let frame = d.frames.pop() catch { NotFound { .. } => fail d.error("unexpected end element </${name.local}>") }
+    let open = match move frame {
+        .Element(open) => open,
+        .Binding { .. } => fail d.error("unexpected end element </${name.local}>"),
+    }
+    if open.local != name.local {
+        d.closing = .Some(move name)
+        return .End { name: open }
+    }
+    if open.space != name.space {
+        fail d.error("element <${open.local}> in space ${open.space} closed by </${name.local}> in space ${name.space}")
+    }
+    let space = d.space_of(name.space)
+    while d.frames.len() > 0 && (d.frames[d.frames.len() - 1] is .Binding { .. }) {
+        match move (d.frames.pop() catch { NotFound { .. } => break }) {
+            .Binding { prefix, before: .Some(before) } => d.spaces.insert(prefix, before),
+            .Binding { prefix, before: .None } => { let _ = d.spaces.remove(prefix) },
+            .Element(_) => {},
+        }
+    }
+    .End { name: Name { space, local: name.local.clone() } }
+}
+
+priv fn Decoder.instruction(mut d: Decoder) -> Token fails { Error } {
+    let target = d.word("expected target name after <?")?
+    d.space()
+    let from = d.at
+    let end = d.find("?>")?
+    let content = std.text.from_utf8_lossy(d.between(from, end))
+    if target == "xml" {
+        let version = declared("version", content)
+        if version != "" && version != "1.0" { fail d.error("unsupported version \"$version\"; only version 1.0 is supported") }
+        let encoding = declared("encoding", content)
+        if encoding != "" && !std.text.eq_ignore_ascii_case(encoding, "utf-8") {
+            if !d.converts { fail d.error("encoding \"$encoding\" in a document that counts as UTF-8") }
+            let rest = miniflux_blood.charset.to_utf8(encoding, d.between(d.at, d.data.len())) catch {
+                miniflux_blood.charset.Unsupported { label } => fail d.error("unsupported encoding \"$label\"")
+            }
+            d.data.truncate(d.at)
+            d.data.append_copy(allowed_only(rest))
+        }
+    }
+    .Instruction { target, content }
+}
+
+/// Moves behind the next `mark` and returns where it starts.
+priv fn Decoder.find(mut d: Decoder, mark: str) -> u64 fails { Error } {
+    let size = d.data.len()
+    let start = std.bytes.find(d.data.view_of(), d.at, size, mark)
+    if start >= size { d.at = size; fail d.error("unexpected EOF") }
+    d.at = start + mark.len()
+    start
+}
+
+priv fn Decoder.declaration(mut d: Decoder) -> Token fails { Error } {
+    match d.peek()? {
+        '-' => {
+            d.at += 1
+            if d.take()? != '-' { fail d.error("invalid sequence <!- not part of <!--") }
+            let _ = d.find("--")?
+            if d.take()? != '>' { fail d.error("invalid sequence \"--\" not allowed in comments") }
+            .Comment
+        },
+        '[' => {
+            for expected in std.bytes.of_str("[CDATA[") { if d.take()? != expected { fail d.error("invalid <![ sequence") } }
+            .Text(d.text(.Cdata)?)
+        },
+        _ => { d.directive()?; .Directive },
+    }
+}
+
+/// Skips `<!DOCTYPE ...>` and the like. Brackets in quotes and comments do not count, and neither does the first
+/// character, whatever it is.
+priv fn Decoder.directive(mut d: Decoder) fails { Error } {
+    d.at += 1
+    let depth: u64 = 0
+    let quote: u8 = 0
+    while true {
+        let byte = d.take()?
+        if quote != 0 {
+            if byte == quote { quote = 0 }
+        } else if byte == '"' || byte == '\'' {
+            quote = byte
+        } else if byte == '>' {
+            if depth == 0 { return }
+            depth -= 1
+        } else if byte == '<' {
+            if std.bytes.starts_with(d.data.view_of()[d.at..d.data.len()], "!--") {
+                d.at += 3
+                let _ = d.find("-->")?
+            } else { depth += 1 }
+        }
+    }
+}
+
+priv fn Decoder.word(mut d: Decoder, missing: str) -> str fails { Error } {
+    if !is_name_byte(d.peek()?) { fail d.error(missing) }
+    let from = d.at
+    while is_name_byte(d.peek()?) { d.at += 1 }
+    let word = std.text.from_utf8_slice(d.between(from, d.at)) catch { std.Malformed { .. } => fail d.error("invalid XML name") }
+    if !is_name(word) { fail d.error("invalid XML name: $word") }
+    word
+}
+
+priv fn Decoder.name(mut d: Decoder, missing: str) -> Name fails { Error } {
+    let word = d.word(missing)?
+    let parts = word.split(":")
+    if parts.len() > 2 { fail d.error(missing) }
+    if parts.len() == 2 && parts[0] != "" && parts[1] != "" { return Name { space: parts[0].clone(), local: parts[1].clone() } }
+    Name { space: "", local: word }
+}
+
+@derive(Copy) priv enum Place { Content, Cdata, Quoted(u8) }
+
+/// Reads text up to the end of its place. Entities that nobody knows stay as they are.
+priv fn Decoder.text(mut d: Decoder, place: Place) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    // Where the last entity ended. "]]>" does not count if an entity is part of it.
+    let plain_from = d.at
+    while true {
+        if d.at >= d.data.len() {
+            match place {
+                .Content => break,
+                .Cdata => fail d.error("unexpected EOF in CDATA section"),
+                .Quoted(_) => break,
+            }
+        }
+        let byte = d.data[d.at]
+        d.at += 1
+        if byte == '>' && !(place is .Quoted(_)) && d.at - plain_from >= 3 && d.data[d.at - 2] == ']' && d.data[d.at - 3] == ']' {
+            if place is .Content { fail d.error("unescaped ]]> not in CDATA section") }
+            out.truncate(out.len() - 2)
+            break
+        }
+        if place is .Cdata {
+            d.push_text(byte, mut out)
+            continue
+        }
+        if byte == '<' {
+            if place is .Quoted(_) { fail d.error("unescaped < inside quoted string") }
+            d.at -= 1
+            break
+        }
+        if place is .Quoted(quote) && byte == quote { break }
+        if byte == '&' {
+            d.reference(mut out)?
+            plain_from = d.at
+            continue
+        }
+        d.push_text(byte, mut out)
+    }
+    let text = out.to_str() catch { std.Malformed { .. } => fail d.error("invalid UTF-8") }
+    for char in text.chars() { if !is_allowed(char) { fail d.error("illegal character code") } }
+    text
+}
+
+/// Writes a byte of text. Every line ends with a line feed, whatever the document has.
+priv fn Decoder.push_text(d: Decoder, byte: u8, mut out: std.bytes.Bytes) {
+    if byte == '\r' { out.push_byte('\n') } else if byte != '\n' || d.at < 2 || d.data[d.at - 2] != '\r' { out.push_byte(byte) }
+}
+
+/// Reads what follows an `&`.
+priv fn Decoder.reference(mut d: Decoder, mut out: std.bytes.Bytes) fails { Error } {
+    let from = d.at - 1
+    let found: Option<str> = .None
+    if d.peek()? == '#' {
+        d.at += 1
+        let hex = d.peek()? == 'x'
+        if hex { d.at += 1 }
+        let scalar: u64 = 0
+        let digits: u64 = 0
+        while digit(d.peek()?, hex) is .Some(value) {
+            scalar = std.num.min(scalar * (if hex { 16u64 } else { 10u64 }) + value, 0x11_0000u64)
+            digits += 1
+            d.at += 1
+        }
+        if d.peek()? == ';' {
+            d.at += 1
+            if digits > 0 && scalar < 0x11_0000 {
+                let text = ""
+                text.push_scalar(if scalar >= 0xd800 && scalar <= 0xdfff { 0xfffdu32 } else { scalar.to_u32() })
+                found = .Some(text)
+            }
+        }
+    } else {
+        let start = d.at
+        while is_name_byte(d.peek()?) { d.at += 1 }
+        let end = d.at
+        if d.peek()? == ';' {
+            d.at += 1
+            let name = std.text.from_utf8_lossy(d.between(start, end))
+            found = entity(name)
+        }
+    }
+    match found {
+        .Some(text) => out.push_str(text),
+        .None => out.push_bytes(d.between(from, d.at)),
+    }
+}
+
+priv fn digit(byte: u8, hex: bool) -> Option<u64> {
+    if is_digit(byte) { return .Some((byte - '0').to_u64()) }
+    if hex && byte >= 'a' && byte <= 'f' { return .Some((byte - 'a').to_u64() + 10) }
+    if hex && byte >= 'A' && byte <= 'F' { return .Some((byte - 'A').to_u64() + 10) }
+    .None
+}
+
+/// Whether XML 1.0 allows the character in a document.
+pub fn is_allowed(char: u32) -> bool {
+    char == 9 || char == 10 || char == 13 || (char >= 0x20 && char <= 0xd7ff) || (char >= 0xe000 && char <= 0xfffd) || char >= 0x1_0000
+}
+
+/// The value of `name="value"` in an XML declaration, or an empty text.
+pub fn declared(name: str, content: str) -> str {
+    let mark = "$name="
+    let at: u64 = 0
+    while true {
+        let found = content.find_from(mark, at) catch { NotFound { .. } => return "" }
+        let start = found + mark.len() + 1
+        if start > content.len() { return "" }
+        let quote = content.byte(start - 1)
+        if quote == '"' || quote == '\'' {
+            let end = std.bytes.find_byte(content, start, content.len(), quote)
+            return if end < content.len() { content[start..end].clone() } else { "" }
+        }
+        at = content.floor_char_boundary(start)
+    }
+    ""
+}
+
+/// The first `encoding="..."` anywhere in the document, or an empty text.
+priv fn first_encoding(data: [u8]) -> str {
+    let mark = "encoding="
+    let start = std.bytes.find(data, 0, data.len(), mark) + mark.len()
+    if start >= data.len() || (data[start] != '"' && data[start] != '\'') { return "" }
+    let end = std.bytes.find_byte(data, start + 1, data.len(), data[start])
+    if end == data.len() { return "" }
+    std.text.from_utf8_lossy(data[start + 1..end])
+}
+
+/// Leaves out what XML does not allow in a document: control characters and broken UTF-8.
+priv fn allowed_only(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for char in std.text.from_utf8_lossy(data).chars() {
+        let scalar: u32 = char
+        if scalar != 0xfffd && is_allowed(scalar) {
+            let text = ""
+            text.push_char(char)
+            for byte in std.bytes.of_str(text) { out.push(byte) }
+        }
+    }
+    out
+}
