@@ -62,6 +62,21 @@ test "every line ends with a line feed" {
     assert read("<a>1\r\n2\r3\n4<![CDATA[\r\n]]></a>")? == "<none|a>[1\n2\n3\n4][\n]</none|a>"
 }
 
+test "a carriage return is a line feed next to everything that text can have" {
+    assert read("<a b='\r\n1\r'>\r\r\n\n&amp;\r\n&#13;\n]\r]></a>")? == "<none|a b=\n1\n>[\n\n\n&\n\r\n]\n]>]</none|a>"
+}
+
+test "characters that are not allowed are left out of a document, but an entity must not name them" {
+    let text = std.bytes.of_str("\u{1}<a>\u{fffd}\u{fffe}x\u{ffff}\u{2}y\u{ffbd}\u{fffc}</a>\u{3}")
+    assert read_bytes(text)? == "<none|a>[xy\u{ffbd}\u{fffc}]</none|a>"
+    assert read_bytes(std.bytes.of_str("<a b='\u{1}c\u{fffe}'><![CDATA[\u{2}d\u{ffff}]]></a>"))? == "<none|a b=c>[d]</none|a>"
+    assert read_bytes(b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>\xe9\x01f</a>")? == "?xml<none|a>[\u{e9}f]</none|a>"
+    assert read_bytes(b"<a/>\xef")? == read("<a/>")? && read_bytes(b"<a/>\xef\xbf")? == read("<a/>")?
+    assert (try read("<a>&#xfffe;</a>")) is .Err(_)
+    assert (try read("<a>&#1;</a>")) is .Err(_)
+    assert read("<a>&#xfffd;</a>")? == "<none|a>[\u{fffd}]</none|a>"
+}
+
 test "characters that XML does not allow are left out" {
     assert read_bytes([0x3c, 'a', '>', 'x', 1, 0xff, 'y', '<', '/', 'a', '>'])? == "<none|a>[xy]</none|a>"
 }
