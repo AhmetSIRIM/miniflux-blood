@@ -104,17 +104,19 @@ test "addresses in private networks are refused after their names are looked up"
         provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true }) } {
             for address in INSIDE {
                 let reason = refusal(address)
-                assert reason.contains("private address") || reason.contains("bad url")
+                // Blood does not know the short forms of an address at all.
+                let is_short = ["127.1:", "2130706433", "0x7f", "0177"].any(|form| address.contains(form))
+                assert reason.contains(if is_short { "bad url" } else { "private address" })
             }
         }
-        // The same addresses are tried if they are allowed, so the refusal above comes from the check.
+        // This one is tried if it is allowed, so its refusal above comes from the check.
         provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
             assert refusal("http://127.0.0.1:1/").contains("connect")
         }
     }
 }
 
-test "a redirect goes through the same client as the first request, which checks its address as well" {
+test "a redirect goes through the same client as the first request" {
     for address in INSIDE {
         provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
             http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url("http://x.example/"), reply: redirect(address)? })
@@ -165,8 +167,9 @@ test "a server that can be reached cannot redirect to one that cannot" {
             scope {
                 let server = fork { redirect_once(outside, target)? }
                 let reason = refusal(address)
-                assert (std.tasks.Task.join(move server)) is .Ok(_)
+                // Before the wait for the server, which has no end if nobody came.
                 assert reason.contains("private address 127.0.0.1")
+                assert (std.tasks.Task.join(move server)) is .Ok(_)
             }
         }
         assert !has_visitor(inside)?
