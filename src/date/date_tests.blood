@@ -73,3 +73,12 @@ test "an offset of one second west counts as none" {
         assert read("2006-01-02T15:04:05-00:00:02")? == "2006-01-02T15:04:07Z"
     }
 }
+
+test "a year of two digits and a fraction can have a sign" {
+    provide { std.sys.Host } {
+        assert read("02 Jan -5 15:04 GMT")? == "1995-01-02T15:04:00Z"
+        assert read("02 Jan +5 15:04 GMT")? == "2005-01-02T15:04:00Z"
+        assert read("2006-01-02 00:00:00.+ 15:04:05.- -0700")? == "2006-01-02T22:04:05Z"
+        assert read("2006-01-02 00:00:00.-5 15:04:05.0 -0700")? == "none"
+    }
+}
