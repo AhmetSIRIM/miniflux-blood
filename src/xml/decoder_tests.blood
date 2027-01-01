@@ -129,7 +129,7 @@ test "control characters stay out, unless an empty encoding is declared" {
 test "angle brackets are those of HTML 4" { assert read("<a>&lang;&rang;</a>")? == "<none|a>[\u{2329}\u{232a}]</none|a>" }
 
 test "the name xmlns cannot get another meaning" {
-    assert read("<a xmlns:xmlns='u'><xmlns:b/></a>")? == read("<a xmlns:xmlns='v'><xmlns:b/></a>")?.replace("v", "u")
+    assert read("<a xmlns:xmlns='u'><xmlns:b/></a>")?.contains("<xmlns|b></xmlns|b>")
     assert read("<a xmlns='u'><xmlns/></a>")?.contains("<|xmlns>")
 }
 

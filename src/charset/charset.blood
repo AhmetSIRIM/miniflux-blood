@@ -30,10 +30,18 @@ pub fn from_utf16(data: [u8]) -> Option<Vec<u8>> {
     let big = (data[0] == 0xfe && data[1] == 0xff) || (data[0] == 0 && data[1] == '<')
     if !little && !big { return .None }
     let units: Vec<u16> = []
+    let is_paired = false
     let at: u64 = if data[0] >= 0xfe { 2 } else { 0 }
     while at + 1 < data.len() {
         let (low, high) = if little { (data[at], data[at + 1]) } else { (data[at + 1], data[at]) }
-        units.push(high.to_u16() * 256 + low.to_u16())
+        let unit = high.to_u16() * 256 + low.to_u16()
+        // Two second halves of a pair in a row are one mistake for Go.
+        if is_second_half(unit) && !is_paired && units.len() > 0 && is_second_half(units[units.len() - 1]) {
+            units[units.len() - 1] = 0xfffd
+        } else {
+            is_paired = is_second_half(unit) && units.len() > 0 && units[units.len() - 1] / 0x400 == 0x36
+            units.push(unit)
+        }
         at += 2
     }
     if at < data.len() { units.push(0xfffd) }
@@ -43,3 +51,5 @@ pub fn from_utf16(data: [u8]) -> Option<Vec<u8>> {
     if markup.len() < 2 || markup.byte(0) != '<' || markup.byte(1) >= 128 { return .None }
     .Some(std.bytes.of_str(text))
 }
+
+priv fn is_second_half(unit: u16) -> bool { unit / 0x400 == 0x37 }
