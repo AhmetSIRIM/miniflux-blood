@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.url
+
+priv fn clean(feed: str, site: str, text: str) -> str fails { Malformed } {
+    Url.parse(text)?.without_tracking([Url.parse(feed)?.host_name(), Url.parse(site)?.host_name()])
+}
+
+// The cases of the tests of Miniflux.
+
+test "remove tracking params" {
+    assert clean("", "", "https://example.com/page?id=123&utm_source=newsletter&utm_medium=email&fbclid=abc123")? == "https://example.com/page?id=123"
+    assert clean("", "", "https://example.com/page?utm_source=newsletter&utm_medium=email")? == "https://example.com/page"
+    assert clean("", "", "https://example.com/page?id=123&foo=bar")? == "https://example.com/page?id=123&foo=bar"
+    assert clean("", "", "https://example.com/page")? == "https://example.com/page"
+    assert clean("", "", "https://example.com/page?UTM_SOURCE=newsletter&utm_MEDIUM=email")? == "https://example.com/page"
+    assert clean("", "", "https://example.com/page?id=123&utm_source=newsletter#section1")? == "https://example.com/page?id=123#section1"
+    assert clean("", "", "https://example.com/page?utm_source=newsletter#section1")? == "https://example.com/page#section1"
+    assert clean("", "", "https://example.com/page?utm_source=newsletter")? == "https://example.com/page"
+    assert clean("", "", "https://example.com/page?name=John%20Doe&utm_source=newsletter")? == "https://example.com/page?name=John+Doe"
+    assert clean("https://example.com/page", "", "https://example.com/page?ref=test.com")? == "https://example.com/page?ref=test.com"
+    assert clean("https://example.com/page", "http://feed.com", "https://example.com/page?ref=feed.com")? == "https://example.com/page"
+    assert clean("https://example.com/page", "", "https://example.com/page?ref=example.com")? == "https://example.com/page"
+    assert clean("https://example.com", "https://feedburned.com/example", "https://example.com/page?ref=example.com")? == "https://example.com/page"
+    assert clean("https://blog.exploits.club/some-path", "https://feedburned.com/exploit.club", "https://blog.exploits.club/some-path?ref=blog.exploits.club")? == "https://blog.exploits.club/some-path"
+    assert clean("https://example.com/page", "", "https://example.com/foo.jpg?crop/1420x708/format/webp")? == "https://example.com/foo.jpg?crop/1420x708/format/webp"
+    assert clean("https://example.com/page", "", "mailto:user@example.org")? == "mailto:user@example.org"
+    assert clean("https://example.com", "", "https://example.com/?mtm_campaign=2020_august_promo&mtm_source=newsletter&mtm_medium=email&mtm_content=primary-cta")? == "https://example.com/"
+}
+
+// Our own cases.
+
+test "what stays is sorted and escaped anew" {
+    assert clean("", "", "http://x.example/?b=1&utm_a=1&a=2&B=%c3%a9 +&b=0&c")? == "http://x.example/?B=%C3%A9++&a=2&b=1&b=0&c="
+    assert clean("", "", "http://x.example/?b=1&a=2&B=%c3%a9 +")? == "http://x.example/?b=1&a=2&B=%c3%a9 +"
+    assert clean("", "", "http://x.example/?a=%ff&utm_a")? == "http://x.example/?a=%FF"
+}
+
+test "parameters that cannot be read are lost, but hide nothing" {
+    assert clean("", "", "http://x.example/?a;b=1&c=%zz&fbclid=1&d=2")? == "http://x.example/?d=2"
+    assert clean("", "", "http://x.example/?a;b=1&c=%zz")? == "http://x.example/?a;b=1&c=%zz"
+    assert clean("", "", "http://x.example/?utm%5Fa=1&x=1")? == "http://x.example/?x=1"
+}
+
+test "a question mark at the end is cut when there were trackers" {
+    assert clean("", "", "http://x.example/?utm_a=1#why?")? == "http://x.example/#why"
+    assert clean("", "", "http://x.example/?a=1#why?")? == "http://x.example/?a=1#why?"
+}
+
+test "all values of ref go if one of them names the feed" {
+    assert clean("http://feeds.example:80/", "", "http://x.example/?ref=a&ref=feeds.example&b=1")? == "http://x.example/?b=1"
+    assert clean("http://feeds.example", "http://x.example", "http://x.example/?ref=Feeds.example&b=1")? == "http://x.example/?ref=Feeds.example&b=1"
+}
+
+test "a query with too many parameters stays as it is" {
+    let query = "a&".repeat(10_000)
+    assert clean("", "", "http://x.example/?${query}utm_a=1")? == "http://x.example/?${query}utm_a=1"
+    assert clean("", "", "http://x.example/?${"a&".repeat(9_999)}utm_a=1")? != "http://x.example/?${"a&".repeat(9_999)}utm_a=1"
+}

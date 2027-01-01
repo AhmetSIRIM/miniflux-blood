@@ -6,7 +6,7 @@ What this program does differently from Miniflux in the parts that it covers, an
 | --- | --- | --- |
 | Feeds on servers that only speak TLS 1.2 cannot be read. | The TLS client of Blood only speaks TLS 1.3. | [#177](https://github.com/anomalyco/blood/issues/177) |
 | `SSL_CERT_FILE` and `SSL_CERT_DIR` are ignored. | Blood reads the certificates of the system only. | [#13553](https://github.com/anomalyco/blood/issues/13553) |
-| IPv6 addresses with a zone, such as `fe80::1%25eth0`, are refused. Links in a feed that is at such an address, or that names one as its site, stay relative or are left out. | They only have a meaning inside one machine, so no feed needs them. | |
+| IPv6 addresses with a zone, such as `fe80::1%25eth0`, are refused. Links in a feed that is at such an address, or that names one as its site, stay relative or are left out. The address of such an entry stays as the feed writes it. | They only have a meaning inside one machine, so no feed needs them. | |
 | Spaces, the characters ``"<>[]\^`{\|}`` and those outside of ASCII, and a `%` that starts no escape, are escaped in the query of a request and in the `Referer` header, and `[` and `]` also in the path. | The HTTP client of Blood refuses them. Go sends them as they are. | |
 | If the `Location` header of a redirect is no UTF-8, all its bytes outside of ASCII are escaped. Miniflux only does so in the path and the fragment, and refuses such a name of a user. | A `str` of Blood only holds UTF-8. | |
 | The content of a redirect is not read. Miniflux reads its first 2 KiB, so it waits if they come slowly. | They have no use. | |

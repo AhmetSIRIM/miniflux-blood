@@ -1,0 +1,23 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.processor
+
+priv fn feed_with(address: str, content: str) -> miniflux_blood.feed.Feed {
+    let entry = miniflux_blood.feed.Entry {
+        hash: "h", title: "A <b>", url: address.clone(), comments_url: "", language: "", published_at: miniflux_blood.date.Moment { seconds: 0 },
+        content: content.clone(), author: "", reading_time: 0, enclosures: [], tags: [],
+    }
+    miniflux_blood.feed.Feed {
+        title: "T", feed_url: "https://feeds.example/rss", site_url: "https://site.example/", description: "", language: "", icon_url: "",
+        ttl_minutes: 0, entries: [entry],
+    }
+}
+
+test "the addresses of entries lose what only follows readers" {
+    let feed = feed_with("https://site.example/a/b?ref=feeds.example&utm_source=x&page=2", "")
+    process(mut feed)
+    assert feed.entries[0].url == "https://site.example/a/b?page=2"
+    assert feed.entries[0].title == "A <b>" && feed.entries[0].hash == "h"
+}

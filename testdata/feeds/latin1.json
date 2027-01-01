@@ -12,7 +12,7 @@
       "reading_time": 0,
       "tags": [],
       "title": "Crème €",
-      "url": "https://cafe.example/crème"
+      "url": "https://cafe.example/cr%C3%A8me"
     }
   ],
   "feed_url": "http://127.0.0.1:18080/feeds/latin1.xml",

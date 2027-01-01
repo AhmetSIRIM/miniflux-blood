@@ -10,6 +10,7 @@ test "samples give what Miniflux reads from them" {
             count += 1
             let setting = miniflux_blood.feed.Setting { address: "http://127.0.0.1:18080/feeds/${file.name}", now, zones: miniflux_blood.date.Zones.load()? }
             let actual = parse(std.sys.Fs.read("testdata/feeds/${file.name}")?, setting)?
+            miniflux_blood.processor.process(mut actual)
             // The stored results say "now" where the feed has no date.
             let stored = std.sys.Fs.read_text("testdata/feeds/$name.json")?.replace("\"now\"", "\"${now.text()}\"")
             let expected: miniflux_blood.feed.Feed = std.json.decode(stored)?

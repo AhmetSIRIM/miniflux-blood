@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.url
+
+/// A limit of Go. A query with more parameters counts as empty.
+priv const MAX_PARAMETERS: u64 = 10_000
+
+priv struct Parameter { name: Vec<u8>, value: Vec<u8> }
+
+/// Returns the address without the parameters that only tell where a reader comes from. Such an address gets a new
+/// query, sorted by name. `hosts` are those of the feed and its site, which some pages add as "ref".
+pub fn Url.without_tracking(url: Url, hosts: [Vec<u8>]) -> str {
+    let parameters = parse_query(url.query ?? "")
+    parameters.sort_by() { (a: Parameter, b: Parameter) -> Ordering => std.bytes.cmp(a.name, b.name) }
+    let query = ""
+    let has_trackers = false
+    let from: u64 = 0
+    while from < parameters.len() {
+        let name = miniflux_blood.text.lower(miniflux_blood.text.from_bytes(parameters[from].name))
+        let is_tracker = is_tracking(name)
+        let to = from
+        while to < parameters.len() && parameters[to].name == parameters[from].name {
+            if name == "ref" { for host in hosts { if parameters[to].value == host { is_tracker = true } } }
+            to += 1
+        }
+        if is_tracker { has_trackers = true } else {
+            for at in from..to {
+                if query != "" { query.push("&") }
+                query.push("${query_escape(parameters[at].name)}=${query_escape(parameters[at].value)}")
+            }
+        }
+        from = to
+    }
+    if !has_trackers { return url.text() }
+    let cleaned = url.clone()
+    cleaned.query = if query == "" { .None } else { .Some(query) }
+    let text = cleaned.text()
+    // As in Miniflux, this also cuts a question mark at the end of the fragment.
+    if text.ends_with("?") { text[0..text.len() - 1].clone() } else { text }
+}
+
+/// The name of the host without the port, and with its escapes read.
+pub fn Url.host_name(url: Url) -> Vec<u8> {
+    let host = url.host.clone()
+    if (try host.rfind(":")) is .Ok(at) && !host.ends_with("]") { host = host[0..at].clone() }
+    if host.starts_with("[") && host.ends_with("]") { return std.bytes.of_str(host[1..host.len() - 1]) }
+    unescaped(host) catch { Malformed { .. } => std.bytes.of_str(host) }
+}
+
+/// The path with its escapes read.
+pub fn Url.plain_path(url: Url) -> Vec<u8> { unescaped(url.path) catch { Malformed { .. } => std.bytes.of_str(url.path) } }
+
+/// Leaves out the parameters that Go cannot read.
+priv fn parse_query(query: str) -> Vec<Parameter> {
+    let parts = query.split("&")
+    if parts.len() > MAX_PARAMETERS { return [] }
+    let out: Vec<Parameter> = []
+    for part in parts {
+        if part == "" || part.contains(";") { continue }
+        let (name, value, _) = cut(part.replace("+", " "), "=")
+        let .Ok(name) = try unescaped(name) else { continue }
+        let .Ok(value) = try unescaped(value) else { continue }
+        out.push(Parameter { name, value })
+    }
+    out
+}
+
+priv fn query_escape(data: Vec<u8>) -> str {
+    let out = ""
+    std.url.encode_component_bytes(mut out, data)
+    out.replace("%20", "+")
+}
+
+/// Whether a parameter only follows readers around. The name is in lower case, so Miniflux never finds
+/// "__readwiseLocation", which is on its list.
+priv fn is_tracking(name: str) -> bool {
+    if name.starts_with("utm_") || name.starts_with("mtm_") { return true }
+    match name {
+        "fbclid" | "_openstat" | "fb_action_ids" | "fb_action_types" | "fb_ref" | "fb_source" | "fb_comment_id" => true,
+        "hmb_campaign" | "hmb_medium" | "hmb_source" => true,
+        "itm_campaign" | "itm_medium" | "itm_source" => true,
+        "gclid" | "dclid" | "gbraid" | "wbraid" | "gclsrc" => true,
+        "campaign_id" | "campaign_medium" | "campaign_name" | "campaign_source" | "campaign_term" | "campaign_content" => true,
+        "srsltid" | "yclid" | "ysclid" | "twclid" | "msclkid" | "mc_cid" | "mc_eid" | "mc_tc" | "wickedid" => true,
+        "hsa_cam" | "_hsenc" | "__hssc" | "__hstc" | "__hsfp" | "_hsmi" | "hsctatracking" => true,
+        "rb_clickid" | "oly_anon_id" | "oly_enc_id" | "vero_id" | "vero_conv" | "mkt_tok" | "sc_cid" | "_bhlid" => true,
+        "_branch_match_id" | "_branch_referrer" => true,
+        _ => false,
+    }
+}
