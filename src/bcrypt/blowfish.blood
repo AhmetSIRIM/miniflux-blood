@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: Copyright 2010 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+namespace miniflux_blood.bcrypt
+
+/// The state of the cipher Blowfish. `boxes` holds its four boxes of 256 numbers one after the other.
+struct Cipher { keys: [u32; 18], boxes: [u32; 1024] }
+
+fn Cipher.new(key: [u8], salt: [u8]) -> Cipher {
+    let cipher = Cipher { keys: START_KEYS, boxes: START_BOXES }
+    cipher.mix_in(key)
+    cipher.fill(salt)
+    cipher
+}
+
+/// Changes the whole state with `key`.
+fn Cipher.expand(mut c: Cipher, key: [u8]) {
+    c.mix_in(key)
+    c.fill([])
+}
+
+priv fn Cipher.mix_in(mut c: Cipher, key: [u8]) {
+    let at: u64 = 0
+    for i in 0..18u64 {
+        c.keys[i] ^= word(key, at)
+        at = (at + 4) % key.len
+    }
+}
+
+/// Replaces the state by what the cipher makes of its own results, each of them mixed with the next part of `salt`.
+priv fn Cipher.fill(mut c: Cipher, salt: [u8]) {
+    let pair = Pair { left: 0, right: 0 }
+    let at: u64 = 0
+    for i in 0..521u64 {
+        if salt.len > 0 {
+            pair.left ^= word(salt, at)
+            pair.right ^= word(salt, (at + 4) % salt.len)
+            at = (at + 8) % salt.len
+        }
+        pair = c.encrypt(pair)
+        if i < 9 {
+            c.keys[2 * i] = pair.left
+            c.keys[2 * i + 1] = pair.right
+        } else {
+            c.boxes[2 * i - 18] = pair.left
+            c.boxes[2 * i - 17] = pair.right
+        }
+    }
+}
+
+@derive(Copy)
+struct Pair { left: u32, right: u32 }
+
+fn Cipher.encrypt(c: Cipher, pair: Pair) -> Pair {
+    let left = pair.left ^ c.keys[0]
+    let right = pair.right
+    for i in 0..8u64 {
+        right ^= c.mixed(left) ^ c.keys[2 * i + 1]
+        left ^= c.mixed(right) ^ c.keys[2 * i + 2]
+    }
+    Pair { left: right ^ c.keys[17], right: left }
+}
+
+@inline
+priv fn Cipher.mixed(c: Cipher, half: u32) -> u32 {
+    let first = c.boxes[(half >> 24).to_u64()].wrapping_add(c.boxes[256 + ((half >> 16) & 0xff).to_u64()])
+    (first ^ c.boxes[512 + ((half >> 8) & 0xff).to_u64()]).wrapping_add(c.boxes[768 + (half & 0xff).to_u64()])
+}
+
+/// The four bytes of `data` from `at` on, which goes back to its start behind its end.
+fn word(data: [u8], at: u64) -> u32 {
+    let out: u32 = 0
+    for i in 0..4u64 { out = out << 8 | data[(at + i) % data.len].to_u32() }
+    out
+}
