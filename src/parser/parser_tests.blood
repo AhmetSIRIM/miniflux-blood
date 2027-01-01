@@ -3,7 +3,11 @@ namespace miniflux_blood.parser
 test "samples give what Miniflux reads from them" {
     provide { std.sys.Host } {
         let now = miniflux_blood.date.Moment { seconds: 1_136_214_245 }
-        for name in ["blog", "latin1", "pictures", "podcast", "sloppy"] {
+        let count: u64 = 0
+        for file in std.sys.Fs.list("testdata/feeds")? {
+            if !file.name.ends_with(".xml") { continue }
+            let name = file.name[0..file.name.len() - 4].clone()
+            count += 1
             let setting = miniflux_blood.feed.Setting { address: "http://127.0.0.1:18080/feeds/$name.xml", now, zones: miniflux_blood.date.Zones.load()? }
             let actual = parse(std.sys.Fs.read("testdata/feeds/$name.xml")?, setting)?
             // The stored results say "now" where the feed has no date.
@@ -11,6 +15,7 @@ test "samples give what Miniflux reads from them" {
             let expected: miniflux_blood.feed.Feed = std.json.decode(stored)?
             assert actual == expected
         }
+        assert count > 0
     }
 }
 
@@ -40,14 +45,16 @@ test "damaged feeds are read or refused, and never crash the program" (seed: u64
     provide { std.sys.Host } {
         let now = miniflux_blood.date.Moment { seconds: 1_136_214_245 }
         let setting = miniflux_blood.feed.Setting { address: "https://x.example", now, zones: miniflux_blood.date.Zones.load()? }
-        let data = std.sys.Fs.read("testdata/feeds/${if t.pick(2) == 0 { "pictures" } else { "podcast" }}.xml")?
+        let samples = ["blog", "latin1", "pictures", "podcast", "sloppy"]
+        let data = std.sys.Fs.read("testdata/feeds/${samples[t.pick(samples.len())]}.xml")?
         for _ in 0..1 + t.pick(6) {
             let at = t.pick(data.len())
             if t.pick(8) == 0 { data.truncate(at + 1) } else { data[at] = t.pick(256).to_u8() }
         }
-        match try miniflux_blood.rss.parse(move data, setting) {
-            .Ok(feed) => { for entry in feed.entries { assert entry.hash.len() == 64 && entry.title.len() <= 1000 } },
+        match try miniflux_blood.rss.parse(data.clone(), setting) {
+            .Ok(feed) => { for entry in feed.entries { assert entry.hash.len() == 64 && entry.title != "" } },
             .Err(e) => assert e.message != "",
         }
+        let _ = format_of(data)
     }
 }
