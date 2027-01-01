@@ -138,6 +138,12 @@ pub fn Url.request_text(url: Url) -> str fails { Malformed } {
     out
 }
 
+/// Returns the address as the next request names it: only ASCII, and without the user.
+pub fn Url.referrer_text(url: Url) -> str fails { Malformed } {
+    let fragment = if url.fragment == "" { "" } else { "#${with_ascii_only(url.fragment)}" }
+    "${url.request_text()?}$fragment"
+}
+
 /// The user and the password as "user:password", with their escapes read.
 pub fn Url.credentials(url: Url) -> Option<Vec<u8>> {
     let .Some(user) = url.user else { return .None }
@@ -148,8 +154,8 @@ pub fn Url.credentials(url: Url) -> Option<Vec<u8>> {
     .Some(out)
 }
 
-/// Escapes what RFC 3986 does not allow in a path or a query. Go sends these characters as they are, but the HTTP client
-/// of Blood refuses them.
+/// Escapes what RFC 3986 does not allow in a path, a query or a fragment. Go sends these characters as they are in a
+/// query, but the HTTP client of Blood refuses them.
 priv fn with_ascii_only(text: str) -> str {
     let out = ""
     for byte in std.bytes.of_str(text) {

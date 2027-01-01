@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
 /// Gets documents from other servers, in the way that Go and Miniflux do.
 namespace miniflux_blood.fetch
 
@@ -58,14 +62,16 @@ pub fn fetch(address: str) -> Document needs { http.Client, std.sys.Clock } fail
         let target = if http.is_redirect(status) { first_value(headers, "Location") } else { "" }
         if target == "" {
             if status >= 400 { http.Client.close_body_quiet(move body); fail Error.Status { status } }
-            let content = unpacked(read_all(move body, end_ns)?, first_value(headers, "Content-Encoding"))?
+            let content = unpacked(read_all(move body)?, first_value(headers, "Content-Encoding"))?
             if content.len() == 0 { fail Error.Empty }
             return Document { address: url.text(), content }
         }
         // What a redirect has as its content does not matter, so it is not read.
         http.Client.close_body_quiet(move body)
         let next = url.resolve(parsed(target)?)
-        referrer = if url.scheme == "https" && next.scheme == "http" { "" } else { request.url.clone() }
+        referrer = if url.scheme == "https" && next.scheme == "http" { "" } else {
+            url.referrer_text() catch { miniflux_blood.url.Malformed { reason } => fail Error.NoAnswer { reason: "invalid address: $reason" } }
+        }
         url = next
     }
     fail Error.NoAnswer { reason: "stopped after $MAX_REQUESTS redirects" }
@@ -99,7 +105,7 @@ priv fn request_for(url: miniflux_blood.url.Url, referrer: str, remaining: u64) 
         request.headers.set(name, value) catch { e => fail Error.NoAnswer { reason: "$name: $e" } }
     }
     request.timeout = http.ClientTimeout {
-        connect_ms: std.num.min(remaining, 10_000), headers_ms: remaining, total_ms: remaining, idle_ms: remaining,
+        connect_ms: remaining, headers_ms: remaining, total_ms: remaining, idle_ms: remaining,
     }
     request.max_response_bytes = MAX_PACKED_BYTES
     request
@@ -117,7 +123,7 @@ priv fn first_value(headers: http.ClientHeaders, name: str) -> str {
     ""
 }
 
-priv fn read_all(move body: http.BodyHandle, end_ns: u64) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Error } {
+priv fn read_all(move body: http.BodyHandle) -> Vec<u8> needs { http.Client } fails { Error } {
     let out: Vec<u8> = []
     let failure = ""
     while failure == "" {
@@ -125,9 +131,7 @@ priv fn read_all(move body: http.BodyHandle, end_ns: u64) -> Vec<u8> needs { htt
             .Ok(chunk) => {
                 out.append_copy(chunk.data)
                 if chunk.done { break }
-                if out.len() > MAX_PACKED_BYTES { failure = too_large() }
-                // The limits of the client start again with every part that arrives.
-                if std.sys.Clock.now() >= end_ns { failure = "no whole answer within $TOTAL_MS milliseconds" }
+                if out.len() > MAX_PACKED_BYTES { failure = "the server sent more than $MAX_PACKED_BYTES bytes" }
             },
             .Err(e) => { failure = description(e) },
         }
@@ -139,7 +143,7 @@ priv fn read_all(move body: http.BodyHandle, end_ns: u64) -> Vec<u8> needs { htt
 
 /// Returns the document without its compression. Like Miniflux, this knows two kinds by their exact names.
 priv fn unpacked(move data: Vec<u8>, encoding: str) -> Vec<u8> fails { Error } {
-    let name = std.text.ascii_lower_str(encoding)
+    let name = miniflux_blood.text.lower(encoding)
     if name == "gzip" {
         return std.compress.gzip.decompress(data, MAX_BYTES) catch {
             std.compress.gzip.Error.OutputTooLarge => fail Error.NoAnswer { reason: too_large() },

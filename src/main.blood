@@ -9,7 +9,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             return 2
         }
         // Like Miniflux, this refuses addresses in private networks unless it is told otherwise.
-        let allow_private_ips = is_yes(std.sys.Env.var("FETCHER_ALLOW_PRIVATE_NETWORKS") ?? "")
+        let setting = std.sys.Env.var("FETCHER_ALLOW_PRIVATE_NETWORKS") ?? ""
+        let .Some(allow_private_ips) = yes_or_no(setting) else {
+            std.sys.Stdio.eprintln("FETCHER_ALLOW_PRIVATE_NETWORKS is neither yes nor no: $setting")
+            return 1
+        }
         provide {
             std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
             http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips, max_idle_per_host: 0 }),
@@ -49,6 +53,10 @@ fn json_of(address: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs }
 }
 
 /// Reads a setting that is on or off, with the words that Miniflux knows.
-fn is_yes(value: str) -> bool {
-    match std.text.ascii_lower_str(value) { "1" | "yes" | "true" | "on" => true, _ => false }
+fn yes_or_no(value: str) -> Option<bool> {
+    match miniflux_blood.text.lower(miniflux_blood.text.trim(value)) {
+        "1" | "yes" | "true" | "on" => .Some(true),
+        "" | "0" | "no" | "false" | "off" => .Some(false),
+        _ => .None,
+    }
 }
