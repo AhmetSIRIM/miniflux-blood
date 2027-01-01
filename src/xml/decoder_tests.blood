@@ -110,9 +110,9 @@ test "what Miniflux refuses is refused, with the line" {
 }
 
 test "an encoding that we cannot read is an error and not a wrong text" {
-    let document = std.bytes.of_str("<?xml version=\"1.0\" encoding=\"gbk\"?><a>")
+    let document = std.bytes.of_str("<?xml version=\"1.0\" encoding=\"utf-7\"?><a>")
     document.push(0xc4)
-    assert (try read_bytes(document)) == Result.Err(Error { message: "unsupported encoding \"gbk\"", line: 1 })
+    assert (try read_bytes(document)) == Result.Err(Error { message: "unsupported encoding \"utf-7\"", line: 1 })
 }
 
 test "damaged documents never crash the reader" (seed: u64, mut t: std.Tape) {

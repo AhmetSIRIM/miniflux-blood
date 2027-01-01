@@ -1,0 +1,19 @@
+// Written by cmd/tables from what Go reads.
+namespace miniflux_blood.charset
+
+test "every pair of bytes reads as in Go, alone and behind the start of a longer sequence" {
+    assert sum_of_pairs("gbk", b"")? == "ea3a9e67fef2020e9ea884ce7ba117c254ca5bb3e64ff18aa441780807deec00"
+    assert sum_of_pairs("gb18030", b"")? == "ea3a9e67fef2020e9ea884ce7ba117c254ca5bb3e64ff18aa441780807deec00"
+    assert sum_of_pairs("big5", b"")? == "42caab837db089634cd603dc1fc5fd6d6c43a8a641ced545ac3fb6dbd60b014f"
+    assert sum_of_pairs("euc-jp", b"")? == "be860793d054ff0f9ff987fd37d45baae67e5a1e6f47294d32bf92944229ce79"
+    assert sum_of_pairs("shift_jis", b"")? == "8456d4b33992dc29e84ba71c7a008138c28573ef9b71d944f7eb2dd2e8b7fc58"
+    assert sum_of_pairs("euc-kr", b"")? == "41952b43cb6812964e44c0ba1268933ef0d40a8f2be9ae8dba575f8d2e420317"
+    assert sum_of_pairs("iso-2022-jp", b"")? == "2180797e7a61f61019b16e030c7839bada1db55a5b17eacf3ed068a32b1efdbb"
+    assert sum_of_pairs("gb18030", b"\x81\x30")? == "775905df224c91bb05a3aab16612fbdd24af44026090f004c35d90b35f15bacc"
+    assert sum_of_pairs("gb18030", b"\x84\x31")? == "3bc851d9e6eabf0b02a037016f4068bf00f35995b71da2479d42a2b71c8eb8c3"
+    assert sum_of_pairs("gb18030", b"\xe3\x32")? == "9f70dafc8e29dfdb3e863bf1ce9ff17cb6b9861973b8938bc0635286e147b827"
+    assert sum_of_pairs("euc-jp", b"\x8f")? == "fe07471658c59557ce023b63e2960a90cab249c50a3591780190568468dcaed9"
+    assert sum_of_pairs("iso-2022-jp", b"\x1b$B")? == "0f1e8959fb3f34214d3e257613ba4268353bded406aa26d969a03994677e6ded"
+    assert sum_of_pairs("iso-2022-jp", b"\x1b$(D")? == "5af3feaca08d70a2519db890c84607f594c6b4be2914708cd7b5cb418db15e1d"
+    assert sum_of_pairs("iso-2022-jp", b"\x1b(I")? == "d160fc33238bd8cc8b66b6c992837660c91d7ac5c8d287b8cdffedeff33edc2d"
+}

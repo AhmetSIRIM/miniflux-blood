@@ -14,3 +14,62 @@ test "two second halves in a row are one mistake, and a pair before them stays" 
     assert from_utf16(b"<\x00a\x00\x00\xdc\x00\xdc\x00\xdc") == Option.Some(std.bytes.of_str("<a\u{fffd}\u{fffd}"))
     assert from_utf16(b"<\x00a\x00\x00\xd8\x00\xdc\x00\xdc") == Option.Some(std.bytes.of_str("<a\u{10000}\u{fffd}"))
 }
+
+test "a sequence that the end or a bracket cuts off is a mistake, and the bracket stays" {
+    for label in ["gbk", "gb18030", "big5", "euc-jp", "shift_jis", "euc-kr"] {
+        assert to_utf8(label, b"a\x84")? == std.bytes.of_str("a\u{fffd}")
+        assert to_utf8(label, b"\x84<b>")? == std.bytes.of_str("\u{fffd}<b>")
+    }
+    assert to_utf8("gb18030", b"\x81\x30\x81")? == std.bytes.of_str("\u{fffd}0\u{fffd}")
+    assert to_utf8("gb18030", b"\x81\x30<b>")? == std.bytes.of_str("\u{fffd}0<b>")
+    assert to_utf8("euc-jp", b"\x8f\xb0")? == std.bytes.of_str("\u{fffd}")
+    assert to_utf8("euc-jp", b"\x8f\xfe")? == std.bytes.of_str("\u{fffd}\u{fffd}")
+}
+
+test "four bytes of GB18030 reach from U+0080 to U+10FFFF, without the gap between both parts" {
+    assert to_utf8("gb18030", b"\x81\x30\x81\x30\x84\x31\xa4\x39")? == std.bytes.of_str("\u{80}\u{ffff}")
+    assert to_utf8("gb18030", b"\x90\x30\x81\x30\xe3\x32\x9a\x35")? == std.bytes.of_str("\u{10000}\u{10ffff}")
+    assert to_utf8("gb18030", b"\x84\x31\xa5\x30")? == std.bytes.of_str("\u{fffd}1\u{fffd}0")
+    assert to_utf8("gb18030", b"\xe3\x32\x9a\x36")? == std.bytes.of_str("\u{fffd}2\u{fffd}6")
+    // Go lets the second byte reach past nine, where the numbers go on as if the first byte were one higher.
+    assert to_utf8("gb18030", b"\x81\x3a\x81\x30\x82\x30\x81\x30")? == std.bytes.of_str("㒣㒣")
+    assert to_utf8("gbk", b"\x81\x30\x81\x30")? == std.bytes.of_str("\u{fffd}0\u{fffd}0")
+}
+
+test "four pairs of Big5 are two characters each" {
+    assert to_utf8("big5", b"\x88\x62\x88\x64\x88\xa3\x88\xa5")? == std.bytes.of_str("\u{ca}\u{304}\u{ca}\u{30c}\u{ea}\u{304}\u{ea}\u{30c}")
+}
+
+test "escape sequences of ISO-2022-JP choose the characters, and a line feed in place of a pair ends pairs" {
+    assert to_utf8("iso-2022-jp", b"\xff\x1b$@0!\n\x1b(I1\n1")? == std.bytes.of_str("\u{fffd}亜\nｱ\u{fffd}ｱ")
+    assert to_utf8("iso-2022-jp", b"\xff\x1b$B0!\x1b(I1\x1b$(D0!\x1b(Ba")? == std.bytes.of_str("\u{fffd}亜ｱ丂a")
+    assert to_utf8("iso-2022-jp", b"\xff\x1b$B0!\n0!")? == std.bytes.of_str("\u{fffd}亜\n0!")
+    assert to_utf8("iso-2022-jp", b"\xff\x1b$(B\x1b")? == std.bytes.of_str("\u{fffd}\u{fffd}$(B\u{fffd}")
+    // Go takes any byte for the second one of a pair, also a line feed or the start of an escape sequence.
+    assert to_utf8("iso-2022-jp", b"\xff\x1b$B0\n0!0!")? == std.bytes.of_str("\u{fffd}歌亜亜")
+    assert to_utf8("iso-2022-jp", b"\xff\x1b$B0\x1b(B")? == std.bytes.of_str("\u{fffd}貨\u{fffd}")
+}
+
+test "a label of UTF-16 keeps a byte order mark, and puts the lower byte first unless it says otherwise" {
+    assert to_utf8("utf-16", b"\xff\xfea\x00\xff")? == std.bytes.of_str("\u{feff}a\u{fffd}")
+    assert to_utf8("utf-16be", b"\x00\xe9")? == std.bytes.of_str("\u{e9}")
+}
+
+test "encodings that are not safe to read are one mistake" {
+    assert to_utf8("iso-2022-kr", b"<rss>\xff</rss>")? == std.bytes.of_str("\u{fffd}")
+}
+
+/// Returns the SHA-256 of every pair of bytes as UTF-8, each with `before` in front and line breaks behind it, which end
+/// any sequence.
+fn sum_of_pairs(label: str, before: Vec<u8>) -> str fails { Unsupported } {
+    let data: Vec<u8> = []
+    for number in 0u32..65536 {
+        data.append_copy(before)
+        data.push((number / 256).to_u8())
+        data.push((number % 256).to_u8())
+        data.append_copy(b"\n\n\n")
+    }
+    let sum = ""
+    std.enc.push_hex(mut sum, std.crypto.sha256(to_utf8(label, data)?), 32)
+    sum
+}

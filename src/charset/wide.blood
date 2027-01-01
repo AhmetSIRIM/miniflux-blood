@@ -1,0 +1,201 @@
+// SPDX-FileCopyrightText: Copyright 2013 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Reads encodings with up to four bytes for a character, as golang.org/x/text does. What Go counts as a mistake
+/// becomes U+FFFD.
+///
+/// A mistake can take a byte of ASCII with it: a pair that has no character often counts as one mistake, and ISO-2022-JP
+/// does not check second bytes at all. So markup in the encoded text is not always markup in the result.
+namespace miniflux_blood.charset
+
+priv const UNKNOWN: u32 = 0xfffd
+
+/// Reads `data` with `read`, which gives the character at a position outside of ASCII and how many bytes it takes.
+priv fn each(data: [u8], read: u64 -> (u32, u64)) -> str {
+    let text = ""
+    let at: u64 = 0
+    while at < data.len() {
+        let byte = data[at]
+        if byte < 128 { text.push_byte(byte); at += 1; continue }
+        let (char, size) = read(at)
+        text.push_scalar(char)
+        at += size
+    }
+    text
+}
+
+/// Returns the byte at a position, or zero behind the end. Zero never continues a sequence.
+priv fn byte_or_zero(data: [u8], at: u64) -> u64 { if at < data.len() { data[at].to_u64() } else { 0 } }
+
+priv fn char_at(table: [u32], index: u64) -> u32 { if index < table.len() { table[index] } else { UNKNOWN } }
+
+priv fn gbk(data: [u8], at: u64, has_four: bool) -> (u32, u64) {
+    let lead = byte_or_zero(data, at)
+    let trail = byte_or_zero(data, at + 1)
+    if lead == 0x80 { return (0x20ac, 1) }
+    if lead == 0xff { return (UNKNOWN, 1) }
+    let row = (lead - 0x81) * 190
+    if trail >= 0x40 && trail < 0x7f { return (char_at(GBK, row + trail - 0x40), 2) }
+    if trail >= 0x80 && trail < 0xff { return (char_at(GBK, row + trail - 0x41), 2) }
+    // Go takes ten digits for the last byte of four, but also the six bytes behind them for the second one.
+    if has_four && trail >= 0x30 && trail < 0x40 {
+        let third = byte_or_zero(data, at + 2)
+        let fourth = byte_or_zero(data, at + 3)
+        if third >= 0x81 && third < 0xff && fourth >= 0x30 && fourth < 0x3a {
+            return gb18030(((lead - 0x81) * 10 + trail - 0x30) * 1260 + (third - 0x81) * 10 + fourth - 0x30)
+        }
+    }
+    (UNKNOWN, 1)
+}
+
+/// Returns the character of a sequence of four bytes by its number.
+priv fn gb18030(number: u64) -> (u32, u64) {
+    if number >= 189_000 {
+        return if number < 189_000 + 0x10_0000 { ((number - 189_000 + 0x1_0000).to_u32(), 4) } else { (UNKNOWN, 1) }
+    }
+    if number >= 39_420 { return (UNKNOWN, 1) }
+    let (from, to): (u64, u64) = (0, GB18030_RUNS.len())
+    while to - from > 1 {
+        let middle = (from + to) / 2
+        if GB18030_RUNS[middle].0.to_u64() <= number { from = middle } else { to = middle }
+    }
+    let (start, char) = GB18030_RUNS[from]
+    (char + number.to_u32() - start, 4)
+}
+
+priv fn big5(data: [u8]) -> str {
+    let text = ""
+    let at: u64 = 0
+    while at < data.len() {
+        let byte = data[at]
+        if byte < 128 { text.push_byte(byte); at += 1; continue }
+        let lead = byte.to_u64()
+        let trail = byte_or_zero(data, at + 1)
+        if lead == 0x80 || lead == 0xff || trail < 0x40 { text.push_scalar(UNKNOWN); at += 1; continue }
+        at += 2
+        match (lead, trail) {
+            (0x88, 0x62) => text.push("\u{ca}\u{304}"),
+            (0x88, 0x64) => text.push("\u{ca}\u{30c}"),
+            (0x88, 0xa3) => text.push("\u{ea}\u{304}"),
+            (0x88, 0xa5) => text.push("\u{ea}\u{30c}"),
+            _ => {
+                let row = (lead - 0x81) * 157
+                if trail < 0x7f { text.push_scalar(char_at(BIG5, row + trail - 0x40)) }
+                else if trail >= 0xa1 && trail < 0xff { text.push_scalar(char_at(BIG5, row + trail - 0x62)) }
+                else { text.push_scalar(UNKNOWN) }
+            },
+        }
+    }
+    text
+}
+
+priv fn euc_jp(data: [u8], at: u64) -> (u32, u64) {
+    let lead = byte_or_zero(data, at)
+    let second = byte_or_zero(data, at + 1)
+    let has_second = second >= 0xa1 && second < 0xff
+    if lead == 0x8e {
+        if second < 0xa1 || second == 0xff { return (UNKNOWN, 1) }
+        return if second > 0xdf { (UNKNOWN, 2) } else { (half_width(second - 0xa1), 2) }
+    }
+    if lead == 0x8f {
+        // Go misses this last row if the text ends behind it.
+        if !has_second || (second == 0xfe && at + 2 >= data.len()) { return (UNKNOWN, 1) }
+        let third = byte_or_zero(data, at + 2)
+        if third < 0xa1 || third == 0xff { return (UNKNOWN, 2) }
+        return (char_at(JIS0212, (second - 0xa1) * 94 + third - 0xa1), 3)
+    }
+    if lead < 0xa1 || lead == 0xff || !has_second { return (UNKNOWN, 1) }
+    (char_at(JIS0208, (lead - 0xa1) * 94 + second - 0xa1), 2)
+}
+
+priv fn shift_jis(data: [u8], at: u64) -> (u32, u64) {
+    let lead = byte_or_zero(data, at)
+    if lead == 0x80 { return (0x80, 1) }
+    if lead >= 0xa1 && lead < 0xe0 { return (half_width(lead - 0xa1), 1) }
+    if lead == 0xa0 || lead >= 0xfd { return (UNKNOWN, 1) }
+    let trail = byte_or_zero(data, at + 1)
+    if trail < 0x40 || trail == 0x7f { return (UNKNOWN, 1) }
+    if trail >= 0xfd { return (UNKNOWN, 2) }
+    // Each lead byte stands for two rows of the table.
+    let row = (if lead < 0xa0 { lead - 0x81 } else { lead - 0xc1 }) * 188
+    let column = if trail < 0x7f { trail - 0x40 } else { trail - 0x41 }
+    (char_at(JIS0208, row + column), 2)
+}
+
+priv fn euc_kr(data: [u8], at: u64) -> (u32, u64) {
+    let lead = byte_or_zero(data, at)
+    let trail = byte_or_zero(data, at + 1)
+    if lead == 0x80 || lead == 0xff { return (UNKNOWN, 1) }
+    let char = if lead < 0xc7 {
+        let row = (lead - 0x81) * 178
+        if trail >= 0x41 && trail < 0x5b { char_at(EUC_KR_LOW, row + trail - 0x41) }
+        else if trail >= 0x61 && trail < 0x7b { char_at(EUC_KR_LOW, row + trail - 0x47) }
+        else if trail >= 0x81 && trail < 0xff { char_at(EUC_KR_LOW, row + trail - 0x4d) }
+        else { UNKNOWN }
+    } else if trail >= 0xa1 && trail < 0xff { char_at(EUC_KR_HIGH, (lead - 0xc7) * 94 + trail - 0xa1) }
+    else { UNKNOWN }
+    (char, if char == UNKNOWN && trail < 0x80 { 1 } else { 2 })
+}
+
+@derive(Copy)
+priv enum Set { Ascii, Katakana, Jis0208, Jis0212 }
+
+/// Reads ISO-2022-JP, where escape sequences choose what the bytes after them mean.
+priv fn iso_2022_jp(data: [u8]) -> str {
+    let text = ""
+    let set: Set = .Ascii
+    let at: u64 = 0
+    while at < data.len() {
+        let byte = data[at]
+        if byte >= 128 { text.push_scalar(UNKNOWN); at += 1; continue }
+        if byte == 0x1b {
+            match escape(data, at) {
+                .Some((next, size)) => { set = next; at += size },
+                .None => { text.push_scalar(UNKNOWN); at += 1 },
+            }
+            continue
+        }
+        match set {
+            .Ascii => { text.push_byte(byte); at += 1 },
+            .Katakana => {
+                text.push_scalar(if byte >= 0x21 && byte < 0x60 { half_width(byte.to_u64() - 0x21) } else { UNKNOWN })
+                at += 1
+            },
+            .Jis0208 | .Jis0212 => {
+                if byte == '\n' { set = .Ascii; text.push_byte(byte); at += 1; continue }
+                if at + 1 >= data.len() { text.push_scalar(UNKNOWN); at += 1; continue }
+                // Go does not check the second byte, so some of them reach into other rows, or are the start of an escape
+                // sequence.
+                let index = std.u8.wrapping_sub(byte, 0x21).to_u64() * 94 + std.u8.wrapping_sub(data[at + 1], 0x21).to_u64()
+                text.push_scalar(if set is .Jis0208 { char_at(JIS0208, index) } else { char_at(JIS0212, index) })
+                at += 2
+            },
+        }
+    }
+    text
+}
+
+/// Returns what the escape sequence at a position chooses, and its size.
+priv fn escape(data: [u8], at: u64) -> Option<(Set, u64)> {
+    match (byte_or_zero(data, at + 1), byte_or_zero(data, at + 2)) {
+        ('$', '@' | 'B') => .Some((.Jis0208, 3)),
+        ('$', '(') => if byte_or_zero(data, at + 3) == 'D' { .Some((.Jis0212, 4)) } else { .None },
+        ('(', 'B' | 'J') => .Some((.Ascii, 3)),
+        ('(', 'I') => .Some((.Katakana, 3)),
+        _ => .None,
+    }
+}
+
+/// Returns a half-width form of Katakana by its number in JIS X 0201.
+priv fn half_width(number: u64) -> u32 { 0xff61 + number.to_u32() }
+
+priv fn fill(mut table: [u32], rows: [str]) {
+    let at: u64 = 0
+    for row in rows {
+        for char in row.chars() {
+            table[at] = char.to_u64().to_u32()
+            at += 1
+        }
+    }
+}
