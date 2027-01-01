@@ -60,3 +60,33 @@ test "a broken byte is a character, and the entities around it are read" {
 test "a replacement character is cut between its bytes" {
     assert truncate("abc&#xFFFD;", 4) == b"abc\xef\xe2\x80\xa6".to_vec()
 }
+
+// The cases of the tests of Miniflux.
+
+test "strip tags" {
+    let text = "This <a href=\"/test.html\">link is relative</a> and <strong>this</strong> image: <img src=\"../folder/image.png\"/>"
+    assert strip_tags(text) == "This link is relative and this image:"
+}
+
+test "truncate html" {
+    assert truncate("This is a <strong>bug 🐛</strong>.", 50) == std.bytes.of_str("This is a bug 🐛.")
+    assert truncate("This is <strong>HTML</strong>.", 4) == std.bytes.of_str("This…")
+    assert truncate("This is a <strong>bike 🚲</strong>.", 4) == std.bytes.of_str("This…")
+    assert truncate("\n\t\tThis is a <strong>bike\n\t\t🚲</strong>.\n\n\t", 15) == std.bytes.of_str("This is a bike…")
+    assert truncate("\n\t\tThis is a <strong>bike\n 🚲</strong>.\n\n\t", 20) == std.bytes.of_str("This is a bike 🚲.")
+    assert truncate("hello    world   test", 20) == std.bytes.of_str("hello world test")
+    assert truncate("hello\t\tworld\n\ntest", 20) == std.bytes.of_str("hello world test")
+    assert truncate("hello world 你好", 11) == std.bytes.of_str("hello world…")
+    assert truncate("<p>hello    <b>world</b>   test</p>", 20) == std.bytes.of_str("hello world test")
+    assert truncate("hello world", 20) == std.bytes.of_str("hello world")
+    assert truncate("Hello", 5) == std.bytes.of_str("Hello")
+    assert truncate("Привет", 6) == std.bytes.of_str("Привет")
+    assert truncate("hello <br/> world", 20) == std.bytes.of_str("hello world")
+    assert truncate("  hello world", 5) == std.bytes.of_str("hello…")
+    assert truncate("hello world", 6) == std.bytes.of_str("hello…")
+    assert truncate(" <a>hello</a>", 15) == std.bytes.of_str("hello")
+    assert truncate("hello <br/>\t<a> </a>world", 15) == std.bytes.of_str("hello world")
+    assert truncate("hello world", 8) == std.bytes.of_str("hello wo…")
+    assert truncate("Съешь ещё этих мягких французских булок, да выпей же чаю", 25) == std.bytes.of_str("Съешь ещё этих мягких фра…")
+    assert truncate("whatever", 0) == std.bytes.of_str("…")
+}
