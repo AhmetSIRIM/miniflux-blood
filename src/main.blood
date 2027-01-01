@@ -1,12 +1,18 @@
-/// Fetches a feed and writes it as JSON.
+/// Fetches a feed and writes it as JSON, or migrates the database.
 namespace miniflux_blood
 
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 1 {
-            std.sys.Stdio.eprintln("usage: miniflux_blood <address of a feed>")
+        let is_migration = args.len() == 1 && args[0] is "-migrate" | "--migrate"
+        if args.len() != 1 || (args[0].starts_with("-") && !is_migration) {
+            std.sys.Stdio.eprintln("usage: miniflux_blood <address of a feed> | -migrate")
             return 2
+        }
+        if is_migration {
+            return provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+                try { migrate_database()?; 0 } catch { miniflux_blood.database.Failure { message } => { std.sys.Stdio.eprintln(message); 1 } }
+            }
         }
         // Like Miniflux, this refuses addresses in private networks unless it is told otherwise.
         let setting = std.sys.Env.var("FETCHER_ALLOW_PRIVATE_NETWORKS") ?? ""
@@ -30,6 +36,15 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
         }
     }
+}
+
+fn migrate_database()
+    needs { crypto.Crypto, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
+    fails { miniflux_blood.database.Failure }
+{
+    let pool = miniflux_blood.database.connect(miniflux_blood.database.Settings.from_environment()?)?
+    defer pool.close()
+    miniflux_blood.database.migrate(pool)?
 }
 
 struct Failure { message: str }
