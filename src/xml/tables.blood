@@ -1,4 +1,6 @@
-// Written by cmd/tables.
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Written by cmd/tables from the tables of Go.
 namespace miniflux_blood.xml
 
 /// Characters outside of ASCII that can start a name: Letter in appendix B of XML 1.0, fourth edition.

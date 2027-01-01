@@ -86,7 +86,9 @@ func charsetTables() string {
 		}
 		fmt.Fprintf(&tables, "\npriv const %s: [u16; 128] = [\n%s]\n", constant, lines(units))
 	}
-	return `// Written by cmd/tables.
+	return `// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Written by cmd/tables from the tables of Go.
 namespace miniflux_blood.charset
 
 /// The upper half of the encodings with one byte for each character, from the WHATWG Encoding Standard.
@@ -102,7 +104,9 @@ func xmlTables() string {
 		entities = append(entities, strconv.Quote(name))
 	}
 	start, rest := nameRanges("first"), nameRanges("second")
-	return fmt.Sprintf(`// Written by cmd/tables.
+	return fmt.Sprintf(`// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Written by cmd/tables from the tables of Go.
 namespace miniflux_blood.xml
 
 /// Characters outside of ASCII that can start a name: Letter in appendix B of XML 1.0, fourth edition.

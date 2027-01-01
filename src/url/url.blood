@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
 /// Addresses as RFC 3986 has them. `std.url` follows browsers instead, and repairs what Miniflux keeps or refuses.
 namespace miniflux_blood.url
 

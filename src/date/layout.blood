@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
 /// Dates in the form that a layout of Go describes.
 namespace miniflux_blood.date
 

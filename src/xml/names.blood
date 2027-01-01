@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
 namespace miniflux_blood.xml
 
 priv fn in_ranges(scalar: u32, ranges: [(u32, u32)]) -> bool {

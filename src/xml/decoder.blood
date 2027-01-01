@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
 /// A forgiving XML reader.
 ///
 /// Miniflux reads feeds with the XML package of Go in its lenient mode. This reader accepts and refuses the same
