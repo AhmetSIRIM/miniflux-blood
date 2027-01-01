@@ -51,8 +51,23 @@ priv fn table(label: str) -> Option<[u16; 128]> {
     }
 }
 
-priv fn is_utf8(label: str) -> bool {
-    match label { "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "utf-8" | "utf8" | "x-unicode20utf8" => true, _ => false }
+priv fn wide(label: str) -> Option<Wide> {
+    match label {
+        "big5" | "big5-hkscs" | "cn-big5" | "csbig5" | "x-x-big5" => .Some(.Big5),
+        "cseucpkdfmtjapanese" | "euc-jp" | "x-euc-jp" => .Some(.EucJp),
+        "cseuckr" | "csksc56011987" | "euc-kr" | "iso-ir-149" | "korean" | "ks_c_5601-1987" | "ks_c_5601-1989"
+        | "ksc5601" | "ksc_5601" | "windows-949" => .Some(.EucKr),
+        "gb18030" => .Some(.Gb18030),
+        "chinese" | "csgb2312" | "csiso58gb231280" | "gb2312" | "gb_2312" | "gb_2312-80" | "gbk" | "iso-ir-58"
+        | "x-gbk" => .Some(.Gbk),
+        "csiso2022jp" | "iso-2022-jp" => .Some(.Iso2022Jp),
+        "csiso2022kr" | "hz-gb-2312" | "iso-2022-cn" | "iso-2022-cn-ext" | "iso-2022-kr" | "replacement" => .Some(.Replacement),
+        "csshiftjis" | "ms932" | "ms_kanji" | "shift-jis" | "shift_jis" | "sjis" | "windows-31j" | "x-sjis" => .Some(.ShiftJis),
+        "unicodefffe" | "utf-16be" => .Some(.Utf16Be),
+        "csunicode" | "iso-10646-ucs-2" | "ucs-2" | "unicode" | "unicodefeff" | "utf-16" | "utf-16le" => .Some(.Utf16Le),
+        "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "utf-8" | "utf8" | "x-unicode20utf8" => .Some(.Utf8),
+        _ => .None,
+    }
 }
 
 priv const IBM866: [u16; 128] = [

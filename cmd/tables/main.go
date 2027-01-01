@@ -25,21 +25,17 @@ import (
 
 	"golang.org/x/net/html/charset"
 	"golang.org/x/text/encoding/htmlindex"
-	unicodeencoding "golang.org/x/text/encoding/unicode"
 )
 
 const lineWidth = 118
 
-// notSingleByte are the encodings that the tables cannot hold. UTF-8 needs no table, only its labels.
-var notSingleByte = []string{
-	"big5", "euc-jp", "euc-kr", "gb18030", "gbk", "iso-2022-jp", "replacement", "shift_jis", "utf-16be", "utf-16le", "utf-8",
-}
-
 func main() {
 	log.SetFlags(0)
 	for path, text := range map[string]string{
-		"src/charset/tables.blood": charsetTables(),
-		"src/xml/tables.blood":     xmlTables(),
+		"src/charset/tables.blood":      charsetTables(),
+		"src/charset/wide_tables.blood": wideTables(),
+		"src/charset/sums_tests.blood":  wideSums(),
+		"src/xml/tables.blood":          xmlTables(),
 	} {
 		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
 			log.Fatal(err)
@@ -58,32 +54,17 @@ func charsetTables() string {
 		if err != nil {
 			log.Fatal(err)
 		}
-		if !slices.Contains(notSingleByte, name) {
-			labels[name] = append(labels[name], strconv.Quote(label))
-		}
+		labels[name] = append(labels[name], strconv.Quote(label))
 	}
 
-	var unicode []string
-	for _, label := range mapKeys(packageDir("golang.org/x/text/encoding/htmlindex"), "nameMap") {
-		if encoding, err := htmlindex.Get(label); err == nil && encoding == unicodeencoding.UTF8 {
-			unicode = append(unicode, strconv.Quote(label))
-		}
-	}
-	slices.Sort(unicode)
-
-	var match, tables strings.Builder
+	var single, wide, tables strings.Builder
 	for _, name := range slices.Sorted(maps.Keys(labels)) {
-		constant := strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
-		slices.Sort(labels[name])
-		arm := "        " + labels[name][0]
-		for _, label := range labels[name][1:] {
-			if len(arm)+len(label)+3 > lineWidth-8 {
-				match.WriteString(arm + "\n")
-				arm = "       "
-			}
-			arm += " | " + label
+		if wideName, ok := wideNames[name]; ok {
+			wide.WriteString(arm(labels[name], "."+wideName))
+			continue
 		}
-		fmt.Fprintf(&match, "%s => .Some(%s),\n", arm, constant)
+		constant := strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+		single.WriteString(arm(labels[name], constant))
 
 		encoding, _ := charset.Lookup(name)
 		if encoding == nil {
@@ -109,8 +90,28 @@ namespace miniflux_blood.charset
 /// 0xfffd stands for a byte that the encoding does not use.
 priv fn table(label: str) -> Option<[u16; 128]> {
     match label {
-` + match.String() + "        _ => .None,\n    }\n}\n\npriv fn is_utf8(label: str) -> bool {\n    match label { " +
-		strings.Join(unicode, " | ") + " => true, _ => false }\n}\n" + tables.String()
+` + single.String() + `        _ => .None,
+    }
+}
+
+priv fn wide(label: str) -> Option<Wide> {
+    match label {
+` + wide.String() + "        _ => .None,\n    }\n}\n" + tables.String()
+}
+
+// arm writes the line of a match that gives the value for any of the labels.
+func arm(labels []string, value string) string {
+	slices.Sort(labels)
+	var text strings.Builder
+	line := "        " + labels[0]
+	for _, label := range labels[1:] {
+		if len(line)+len(label)+3 > lineWidth-8 {
+			text.WriteString(line + "\n")
+			line = "       "
+		}
+		line += " | " + label
+	}
+	return fmt.Sprintf("%s%s => .Some(%s),\n", text.String(), line, value)
 }
 
 func xmlTables() string {

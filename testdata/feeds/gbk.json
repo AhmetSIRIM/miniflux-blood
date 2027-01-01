@@ -1,0 +1,37 @@
+{
+  "description": "",
+  "entries": [
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "<p>今天的水温是八十度，叶子慢慢展开。</p>",
+      "enclosures": [],
+      "hash": "a9f475459de650f3343ad9d407fa0a68ade35402204dc6db51ec2efc6da3abab",
+      "language": "",
+      "published_at": "2006-01-01T15:04:05Z",
+      "reading_time": 0,
+      "tags": [],
+      "title": "春天的绿茶 €",
+      "url": "https://tea.example/1"
+    },
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "<p>一行文字里有一个错误。</p>",
+      "enclosures": [],
+      "hash": "82faea175db18909d291eb426bf225d59d5cac40d68ed5239e92f14e1caf9fea",
+      "language": "",
+      "published_at": "2006-01-02T15:04:05Z",
+      "reading_time": 0,
+      "tags": [],
+      "title": "坏字节 之后",
+      "url": "https://tea.example/2"
+    }
+  ],
+  "feed_url": "http://127.0.0.1:18080/feeds/gbk.xml",
+  "icon_url": "",
+  "language": "",
+  "site_url": "https://tea.example/",
+  "title": "茶馆日记",
+  "ttl_minutes": 0
+}
