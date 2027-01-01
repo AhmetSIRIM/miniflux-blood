@@ -15,36 +15,37 @@ pub fn strip_tags(input: str) -> str {
 }
 
 /// Returns the text without its tags, with single spaces, and with at most `limit` characters before an ellipsis.
-pub fn truncate(input: str, limit: u64) -> str {
-    let out = ""
+pub fn truncate(input: str, limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
     let count: u64 = 0
     let needs_space = false
     let tokens = Tokens { data: std.bytes.of_str(input), at: 0, raw: "" }
     while tokens.next_text() is .Some(text) {
-        if out != "" && miniflux_blood.text.starts_with_space(text) { needs_space = true }
+        if out.len() > 0 && miniflux_blood.text.starts_with_space(text) { needs_space = true }
         for word in miniflux_blood.text.words(text) {
             if needs_space {
                 count += 1
-                if count > limit { return "$out…" }
+                if count > limit { out.append_copy(std.bytes.of_str("…")); return out }
             }
             let kept = ""
+            let cut: Vec<u8> = []
             for char in word.chars() {
-                // Miniflux counts each byte of a replacement character. If it cuts between them, each byte that is left
-                // shows as one more replacement character.
+                // Miniflux counts each byte of a replacement character, and cuts between them.
                 let size: u64 = if char == '\u{fffd}' { 3 } else { 1 }
                 count += size
                 if count > limit {
-                    for _ in 0..limit + size - count { kept.push_char(char) }
+                    for byte in [0xefu8, 0xbfu8][0..limit + size - count] { cut.push(byte) }
                     break
                 }
                 kept.push_char(char)
             }
-            if needs_space && kept != "" { out.push(" ") }
-            out.push(kept)
-            if count > limit { return "$out…" }
+            if needs_space && kept.len() + cut.len() > 0 { out.push(' ') }
+            out.append_copy(std.bytes.of_str(kept))
+            out.append_copy(cut)
+            if count > limit { out.append_copy(std.bytes.of_str("…")); return out }
             needs_space = true
         }
-        needs_space = out != "" && miniflux_blood.text.ends_with_space(text)
+        needs_space = out.len() > 0 && miniflux_blood.text.ends_with_space(text)
     }
     out
 }

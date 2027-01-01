@@ -14,16 +14,16 @@ test "what looks like a tag in raw text is text" {
 }
 
 test "a short text keeps its words with single spaces" {
-    assert truncate("<p>\n One\t two </p><p>three</p>", 100) == "One two three"
-    assert truncate("<b>o</b>ne", 100) == "one"
-    assert truncate("  ", 100) == ""
+    assert truncate("<p>\n One\t two </p><p>three</p>", 100) == std.bytes.of_str("One two three")
+    assert truncate("<b>o</b>ne", 100) == std.bytes.of_str("one")
+    assert truncate("  ", 100) == std.bytes.of_str("")
 }
 
 test "a long text ends within a word" {
-    assert truncate("one two", 7) == "one two"
-    assert truncate("one two", 6) == "one tw…"
-    assert truncate("one two", 4) == "one…"
-    assert truncate("één twee", 5) == "één t…"
+    assert truncate("one two", 7) == std.bytes.of_str("one two")
+    assert truncate("one two", 6) == std.bytes.of_str("one tw…")
+    assert truncate("one two", 4) == std.bytes.of_str("one…")
+    assert truncate("één twee", 5) == std.bytes.of_str("één t…")
 }
 
 test "damaged entities are read as Go reads them" {
@@ -38,4 +38,8 @@ test "damaged HTML never stops the reader" (seed: u64, mut t: std.Tape) {
     for _ in 0..t.pick(20) { input.push(pieces[t.pick(pieces.len())]) }
     assert strip_tags(input).len() <= 3 * input.len()
     assert truncate(input, 5).len() <= 5 * 4 + 3
+}
+
+test "a replacement character is cut between its bytes" {
+    assert truncate("abc&#xFFFD;", 4) == b"abc\xef\xe2\x80\xa6".to_vec()
 }

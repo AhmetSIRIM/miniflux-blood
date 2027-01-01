@@ -55,7 +55,7 @@ priv fn Channel.feed(c: Channel, setting: miniflux_blood.feed.Setting) -> minifl
         if item.guid != "" {
             let is_known = seen_guids.get_cloned(item.guid) is .Some(_)
             seen_guids.insert(item.guid.clone(), true)
-            entry.hash = sha256(if is_known { "${item.guid}|${entry.url}" } else { item.guid })
+            entry.hash = sha256(std.bytes.of_str(if is_known { "${item.guid}|${entry.url}" } else { item.guid.clone() }))
         }
         if entry.author == "" { entry.author = channel_author.clone() }
         if entry.tags.len() == 0 { entry.tags = channel_tags.clone() }
@@ -64,7 +64,7 @@ priv fn Channel.feed(c: Channel, setting: miniflux_blood.feed.Setting) -> minifl
     feed
 }
 
-priv fn sha256(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
+priv fn sha256(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
 
 /// The author of items that name none.
 priv fn Channel.author(c: Channel) -> str {
@@ -90,22 +90,23 @@ priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, setting: miniflux
     let url = if own_url != "" { resolved(feed.site_url, own_url, own_url) } else { "" }
     if url == "" { url = if enclosures.len() > 0 { enclosures[0].url.clone() } else { feed.site_url.clone() } }
     let own_title = trim(first_of([item.dublin_core_title.clone(), item.title.clone()]))
-    let title = first_of([
-        miniflux_blood.html.unescape(miniflux_blood.html.unescape(own_title)),
-        miniflux_blood.html.truncate(content, 100),
-        url.clone(),
-    ])
+    // Bytes, because the hash covers a character that was cut in two as it is.
+    let title = std.bytes.of_str(miniflux_blood.html.unescape(miniflux_blood.html.unescape(own_title)))
+    if title.len() == 0 { title = miniflux_blood.html.truncate(content, 100) }
+    if title.len() == 0 { title = std.bytes.of_str(url) }
+    let hashed = if own_url != "" { std.bytes.of_str(own_url) } else { title.clone() }
+    if own_url == "" { hashed.append_copy(std.bytes.of_str(content)) }
     let date = trim(first_of([item.dublin_core_date.clone(), item.published.clone()]))
     let comments_url = trim(item.comments)
     miniflux_blood.feed.Entry {
-        hash: sha256(if own_url != "" { own_url } else { "$title$content" }),
+        hash: sha256(hashed),
         published_at: miniflux_blood.date.parse(date, setting.zones) ?? setting.now,
         language: first_of([miniflux_blood.feed.language_tag(item.dublin_core_language), feed.language.clone()]),
         comments_url: if miniflux_blood.url.is_absolute(comments_url) { comments_url } else { "" },
         author: item.author_name(),
         reading_time: minutes(item.itunes_duration),
         tags: tags_of([item.categories.clone(), item.media_categories.clone()]),
-        title, url, content, enclosures,
+        title: miniflux_blood.text.from_bytes(title), url, content, enclosures,
     }
 }
 
@@ -132,9 +133,9 @@ priv fn Item.author_name(item: Item) -> str {
 
 /// The files of the item, each address once.
 priv fn Item.files(item: Item, site_url: str) -> Vec<miniflux_blood.feed.Enclosure> {
-    let out = Files { site_url: site_url.clone(), known: std.BTreeMap.new<str, bool>(), files: [] }
-    out.add_all(item.media.thumbnails)
-    for group in item.groups { out.add_all(group.thumbnails) }
+    let out = Files { known: std.BTreeMap.new<str, bool>(), files: [] }
+    out.add_all(item.media.thumbnails, site_url)
+    for group in item.groups { out.add_all(group.thumbnails, site_url) }
     for file in item.enclosures {
         let address = file.address.clone()
         if item.original_enclosure_link != "" && address.ends_with(last_segment(item.original_enclosure_link)) {
@@ -143,21 +144,20 @@ priv fn Item.files(item: Item, site_url: str) -> Vec<miniflux_blood.feed.Enclosu
         // Unlike those of the other elements, a malformed address stays here.
         if trim(address) != "" { out.add(file, resolved(site_url, trim(address), trim(address))) }
     }
-    out.add_all(item.media.contents)
-    for group in item.groups { out.add_all(group.contents) }
-    out.add_all(item.media.peer_links)
-    for group in item.groups { out.add_all(group.peer_links) }
+    out.add_all(item.media.contents, site_url)
+    for group in item.groups { out.add_all(group.contents, site_url) }
+    out.add_all(item.media.peer_links, site_url)
+    for group in item.groups { out.add_all(group.peer_links, site_url) }
     out.files.clone()
 }
 
 priv struct Files {
-    site_url: str,
     known: std.BTreeMap<str, bool>,
     files: Vec<miniflux_blood.feed.Enclosure>,
 }
 
-priv fn Files.add_all(mut f: Files, files: Vec<Enclosure>) {
-    for file in files { if trim(file.address) != "" { f.add(file, resolved(f.site_url, trim(file.address), "")) } }
+priv fn Files.add_all(mut f: Files, files: Vec<Enclosure>, site_url: str) {
+    for file in files { if trim(file.address) != "" { f.add(file, resolved(site_url, trim(file.address), "")) } }
 }
 
 priv fn Files.add(mut f: Files, file: Enclosure, url: str) {

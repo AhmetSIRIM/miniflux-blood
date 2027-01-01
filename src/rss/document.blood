@@ -314,7 +314,7 @@ priv fn read_author(mut d: miniflux_blood.xml.Decoder) -> Author fails { miniflu
             .None => fail d.refuse("unexpected EOF"),
         }
     }
-    Author { text: out, markup: std.text.from_utf8_lossy(d.between(from, to)) }
+    Author { text: out, markup: miniflux_blood.text.from_bytes(d.between(from, to)) }
 }
 
 /// How deep the categories of a channel can be, which is where the XML package of Go stops.
