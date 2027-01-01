@@ -1,0 +1,62 @@
+/// Gets documents from other servers.
+namespace miniflux_blood.fetch
+
+pub struct Document {
+    /// The address that the document came from in the end, after all redirects.
+    pub address: str,
+    pub content: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The server answered with an error.
+    Status { status: u16 },
+    Empty,
+    /// There is no answer, or not a whole one.
+    Connection { detail: str },
+}
+
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .Status { status } => "the server answered with status $status",
+        .Empty => "the server sent nothing",
+        .Connection { detail } => detail.clone(),
+    }
+}
+
+pub const MAX_BYTES: u64 = 15 * 1024 * 1024
+
+priv const TOTAL_MS: u64 = 20_000
+
+priv const REDIRECTS: http.RedirectConfig = http.RedirectConfig { max_redirects: 9, allow_https_downgrade: true }
+
+priv const ACCEPT: str = "application/xml,application/atom+xml,application/rss+xml,application/rdf+xml,application/feed+json,text/html,*/*;q=0.9"
+
+priv const USER_AGENT: str = "Mozilla/5.0 (compatible; miniflux-blood; +https://github.com/AhmetSIRIM/miniflux-blood)"
+
+pub fn fetch(address: str) -> Document needs { http.Client, std.sys.Clock } fails { Error } {
+    let url = miniflux_blood.url.Url.parse(address) catch {
+        miniflux_blood.url.Malformed { reason } => fail Error.Connection { detail: "invalid address: $reason" },
+    }
+    let request = request_for(url.text()) catch { e => fail Error.Connection { detail: "$e" } }
+    let response = match try http.execute_with_retry_and_redirects(request, one_try(), REDIRECTS) {
+        .Ok(response) => response,
+        .Err(e) => fail Error.Connection { detail: e.describe() },
+    }
+    if response.status >= 400 { fail Error.Status { status: response.status } }
+    if response.body.len() == 0 { fail Error.Empty }
+    Document { address: response.url.clone(), content: response.body.clone() }
+}
+
+priv fn request_for(address: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let request = http.ClientRequest.get(address).with_header("Accept", ACCEPT)?.with_header("User-Agent", USER_AGENT)?
+    request.timeout.connect_ms = 10_000
+    request.timeout.total_ms = TOTAL_MS
+    request.max_response_bytes = MAX_BYTES
+    request
+}
+
+/// Never retries. It is here for its deadline, which covers all redirects together.
+priv fn one_try() -> http.RetryConfig {
+    http.RetryConfig { schedule: schedule.recurs(0), deadline_ns: .Some(TOTAL_MS * 1_000_000) }
+}
