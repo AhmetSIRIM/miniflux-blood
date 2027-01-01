@@ -64,3 +64,6 @@ jobs:
       - run: go run ./cmd/compare -ours build/miniflux_blood -theirs build/miniflux -damaged 200 "${RUNNER_TEMP}/miniflux/internal/reader/parser/testdata/large_rss.xml"
       - run: scripts/start-postgres.sh >> "${GITHUB_ENV}"
       - run: go run ./cmd/compare-database -ours build/miniflux_blood -theirs build/miniflux
+      - run: go run ./cmd/compare -ours build/miniflux_blood -theirs build/miniflux -database "${DATABASE_URL}"
+      # The comparison before has removed its databases, so the one of DATABASE_URL is still empty.
+      - run: TEST_DATABASE_URL="${DATABASE_URL}" scripts/test-api.sh "${RUNNER_TEMP}/miniflux" build/miniflux_blood
