@@ -28,4 +28,4 @@ blood build -o build/miniflux_blood
 go run ./cmd/compare -ours build/miniflux_blood -theirs build/miniflux -damaged 200
 ```
 
-`-update` stores what Miniflux reads from the samples. Use it after adding a sample, never to make a test green.
+`-update` stores what Miniflux reads from the samples. Use it after adding a sample that both programs read alike, never to make a test green.
