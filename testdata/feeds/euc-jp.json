@@ -1,0 +1,37 @@
+{
+  "description": "",
+  "entries": [
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "<p>朝の庭に雨が降りました。</p>",
+      "enclosures": [],
+      "hash": "1ffb1473f8b77443f975dbfab93e68903fad4c7f54e45d27d9839ab31b5d29b5",
+      "language": "",
+      "published_at": "2006-01-01T15:04:05Z",
+      "reading_time": 0,
+      "tags": [],
+      "title": "ｶﾀｶﾅ と 丂",
+      "url": "https://garden.example/1"
+    },
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "<p>続きは読めます。</p>",
+      "enclosures": [],
+      "hash": "910e3368869f2ff18dcb9fdf63c70432ba4498b32da54874388ec56922c66bce",
+      "language": "",
+      "published_at": "2006-01-02T15:04:05Z",
+      "reading_time": 0,
+      "tags": [],
+      "title": "壊れた 文字",
+      "url": "https://garden.example/2"
+    }
+  ],
+  "feed_url": "http://127.0.0.1:18080/feeds/euc-jp.xml",
+  "icon_url": "",
+  "language": "",
+  "site_url": "https://garden.example/",
+  "title": "庭の記録",
+  "ttl_minutes": 0
+}

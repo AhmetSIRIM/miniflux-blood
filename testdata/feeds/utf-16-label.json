@@ -1,0 +1,37 @@
+{
+  "description": "",
+  "entries": [
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "<p>Der Anfang ist ASCII, der Rest nicht.</p>",
+      "enclosures": [],
+      "hash": "f7eaece4fad3426c6f1d9243a5df6d1b16ab7b81fb438c9bd0c046c6d12dd4b3",
+      "language": "",
+      "published_at": "2006-01-01T15:04:05Z",
+      "reading_time": 0,
+      "tags": [],
+      "title": "Ein 😀 Buch",
+      "url": "https://library.example/1"
+    },
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "<p>Schluss.</p>",
+      "enclosures": [],
+      "hash": "67aaf8c5b53ab64486880a86f7dae1eb4cd0b4def4aac89ac5b37ab6f0f4c8d5",
+      "language": "",
+      "published_at": "2006-01-02T15:04:05Z",
+      "reading_time": 0,
+      "tags": [],
+      "title": "Ein  halbes Paar",
+      "url": "https://library.example/2"
+    }
+  ],
+  "feed_url": "http://127.0.0.1:18080/feeds/utf-16-label.xml",
+  "icon_url": "",
+  "language": "",
+  "site_url": "https://library.example/",
+  "title": "Bücher",
+  "ttl_minutes": 0
+}
