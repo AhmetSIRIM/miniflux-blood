@@ -1,0 +1,837 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/andybalholm/brotli"
+	_ "github.com/lib/pq"
+)
+
+// exchange is a request in the bytes that go over the wire.
+type exchange struct {
+	name    string
+	request string
+	// differs says why the programs do not agree. They must not agree then, so that docs/differences.md stays right.
+	differs string
+}
+
+// setting is an environment for both servers, and what they are asked in it.
+type setting struct {
+	name      string
+	variables []string
+	exchanges []exchange
+}
+
+// side is one of the two programs with its own database and port.
+type side struct {
+	name     string
+	program  string
+	address  string
+	database string
+	store    *sql.DB
+
+	command *exec.Cmd
+	// exited gets the result of the program when it ends.
+	exited chan error
+	log    *os.File
+	// read says how much of the log was looked at.
+	read int64
+}
+
+const (
+	adminName     = "admin"
+	adminPassword = "test123"
+	apiKey        = "a key for both servers"
+	// stylesheetPart makes an answer that is long enough to be packed, and has what encoding/json escapes.
+	stylesheetPart = "a > b { content: \"<&>\\\u2028\u2029\b\f\x01\x7f é 👋\"; }\n\t"
+)
+
+// compareServers starts both programs as servers, each on a database of its own, and sends the same requests to them.
+func compareServers(ours, theirs, database string, port int) error {
+	sides := []*side{
+		{name: "miniflux", program: theirs, address: fmt.Sprintf("127.0.0.1:%d", port)},
+		{name: "ours", program: ours, address: fmt.Sprintf("127.0.0.1:%d", port+1)},
+	}
+	admin, err := sql.Open("postgres", database)
+	if err != nil {
+		return err
+	}
+	defer admin.Close()
+	for _, s := range sides {
+		name := "w_srv_compare_" + s.name
+		if err := s.createDatabase(admin, database, name); err != nil {
+			return err
+		}
+		defer func() {
+			s.store.Close()
+			if _, err := admin.Exec("DROP DATABASE " + name + " WITH (FORCE)"); err != nil {
+				fmt.Fprintln(os.Stderr, "compare:", err)
+			}
+		}()
+		defer s.kill()
+	}
+
+	// Programs that this command starts get its limits only after it has set them.
+	var files syscall.Rlimit
+	if err := errors.Join(syscall.Getrlimit(syscall.RLIMIT_NOFILE, &files), syscall.Setrlimit(syscall.RLIMIT_NOFILE, &files)); err != nil {
+		return err
+	}
+
+	total, known, differences := 0, 0, 0
+	count := func(name, differs string, lines []string) {
+		total++
+		switch {
+		case differs != "" && len(lines) == 0:
+			differences++
+			fmt.Printf("%s\n  both programs agree, but should not: %s\n", name, differs)
+		case differs != "":
+			known++
+		case len(lines) > 0:
+			differences++
+			fmt.Printf("%s\n  %s\n", name, strings.Join(lines, "\n  "))
+		}
+	}
+
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer taken.Close()
+	for _, refusal := range append(refusals, refusedStart{variables: []string{"LISTEN_ADDR=" + taken.Addr().String()}}) {
+		lines, err := compareRefusals(sides, refusal)
+		if err != nil {
+			return err
+		}
+		count("start with "+strings.Join(refusal.variables, " "), refusal.differs, lines)
+	}
+	for _, setting := range settings() {
+		for _, s := range sides {
+			if err := s.start(setting.variables); err != nil {
+				return fmt.Errorf("%s: %w", setting.name, err)
+			}
+		}
+		count(setting.name+", start of the log", "", differencesInLog(sides, false))
+		for _, exchange := range setting.exchanges {
+			lines, err := compareAnswers(sides, exchange)
+			if err != nil {
+				return fmt.Errorf("%s, %s: %w", setting.name, exchange.name, err)
+			}
+			count(setting.name+", "+exchange.name, exchange.differs, lines)
+		}
+		if setting.name == "defaults" {
+			if err := compareWithLockedDatabase(sides, count); err != nil {
+				return err
+			}
+			if err := compareWithBrokenDatabase(admin, sides, count); err != nil {
+				return err
+			}
+			for _, s := range sides {
+				if err := s.checkTimes(); err != nil {
+					return err
+				}
+			}
+		}
+		for _, s := range sides {
+			if err := s.stop(); err != nil {
+				return fmt.Errorf("%s: %w", setting.name, err)
+			}
+		}
+		count(setting.name+", end of the log", "", differencesInLog(sides, false))
+	}
+	if err := compareLateAnswers(sides, count); err != nil {
+		return err
+	}
+	if err := compareHalfRequests(sides, count); err != nil {
+		return err
+	}
+	if err := compareFewFiles(sides, files, count); err != nil {
+		return err
+	}
+	for _, s := range sides {
+		if err := checkMemory(s); err != nil {
+			return err
+		}
+	}
+	if err := checkEarlyAnswers(sides[1]); err != nil {
+		return err
+	}
+	for _, check := range []func(*side) error{checkClients, checkLogins, checkSlowReader, checkMissingReader} {
+		if err := check(sides[1]); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("%d comparisons of the servers, %d known differences, %d differ\n", total, known, differences)
+	if differences > 0 {
+		return errors.New("the servers do not agree")
+	}
+	return nil
+}
+
+func (s *side) createDatabase(admin *sql.DB, database, name string) error {
+	if _, err := admin.Exec("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)"); err != nil {
+		return err
+	}
+	if _, err := admin.Exec("CREATE DATABASE " + name); err != nil {
+		return err
+	}
+	address, err := url.Parse(database)
+	if err != nil {
+		return err
+	}
+	address.Path = "/" + name
+	s.database = address.String()
+	if s.store, err = sql.Open("postgres", s.database); err != nil {
+		return err
+	}
+	// The first start fills the database, and the second one finds the user.
+	for range 2 {
+		if err := s.start([]string{"RUN_MIGRATIONS=1", "CREATE_ADMIN=1", "ADMIN_USERNAME=" + adminName, "ADMIN_PASSWORD=" + adminPassword}); err != nil {
+			return err
+		}
+		if err := s.stop(); err != nil {
+			return err
+		}
+	}
+	if lines := s.lines(); !slices.Contains(lines, `level=INFO msg="Skipping admin user creation because it already exists" username=admin`) {
+		return fmt.Errorf("%s does not say that it found the user: %q", s.name, lines)
+	}
+	for _, query := range []string{
+		"INSERT INTO api_keys (user_id, token_hash, description) VALUES (1, sha256(convert_to('" + apiKey + "', 'UTF8')), 'compare')",
+		// A user without a password, as one that another service logs in.
+		"INSERT INTO users (username, password) VALUES ('nobody', '')",
+		// A hash of bytes that are no UTF-8.
+		`INSERT INTO users (username, password) VALUES ('binary', '$2a$04$SYoKe78/4.ce.KDmx09FSuXyCh4Xfq/o85yjJ6/U4T1MZth/CeehC')`,
+		// A hash that takes long to compare with.
+		`INSERT INTO users (username, password) VALUES ('slow', '$2a$13$SYoKe78/4.ce.KDmx09FSuXyCh4Xfq/o85yjJ6/U4T1MZth/CeehC')`,
+		"UPDATE users SET media_playback_rate = 1.25, stylesheet = '" + strings.Repeat(stylesheetPart, 10) + "' WHERE id = 1",
+	} {
+		if _, err := s.store.Exec(query); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// variables returns the environment of the program without the settings of whoever runs this command.
+func (s *side) variables(extra []string) []string {
+	known := []string{"HOME", "PATH", "TMPDIR", "USER"}
+	out := []string{"DATABASE_URL=" + s.database, "LISTEN_ADDR=" + s.address}
+	for _, name := range known {
+		out = append(out, name+"="+os.Getenv(name))
+	}
+	return append(out, extra...)
+}
+
+func (s *side) start(extra []string) error {
+	var err error
+	// The program writes into a file by itself, so that no line waits in this command.
+	if s.log, err = os.CreateTemp("", "compare-"+s.name); err != nil {
+		return err
+	}
+	if err := os.Remove(s.log.Name()); err != nil {
+		return err
+	}
+	s.read = 0
+	return s.run(extra, s.log)
+}
+
+// run starts the program with this file for its log, and waits until it answers.
+func (s *side) run(extra []string, log *os.File) error {
+	s.command = exec.Command(s.program)
+	s.command.Env = s.variables(extra)
+	s.command.Stdout = log
+	// Only what goes to the right place counts.
+	if !slices.Contains(extra, "LOG_FILE=stdout") {
+		s.command.Stderr = log
+	}
+	if err := s.command.Start(); err != nil {
+		s.command = nil
+		return err
+	}
+	s.exited = make(chan error, 1)
+	go func(command *exec.Cmd) { s.exited <- command.Wait() }(s.command)
+	for start := time.Now(); time.Since(start) < patience; time.Sleep(20 * time.Millisecond) {
+		answer, err := s.ask("GET", "GET /liveness HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+		if err == nil && answer.status == http.StatusOK {
+			return nil
+		}
+		select {
+		case err := <-s.exited:
+			s.command = nil
+			return fmt.Errorf("%s has ended: %v: %q", s.name, err, s.lines())
+		default:
+		}
+	}
+	s.kill()
+	return fmt.Errorf("%s does not answer: %q", s.name, s.lines())
+}
+
+// stop asks the program to end, which has to be a success.
+func (s *side) stop() error {
+	if err := s.command.Process.Signal(syscall.SIGTERM); err != nil {
+		return err
+	}
+	timer := time.AfterFunc(patience, func() { s.command.Process.Kill() })
+	err := <-s.exited
+	timer.Stop()
+	s.command = nil
+	if err != nil {
+		return fmt.Errorf("%s did not stop well: %w: %q", s.name, err, s.lines())
+	}
+	return nil
+}
+
+func (s *side) kill() {
+	if s.command != nil {
+		s.command.Process.Kill()
+		<-s.exited
+		s.command = nil
+	}
+}
+
+// lines returns the new lines of the log without the address, which is different on purpose.
+func (s *side) lines() []string {
+	content, err := io.ReadAll(io.NewSectionReader(s.log, s.read, math.MaxInt64-s.read))
+	if err != nil {
+		return []string{err.Error()}
+	}
+	s.read += int64(len(content))
+	return strings.FieldsFunc(strings.ReplaceAll(string(content), s.address, "ADDRESS"), func(char rune) bool { return char == '\n' })
+}
+
+// checkTimes makes sure that the program stored when the user logged in and when the key was used.
+func (s *side) checkTimes() error {
+	var login, use bool
+	if err := s.store.QueryRow("SELECT last_login_at > now() - interval '1 hour' FROM users WHERE id = 1").Scan(&login); err != nil || !login {
+		return fmt.Errorf("%s does not store the time of a login: %w", s.name, err)
+	}
+	if err := s.store.QueryRow("SELECT last_used_at > now() - interval '1 hour' FROM api_keys").Scan(&use); err != nil || !use {
+		return fmt.Errorf("%s does not store when a key was used: %w", s.name, err)
+	}
+	return nil
+}
+
+type answer struct {
+	status int
+	header http.Header
+	body   string
+}
+
+func (s *side) ask(method, request string) (answer, error) {
+	connection, err := net.DialTimeout("tcp", s.address, patience)
+	if err != nil {
+		return answer{}, err
+	}
+	defer connection.Close()
+	connection.SetDeadline(time.Now().Add(patience))
+	// A server can answer and close before it has read everything, so this can fail without harm.
+	go io.WriteString(connection, request)
+	start := time.Now()
+	response, err := http.ReadResponse(bufio.NewReader(connection), &http.Request{Method: method})
+	if err != nil {
+		return answer{}, fmt.Errorf("%s: %w", s.name, err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		return answer{}, fmt.Errorf("%s: %w", s.name, err)
+	}
+	got := answer{status: response.StatusCode, header: response.Header}
+	if response.Close {
+		got.header.Set("Connection", "close")
+	}
+	// Go sends longer bodies in chunks. Either way has to name the right length.
+	if method != "HEAD" && (len(response.TransferEncoding) > 0 || response.ContentLength == int64(len(body))) && len(body) > 0 {
+		got.header.Set("Content-Length", "right")
+	}
+	if method == "HEAD" {
+		got.markTimes(start)
+		return got, nil
+	}
+	if got.body, err = unpacked(response.Header.Get("Content-Encoding"), body); err != nil {
+		return answer{}, fmt.Errorf("%s: %w", s.name, err)
+	}
+	got.markTimes(start)
+	return got, nil
+}
+
+func unpacked(encoding string, body []byte) (string, error) {
+	var reader io.Reader = bytes.NewReader(body)
+	switch encoding {
+	case "br":
+		reader = brotli.NewReader(reader)
+	case "gzip":
+		packed, err := gzip.NewReader(reader)
+		if err != nil {
+			return "", err
+		}
+		reader = packed
+	case "deflate":
+		reader = flate.NewReader(reader)
+	}
+	content, err := io.ReadAll(reader)
+	return string(content), err
+}
+
+var (
+	lastLogin = regexp.MustCompile(`"last_login_at":"([^"]*)"`)
+	// The program itself decides these, so they only have to be there.
+	buildFacts = regexp.MustCompile(`"(commit|build_date|go_version|compiler)":"[^"]+"`)
+)
+
+// markTimes replaces the times that are right now.
+func (a *answer) markTimes(start time.Time) {
+	isNow := func(at time.Time, err error) bool {
+		return err == nil && !at.Before(start.Add(-2*time.Second)) && !at.After(time.Now().Add(2*time.Second))
+	}
+	if isNow(http.ParseTime(a.header.Get("Date"))) {
+		a.header.Set("Date", now)
+	}
+	a.body = buildFacts.ReplaceAllString(a.body, `"$1":"known"`)
+	if found := lastLogin.FindStringSubmatch(a.body); found != nil && isNow(time.Parse(time.RFC3339Nano, found[1])) {
+		a.body = strings.Replace(a.body, found[1], now, 1)
+	}
+}
+
+func compareAnswers(sides []*side, exchange exchange) ([]string, error) {
+	method, _, _ := strings.Cut(exchange.request, " ")
+	expected, err := sides[0].ask(method, exchange.request)
+	if err != nil {
+		return nil, err
+	}
+	actual, err := sides[1].ask(method, exchange.request)
+	if err != nil {
+		return nil, err
+	}
+	var lines []string
+	note := func(what string, expected, actual any) {
+		lines = append(lines, fmt.Sprintf("%s: Miniflux %.300q, ours %.300q", what, fmt.Sprint(expected), fmt.Sprint(actual)))
+	}
+	if expected.status != actual.status {
+		note("status", expected.status, actual.status)
+	}
+	names := maps.Clone(expected.header)
+	maps.Copy(names, actual.header)
+	for _, name := range slices.Sorted(maps.Keys(names)) {
+		if name == "Content-Length" && method == "HEAD" && isNear(expected.header.Get(name), actual.header.Get(name)) {
+			continue
+		}
+		if !slices.Equal(expected.header[name], actual.header[name]) {
+			note(name, expected.header[name], actual.header[name])
+		}
+	}
+	if expected.body != actual.body {
+		note("body", expected.body, actual.body)
+	}
+	lines = append(lines, differencesInLog(sides, exchange.differs != "")...)
+	return lines, nil
+}
+
+// isNear allows for the times and the facts about the program, whose lengths are not the same.
+func isNear(expected, actual string) bool {
+	a, err := strconv.Atoi(expected)
+	b, otherErr := strconv.Atoi(actual)
+	return err == nil && otherErr == nil && max(a-b, b-a) < 50
+}
+
+// compareRefusals starts both programs with settings that they have to refuse.
+func compareRefusals(sides []*side, refusal refusedStart) ([]string, error) {
+	var results []string
+	for _, s := range sides {
+		ctx, cancel := context.WithTimeout(context.Background(), patience)
+		command := exec.CommandContext(ctx, s.program)
+		command.Env = s.variables(refusal.variables)
+		output, err := command.CombinedOutput()
+		cancel()
+		exit, isExit := errors.AsType[*exec.ExitError](err)
+		if !isExit || exit.ExitCode() != 1 {
+			if refusal.differs != "" {
+				results = append(results, "no refusal")
+				continue
+			}
+			return nil, fmt.Errorf("%s with %v: not refused: %v %s", s.name, refusal.variables, err, output)
+		}
+		results = append(results, strings.ReplaceAll(strings.TrimSpace(string(output)), s.address, "ADDRESS"))
+	}
+	if results[0] == results[1] {
+		return nil, nil
+	}
+	// A known difference is in the last line, which says why the program stops, and not in the log before it.
+	if before, other := beforeLastLine(results[0]), beforeLastLine(results[1]); !strings.Contains(before, other) {
+		return nil, fmt.Errorf("start with %q: Miniflux logs %q, ours %q", refusal.variables, before, other)
+	}
+	return []string{"Miniflux: " + results[0], "ours:     " + results[1]}, nil
+}
+
+func beforeLastLine(text string) string { return text[:strings.LastIndexByte(text, '\n')+1] }
+
+// compareWithLockedDatabase makes more requests wait for the database than there are connections to it, and looks at what
+// both programs still answer. At the end it tells them to stop while requests wait.
+func compareWithLockedDatabase(sides []*side, count func(name, differs string, lines []string)) error {
+	const connections, requests = 20, 25
+	me := get("/v1/me", "Authorization: "+basic(adminName, adminPassword))
+	for _, stops := range []bool{false, true} {
+		var unlocks []*sql.Tx
+		defer func() {
+			for _, unlock := range unlocks {
+				unlock.Rollback()
+			}
+		}()
+		statuses := make([]chan int, len(sides))
+		for at, s := range sides {
+			lock, err := s.store.Begin()
+			if err != nil {
+				return err
+			}
+			unlocks = append(unlocks, lock)
+			if _, err := lock.Exec("LOCK TABLE users IN ACCESS EXCLUSIVE MODE"); err != nil {
+				return err
+			}
+			statuses[at] = make(chan int, requests)
+			for range requests {
+				go func() {
+					answer, _ := s.ask("GET", me)
+					statuses[at] <- answer.status
+				}()
+			}
+			if err := s.waitForLocks(connections); err != nil {
+				return fmt.Errorf("%s: %w", s.name, err)
+			}
+		}
+		if stops {
+			for _, s := range sides {
+				if err := s.stop(); err != nil {
+					return err
+				}
+			}
+			// Miniflux closes its connections at the end, and can still log what that does to the requests.
+			expected := slices.DeleteFunc(sides[0].lines(), func(line string) bool {
+				return strings.Contains(line, "[API]") || strings.Contains(line, " msg=Unauthorized ")
+			})
+			count("locked database, end of the log", "", differencesInLines(expected, sides[1].lines()))
+		} else {
+			for _, exchange := range []exchange{
+				{name: "liveness", request: get("/liveness")},
+				{name: "no login", request: get("/v1/me")},
+				{name: "no page", request: get("/v1x/nothing"), differs: webPages},
+				{name: "two slashes", request: get("//v1/me")},
+				{name: "OPTIONS", request: bare("OPTIONS", "/v1/me")},
+				{name: "readiness", request: get("/readiness")},
+				{name: "readyz", request: get("/readyz")},
+				{name: "healthcheck", request: get("/healthcheck")},
+			} {
+				lines, err := compareAnswers(sides, exchange)
+				if err != nil {
+					return fmt.Errorf("locked database, %s: %w", exchange.name, err)
+				}
+				count("locked database, "+exchange.name, exchange.differs, lines)
+			}
+		}
+		for at, s := range sides {
+			if err := unlocks[at].Rollback(); err != nil {
+				return err
+			}
+			for range requests {
+				if status := <-statuses[at]; status != http.StatusOK && !stops {
+					return fmt.Errorf("%s answers a request that waited with %d", s.name, status)
+				}
+			}
+			if stops {
+				if err := s.start(nil); err != nil {
+					return err
+				}
+			}
+		}
+		count("locked database, log afterwards", "", differencesInLog(sides, false))
+	}
+	return nil
+}
+
+// compareLateAnswers lets the database take longer than HTTP_SERVER_TIMEOUT. No client may get the answer then.
+func compareLateAnswers(sides []*side, count func(name, differs string, lines []string)) error {
+	for _, s := range sides {
+		if err := s.start([]string{"HTTP_SERVER_TIMEOUT=1", "LOG_LEVEL=debug"}); err != nil {
+			return err
+		}
+		s.lines()
+		lock, err := s.store.Begin()
+		if err != nil {
+			return err
+		}
+		defer lock.Rollback()
+		if _, err := lock.Exec("LOCK TABLE users IN ACCESS EXCLUSIVE MODE"); err != nil {
+			return err
+		}
+		timer := time.AfterFunc(1500*time.Millisecond, func() { lock.Rollback() })
+		defer timer.Stop()
+		if late, err := s.ask("GET", get("/v1/me", "X-Auth-Token: "+apiKey)); err == nil {
+			return fmt.Errorf("%s answers after HTTP_SERVER_TIMEOUT with %d", s.name, late.status)
+		}
+	}
+	count("late answer, log", "", differencesInLog(sides, false))
+	for _, s := range sides {
+		if err := s.stop(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// compareFewFiles starts both programs with a low limit for open files, which Miniflux raises for itself, and connects
+// more silent clients than that.
+func compareFewFiles(sides []*side, files syscall.Rlimit, count func(name, differs string, lines []string)) error {
+	const differs, limit, clients = "the standard library of Blood has no call that raises the limit", 64, 100
+	few := files
+	few.Cur = limit
+	for _, s := range sides {
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &few); err != nil {
+			return err
+		}
+		if err := errors.Join(s.start(nil), syscall.Setrlimit(syscall.RLIMIT_NOFILE, &files)); err != nil {
+			return err
+		}
+	}
+	count("few open files, start of the log", differs, differencesInLog(sides, true))
+	var unanswered []string
+	for _, s := range sides {
+		for range clients {
+			connection, err := net.DialTimeout("tcp", s.address, patience)
+			if err != nil {
+				return err
+			}
+			defer connection.Close()
+		}
+		client := http.Client{Timeout: 2 * time.Second}
+		if response, err := client.Get("http://" + s.address + "/liveness"); err != nil {
+			unanswered = append(unanswered, s.name+" does not answer")
+		} else {
+			response.Body.Close()
+		}
+	}
+	if len(unanswered) > 0 && unanswered[0] != "ours does not answer" {
+		return errors.New(unanswered[0])
+	}
+	count("few open files, liveness", differs, unanswered)
+	for _, s := range sides {
+		s.kill()
+	}
+	return nil
+}
+
+// compareHalfRequests tells both programs to stop while a client has sent only a part of its request.
+func compareHalfRequests(sides []*side, count func(name, differs string, lines []string)) error {
+	for _, half := range []string{"", "GET /liveness HTT"} {
+		for _, s := range sides {
+			if err := s.start(nil); err != nil {
+				return err
+			}
+			// Miniflux counts whole seconds to see how long a client is silent.
+			time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+			connection, err := net.DialTimeout("tcp", s.address, patience)
+			if err != nil {
+				return err
+			}
+			defer connection.Close()
+			if _, err := io.WriteString(connection, half); err != nil {
+				return err
+			}
+			// Without this answer, the program may not have seen the other connection yet.
+			if _, err := s.ask("GET", get("/liveness")); err != nil {
+				return err
+			}
+			if err := s.stop(); err != nil {
+				return err
+			}
+		}
+		count(fmt.Sprintf("stop after %q, log", half), "", differencesInLog(sides, false))
+	}
+	return nil
+}
+
+// waitForLocks returns when this many connections to the database wait for a lock.
+func (s *side) waitForLocks(expected int) error {
+	waiting := 0
+	for start := time.Now(); time.Since(start) < patience; time.Sleep(20 * time.Millisecond) {
+		if err := s.store.QueryRow("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").Scan(&waiting); err != nil {
+			return err
+		}
+		if waiting >= expected {
+			return nil
+		}
+	}
+	return fmt.Errorf("only %d connections wait for the lock", waiting)
+}
+
+// compareWithBrokenDatabase takes a column and then the whole database away, and gives both back.
+func compareWithBrokenDatabase(admin *sql.DB, sides []*side, count func(name, differs string, lines []string)) error {
+	each := func(run func(*side) error) error {
+		for _, s := range sides {
+			if err := run(s); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	ask := func(when string, exchanges []exchange) error {
+		for _, exchange := range exchanges {
+			lines, err := compareAnswers(sides, exchange)
+			if err != nil {
+				return err
+			}
+			count(when+", "+exchange.name, exchange.differs, lines)
+		}
+		return nil
+	}
+	query := func(text string) func(*side) error {
+		return func(s *side) error {
+			_, err := s.store.Exec(text)
+			return err
+		}
+	}
+	byKey, byPassword := "X-Auth-Token: "+apiKey, "Authorization: "+basic(adminName, adminPassword)
+
+	if err := each(query("ALTER TABLE users RENAME COLUMN stylesheet TO css")); err != nil {
+		return err
+	}
+	if err := ask("without a column", []exchange{
+		{name: "key", request: get("/v1/me", byKey), differs: "the reason is only in the log"},
+		{name: "password", request: get("/v1/me", byPassword), differs: "the reason is only in the log"},
+		{name: "healthcheck", request: get("/healthcheck")},
+	}); err != nil {
+		return err
+	}
+	if err := each(query("ALTER TABLE users RENAME COLUMN css TO stylesheet")); err != nil {
+		return err
+	}
+
+	allow := func(answer string) func(*side) error {
+		return func(s *side) error {
+			name := "w_srv_compare_" + s.name
+			if _, err := admin.Exec("ALTER DATABASE " + name + " WITH ALLOW_CONNECTIONS " + answer); err != nil {
+				return err
+			}
+			_, err := admin.Exec("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1", name)
+			return err
+		}
+	}
+	if err := each(allow("false")); err != nil {
+		return err
+	}
+	if err := ask("without a database", []exchange{
+		{name: "healthcheck", request: get("/healthcheck")},
+		{name: "readyz", request: get("/readyz")},
+		{name: "liveness", request: get("/liveness")},
+		{name: "password", request: get("/v1/me", byPassword)},
+		{name: "key", request: get("/v1/me", byKey), differs: "the reason is only in the log"},
+	}); err != nil {
+		return err
+	}
+	if err := each(allow("true")); err != nil {
+		return err
+	}
+	return ask("with the database again", []exchange{
+		{name: "healthcheck", request: get("/healthcheck")},
+		{name: "key", request: get("/v1/me", byKey)},
+	})
+}
+
+// differencesInLog compares the new lines of both logs. Our program answers before it writes the lines about a request, so
+// this waits until there are as many as in the log of Miniflux, or only shortly if there may be fewer or more.
+func differencesInLog(sides []*side, mayDiffer bool) []string {
+	wait := 10 * time.Second
+	if mayDiffer {
+		wait = 0
+		time.Sleep(200 * time.Millisecond)
+	}
+	expected, actual := sides[0].lines(), sides[1].lines()
+	for start := time.Now(); len(comparable(actual)) < len(comparable(expected)) && time.Since(start) < wait; time.Sleep(time.Millisecond) {
+		actual = append(actual, sides[1].lines()...)
+	}
+	return differencesInLines(expected, actual)
+}
+
+// comparable returns the lines that have to be in both logs, without what differs each time.
+func comparable(lines []string) []string {
+	var out []string
+	for _, line := range lines {
+		if match := databaseError.FindStringSubmatch(line); match != nil {
+			line = match[1]
+		}
+		if match := executionTime.FindStringSubmatch(line); match != nil {
+			if took, err := time.ParseDuration(match[2]); err == nil && took.String() == match[2] {
+				line = match[1] + "known"
+			}
+		}
+		if !otherLines.MatchString(line) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// differencesInLines compares the lines. Only the words about a lost database may be others.
+func differencesInLines(expected, actual []string) []string {
+	expected, actual = comparable(expected), comparable(actual)
+	// Our program does not know the address of a client, and may not claim to.
+	for at, line := range expected {
+		expected[at] = clientAddress.ReplaceAllString(line, `client_ip=""`)
+	}
+	for at := range max(len(expected), len(actual)) {
+		if at >= len(expected) || at >= len(actual) || expected[at] != actual[at] {
+			line := func(lines []string) string {
+				if at < len(lines) {
+					return lines[at]
+				}
+				return "nothing"
+			}
+			return []string{"Miniflux: " + line(expected), "ours:     " + line(actual)}
+		}
+	}
+	return nil
+}
+
+// otherLines are about the readers of feeds of Miniflux, and about the one mistake here that only our program tells.
+var otherLines = regexp.MustCompile(`^level=DEBUG msg="(?:Starting background scheduler|Worker started|Worker pool shut down|Shutting down worker pool)|^level=ERROR msg="store: unable to fetch user: driver: bad connection"$`)
+
+var clientAddress = regexp.MustCompile(`\bclient_ip=\S+`)
+
+var executionTime = regexp.MustCompile(`^(.* request\.execution_time=)(\S+)$`)
+
+var databaseError = regexp.MustCompile(`^(.*) error="(?:store: unable to fetch user: )?(?:driver|pq|read|write|dial|EOF|unexpected)[^"]*`)
+
+// get returns a request without a body.
+func get(path string, headers ...string) string { return bare("GET", path, headers...) }
+
+func bare(method, path string, headers ...string) string {
+	return method + " " + path + " HTTP/1.1\r\n" + strings.Join(append([]string{"Host: localhost", "Connection: close"}, headers...), "\r\n") + "\r\n\r\n"
+}
+
+func withBody(method, path string, size int, headers ...string) string {
+	return bare(method, path, append(headers, fmt.Sprintf("Content-Length: %d", size))...) + strings.Repeat("a", size)
+}
+
+func basic(name, password string) string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(name+":"+password))
+}
