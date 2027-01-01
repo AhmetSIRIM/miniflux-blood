@@ -1,0 +1,181 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.json
+
+/// A feed as the document has it. Values that are not used are still read, because one of the wrong type makes Miniflux
+/// refuse the feed.
+priv struct Document {
+    title: str = "",
+    home_page_url: str = "",
+    feed_url: str = "",
+    description: str = "",
+    icon: str = "",
+    favicon: str = "",
+    language: str = "",
+    authors: Authors = Authors { names: [] },
+    author: Author = Author { name: "" },
+    items: List<Item> = List { slots: [], size: 0 },
+    hubs: List<Hub> = List { slots: [], size: 0 },
+}
+
+priv struct Item {
+    id: str = "",
+    url: str = "",
+    external_url: str = "",
+    title: str = "",
+    content_html: str = "",
+    content_text: str = "",
+    summary: str = "",
+    published: str = "",
+    modified: str = "",
+    language: str = "",
+    authors: Authors = Authors { names: [] },
+    author: Author = Author { name: "" },
+    tags: List<str> = List { slots: [], size: 0 },
+    attachments: List<Attachment> = List { slots: [], size: 0 },
+}
+
+priv struct Author { name: str }
+
+/// The names of several authors. Some feeds have a single author here, and a list that cannot be read counts as missing.
+priv struct Authors { names: Vec<str> }
+
+priv struct Attachment { url: str = "", mime_type: str = "", size: i64 = 0 }
+
+@derive(Copy)
+priv struct Hub {}
+
+priv fn read_document(move data: Vec<u8>) -> Document fails { Error } {
+    let r = Reader.new(move data)?
+    let document = Document {}
+    Target.fill(mut document, mut r)?
+    document
+}
+
+/// Reads a value that is not used.
+priv fn check<T: Target + std.Storable>(mut r: Reader) fails { Error } {
+    let ignored: T = Target.empty()
+    Target.fill(mut ignored, mut r)?
+}
+
+impl Target for Document {
+    fn empty() -> Self { Document {} }
+    fn fill(mut x: Self, mut r: Reader) fails { Error } {
+        if !r.starts_with('{')? { return }
+        while r.next_name() is .Some(name) {
+            match name {
+                "title" => Target.fill(mut x.title, mut r)?,
+                "home_page_url" => Target.fill(mut x.home_page_url, mut r)?,
+                "feed_url" => Target.fill(mut x.feed_url, mut r)?,
+                "description" => Target.fill(mut x.description, mut r)?,
+                "icon" => Target.fill(mut x.icon, mut r)?,
+                "favicon" => Target.fill(mut x.favicon, mut r)?,
+                "language" => Target.fill(mut x.language, mut r)?,
+                "authors" => Target.fill(mut x.authors, mut r)?,
+                "author" => Target.fill(mut x.author, mut r)?,
+                "items" => Target.fill(mut x.items, mut r)?,
+                "hubs" => Target.fill(mut x.hubs, mut r)?,
+                "version" => check<str>(mut r)?,
+                "expired" => check<bool>(mut r)?,
+                _ => r.skip_value(),
+            }
+        }
+    }
+}
+
+impl Target for Item {
+    fn empty() -> Self { Item {} }
+    fn fill(mut x: Self, mut r: Reader) fails { Error } {
+        if !r.starts_with('{')? { return }
+        while r.next_name() is .Some(name) {
+            match name {
+                "id" => Target.fill(mut x.id, mut r)?,
+                "url" => Target.fill(mut x.url, mut r)?,
+                "external_url" => Target.fill(mut x.external_url, mut r)?,
+                "title" => Target.fill(mut x.title, mut r)?,
+                "content_html" => Target.fill(mut x.content_html, mut r)?,
+                "content_text" => Target.fill(mut x.content_text, mut r)?,
+                "summary" => Target.fill(mut x.summary, mut r)?,
+                "date_published" => Target.fill(mut x.published, mut r)?,
+                "date_modified" => Target.fill(mut x.modified, mut r)?,
+                "language" => Target.fill(mut x.language, mut r)?,
+                "authors" => Target.fill(mut x.authors, mut r)?,
+                "author" => Target.fill(mut x.author, mut r)?,
+                "tags" => Target.fill(mut x.tags, mut r)?,
+                "attachments" => Target.fill(mut x.attachments, mut r)?,
+                "image" | "banner_image" => check<str>(mut r)?,
+                _ => r.skip_value(),
+            }
+        }
+    }
+}
+
+impl Target for Author {
+    fn empty() -> Self { Author { name: "" } }
+    fn fill(mut x: Self, mut r: Reader) fails { Error } {
+        if !r.starts_with('{')? { return }
+        while r.next_name() is .Some(name) {
+            match name {
+                "name" => Target.fill(mut x.name, mut r)?,
+                "url" | "avatar" => check<str>(mut r)?,
+                _ => r.skip_value(),
+            }
+        }
+    }
+}
+
+impl Target for Authors {
+    fn empty() -> Self { Authors { names: [] } }
+    fn fill(mut x: Self, mut r: Reader) fails { Error } {
+        let from = r.at
+        let names: Option<Vec<str>> = try read_names(mut r)
+        match move names {
+            .Some(names) => { x.names = names },
+            .None => { r.at = from; r.skip_value() },
+        }
+    }
+}
+
+/// Reads a list of authors, or a single one.
+priv fn read_names(mut r: Reader) -> Vec<str> fails { Error } {
+    if r.data[r.at] == '{' {
+        let author = Author { name: "" }
+        Target.fill(mut author, mut r)?
+        return [author.name.clone()]
+    }
+    let authors: List<Author> = Target.empty()
+    Target.fill(mut authors, mut r)?
+    [author.name.clone() for author in authors.values()]
+}
+
+impl Target for Attachment {
+    fn empty() -> Self { Attachment {} }
+    fn fill(mut x: Self, mut r: Reader) fails { Error } {
+        if !r.starts_with('{')? { return }
+        while r.next_name() is .Some(name) {
+            match name {
+                "url" => Target.fill(mut x.url, mut r)?,
+                "mime_type" => Target.fill(mut x.mime_type, mut r)?,
+                "size_in_bytes" => Target.fill(mut x.size, mut r)?,
+                "title" => check<str>(mut r)?,
+                "duration_in_seconds" => check<i64>(mut r)?,
+                _ => r.skip_value(),
+            }
+        }
+    }
+}
+
+impl Target for Hub {
+    fn empty() -> Self { Hub {} }
+    fn fill(mut x: Self, mut r: Reader) fails { Error } {
+        if !r.starts_with('{')? { return }
+        while r.next_name() is .Some(name) {
+            match name {
+                "type" | "url" => check<str>(mut r)?,
+                _ => r.skip_value(),
+            }
+        }
+    }
+}

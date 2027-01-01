@@ -1,0 +1,300 @@
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.json
+
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+/// Reads JSON over values that exist already, as the package encoding/json of Go does. What that means shows if a name
+/// comes twice in an object: the second value changes the first one, and only what it has.
+priv struct Reader {
+    data: Vec<u8>,
+    at: u64,
+}
+
+/// Where the package of Go stops.
+priv const MAX_DEPTH: u64 = 10_000
+
+/// Returns a reader of the first value in the document, if it has no mistake in its syntax. What follows does not matter.
+pub fn Reader.new(move data: Vec<u8>) -> Reader fails { Error } {
+    let start: u64 = if std.bytes.starts_with(data, [0xefu8, 0xbb, 0xbf]) { 3 } else { 0 }
+    let r = Reader { data, at: start }
+    r.check()?
+    r.at = start
+    r.skip_blanks()
+    r
+}
+
+priv fn Reader.refuse(r: Reader, problem: str) -> Error { Error { message: "$problem at byte ${r.at}" } }
+
+priv fn Reader.peek(r: Reader) -> u8 fails { Error } {
+    if r.at >= r.data.len() { fail r.refuse("unexpected end of the document") }
+    r.data[r.at]
+}
+
+priv fn Reader.take(mut r: Reader) -> u8 fails { Error } {
+    let byte = r.peek()?
+    r.at += 1
+    byte
+}
+
+priv fn Reader.skip_blanks(mut r: Reader) {
+    while r.at < r.data.len() && is_blank(r.data[r.at]) { r.at += 1 }
+}
+
+priv fn is_blank(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' }
+
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+/// Checks the syntax of a value. The functions that read it rely on that.
+priv fn Reader.check(mut r: Reader) fails { Error } {
+    // Whether each of the open brackets is a brace.
+    let open: Vec<bool> = []
+    while true {
+        r.skip_blanks()
+        let first = r.peek()?
+        match first {
+            '{' | '[' => {
+                if open.len() == MAX_DEPTH { fail r.refuse("too many open brackets") }
+                let is_object = first == '{'
+                open.push(is_object)
+                r.at += 1
+                r.skip_blanks()
+                if r.peek()? != closing(is_object) {
+                    if is_object { r.check_name()? }
+                    continue
+                }
+            },
+            '"' => r.check_string()?,
+            't' => r.check_word("true")?,
+            'f' => r.check_word("false")?,
+            'n' => r.check_word("null")?,
+            _ => r.check_number()?,
+        }
+        // The value has ended, and maybe the ones around it.
+        while true {
+            if open.len() == 0 { return }
+            let is_object = open[open.len() - 1]
+            r.skip_blanks()
+            let byte = r.peek()?
+            if byte != ',' && byte != closing(is_object) { fail r.refuse("unexpected character") }
+            r.at += 1
+            if byte == ',' {
+                if is_object { r.skip_blanks(); r.check_name()? }
+                break
+            }
+            open.truncate(open.len() - 1)
+        }
+    }
+}
+
+priv fn closing(is_object: bool) -> u8 { if is_object { '}' } else { ']' } }
+
+priv fn Reader.check_name(mut r: Reader) fails { Error } {
+    r.check_string()?
+    r.skip_blanks()
+    if r.peek()? != ':' { fail r.refuse("expected a colon") }
+    r.at += 1
+}
+
+priv fn Reader.check_word(mut r: Reader, word: str) fails { Error } {
+    for expected in std.bytes.of_str(word) {
+        if r.peek()? != expected { fail r.refuse("unexpected character") }
+        r.at += 1
+    }
+}
+
+priv fn Reader.check_string(mut r: Reader) fails { Error } {
+    if r.peek()? != '"' { fail r.refuse("expected a string") }
+    r.at += 1
+    while true {
+        let byte = r.take()?
+        if byte == '"' { return }
+        if byte < ' ' { fail r.refuse("control character in a string") }
+        if byte != '\\' { continue }
+        match r.take()? {
+            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {},
+            'u' => for _ in 0..4u64 { if std.enc.hex_nibble(r.take()?) is .None { fail r.refuse("invalid escape") } },
+            _ => fail r.refuse("invalid escape"),
+        }
+    }
+}
+
+priv fn Reader.check_number(mut r: Reader) fails { Error } {
+    if r.peek()? == '-' { r.at += 1 }
+    if r.peek()? == '0' { r.at += 1 } else { r.check_digits()? }
+    if r.peek()? == '.' { r.at += 1; r.check_digits()? }
+    let byte = r.peek()?
+    if byte == 'e' || byte == 'E' {
+        r.at += 1
+        let sign = r.peek()?
+        if sign == '+' || sign == '-' { r.at += 1 }
+        r.check_digits()?
+    }
+}
+
+priv fn Reader.check_digits(mut r: Reader) fails { Error } {
+    if !is_digit(r.peek()?) { fail r.refuse("unexpected character") }
+    while is_digit(r.peek()?) { r.at += 1 }
+}
+
+/// Whether the value starts with [mark]. The value `null` is skipped, and any other one is refused.
+pub fn Reader.starts_with(mut r: Reader, mark: u8) -> bool fails { Error } {
+    let byte = r.data[r.at]
+    if byte != mark && byte != 'n' { fail r.refuse("value of the wrong type") }
+    if byte == 'n' { r.at += 4 }
+    byte == mark
+}
+
+/// Moves to the value of the next member of an object and returns its name, or moves behind the object and returns
+/// `.None`. The name has the form that `std.text.eq_fold` compares, because Go finds names without regard to case.
+pub fn Reader.next_name(mut r: Reader) -> Option<str> {
+    if !r.has_next() { return .None }
+    let name = ""
+    for char in r.string().chars() { name.push_char(std.text.fold_char(char)) }
+    r.skip_blanks()
+    r.at += 1
+    r.skip_blanks()
+    .Some(name)
+}
+
+/// Moves to the next member of an object or element of an array, or behind the bracket that ends it.
+pub fn Reader.has_next(mut r: Reader) -> bool {
+    r.skip_blanks()
+    // The opening bracket, a comma, or the closing bracket.
+    let byte = r.data[r.at]
+    r.at += 1
+    if byte == '}' || byte == ']' { return false }
+    r.skip_blanks()
+    let is_empty = r.data[r.at] == '}' || r.data[r.at] == ']'
+    if is_empty { r.at += 1 }
+    !is_empty
+}
+
+pub fn Reader.skip_value(mut r: Reader) {
+    let depth: u64 = 0
+    while true {
+        match r.data[r.at] {
+            '"' => r.skip_string(),
+            '{' | '[' => { depth += 1; r.at += 1 },
+            '}' | ']' => { depth -= 1; r.at += 1 },
+            ',' | ':' | ' ' | '\t' | '\n' | '\r' => { r.at += 1; continue },
+            _ => while is_plain(r.data[r.at]) { r.at += 1 },
+        }
+        if depth == 0 { return }
+    }
+}
+
+/// Whether the byte can be a part of a number or a word.
+priv fn is_plain(byte: u8) -> bool { is_digit(byte) || (byte >= 'a' && byte <= 'z') || byte == '-' || byte == '+' || byte == '.' || byte == 'E' }
+
+priv fn Reader.skip_string(mut r: Reader) {
+    r.at += 1
+    while r.data[r.at] != '"' { r.at += if r.data[r.at] == '\\' { 2 } else { 1 } }
+    r.at += 1
+}
+
+/// Reads a string. Each byte that is no UTF-8 and each half of a pair gives a replacement character.
+pub fn Reader.string(mut r: Reader) -> str {
+    let out = std.bytes.Bytes.new()
+    r.at += 1
+    while r.data[r.at] != '"' {
+        let byte = r.data[r.at]
+        r.at += 1
+        if byte != '\\' { out.push_byte(byte); continue }
+        let escape = r.data[r.at]
+        r.at += 1
+        match escape {
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'n' => out.push_byte('\n'),
+            'r' => out.push_byte('\r'),
+            't' => out.push_byte('\t'),
+            'u' => out.push_str(r.escaped_character()),
+            _ => out.push_byte(escape),
+        }
+    }
+    r.at += 1
+    miniflux_blood.text.from_bytes(out.view_of())
+}
+
+/// Reads the character behind "\u", which can need a second escape.
+priv fn Reader.escaped_character(mut r: Reader) -> str {
+    let scalar = r.unit(r.at)
+    r.at += 4
+    if scalar >= 0xd800 && scalar <= 0xdbff && r.data[r.at] == '\\' && r.data[r.at + 1] == 'u' {
+        let second = r.unit(r.at + 2)
+        if second >= 0xdc00 && second <= 0xdfff {
+            scalar = 0x1_0000 + (scalar - 0xd800) * 0x400 + (second - 0xdc00)
+            r.at += 6
+        }
+    }
+    let out = ""
+    out.push_scalar(if scalar >= 0xd800 && scalar <= 0xdfff { 0xfffd } else { scalar })
+    out
+}
+
+/// The number that four hexadecimal digits give.
+priv fn Reader.unit(r: Reader, from: u64) -> u32 {
+    let out: u32 = 0
+    for digit in r.data.view_of()[from..from + 4] { out = out * 16 + (std.enc.hex_nibble(digit) ?? 0).to_u32() }
+    out
+}
+
+/// Something that a JSON value can be read into.
+priv trait Target {
+    fn empty() -> Self
+    /// Reads a value over what [x] has. The value `null` changes nothing, except for a list.
+    fn fill(mut x: Self, mut r: Reader) fails { Error }
+}
+
+impl Target for str {
+    fn empty() -> Self { "" }
+    fn fill(mut x: Self, mut r: Reader) fails { Error } { if r.starts_with('"')? { x = r.string() } }
+}
+
+impl Target for i64 {
+    fn empty() -> Self { 0 }
+    fn fill(mut x: Self, mut r: Reader) fails { Error } {
+        let from = r.at
+        if r.data[from] != '-' && !is_digit(r.data[from]) { let _ = r.starts_with('n')?; return }
+        r.skip_value()
+        let number = std.text.from_utf8_lossy(r.data.view_of()[from..r.at])
+        x = std.num.parse_i64(number) catch { std.Malformed { .. } | std.Overflow { .. } => fail r.refuse("number that is no whole one or too large") }
+    }
+}
+
+impl Target for bool {
+    fn empty() -> Self { false }
+    fn fill(mut x: Self, mut r: Reader) fails { Error } {
+        let byte = r.data[r.at]
+        if byte != 't' && byte != 'f' { let _ = r.starts_with('n')?; return }
+        x = byte == 't'
+        r.skip_value()
+    }
+}
+
+/// A list as Go fills it. The values behind its end stay in memory, and come back if it grows again.
+priv struct List<T> {
+    slots: Vec<T>,
+    size: u64,
+}
+
+pub fn List.values<T>(l: List<T>) -> [T] { l.slots.view_of()[0..l.size] }
+
+impl<T: Target + std.Storable> Target for List<T> {
+    fn empty() -> Self { List { slots: [], size: 0 } }
+    fn fill(mut x: Self, mut r: Reader) fails { Error } {
+        x.size = 0
+        if r.starts_with('[')? {
+            while r.has_next() {
+                if x.size == x.slots.len() { x.slots.push(Target.empty()) }
+                Target.fill(mut x.slots[x.size], mut r)?
+                x.size += 1
+            }
+        }
+        if x.size == 0 { x.slots = [] }
+    }
+}

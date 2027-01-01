@@ -46,7 +46,8 @@ fn json_of(address: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs }
     let now = miniflux_blood.date.Moment { seconds: std.time.wall_ns().div_floor(1_000_000_000) }
     let setting = miniflux_blood.feed.Setting { address: document.address.clone(), now, zones }
     let feed = miniflux_blood.parser.parse(document.content.clone(), setting) catch {
-        miniflux_blood.parser.Unsupported { format } => fail Failure { message: "cannot read a feed in this format: $format" },
+        miniflux_blood.parser.UnknownFormat {} => fail Failure { message: "the document is no feed in a format that is known" },
+        miniflux_blood.json.Error { message } => fail Failure { message },
         miniflux_blood.xml.Error { message, line } => fail Failure { message: "line $line: $message" },
     }
     std.json.encode(feed)

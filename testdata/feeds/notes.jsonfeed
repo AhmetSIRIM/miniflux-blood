@@ -1,0 +1,42 @@
+{
+  "version": "https://jsonfeed.org/version/1.1",
+  "title": " Night Notes ",
+  "home_page_url": "https://notes.example/",
+  "feed_url": "https://notes.example/feed.json",
+  "description": "Short texts, written late",
+  "icon": "/icon.png",
+  "favicon": "",
+  "language": "en_US",
+  "authors": [{"name": "Nil", "url": "https://notes.example/nil"}],
+  "hubs": [{"type": "WebSub", "url": "https://hub.example/"}],
+  "items": [
+    {
+      "id": "1",
+      "url": "moon",
+      "title": "The moon \ud83c\udf19 & I",
+      "content_html": "<p>It is <em>very</em> bright.<\/p>",
+      "summary": "A bright night",
+      "date_published": "2006-01-02T22:04:05-07:00",
+      "author": {"name": "Ada"},
+      "tags": ["sky", "night", "sky", " "],
+      "attachments": [
+        {"url": "/moon.mp3", "mime_type": "audio/mpeg", "size_in_bytes": 1024, "duration_in_seconds": 60},
+        {"mime_type": "image/png"}
+      ]
+    },
+    {
+      "id": "2",
+      "external_url": "https://stars.example/?a=1&b=2",
+      "content_text": "If a < b, then\nlook \"up\".",
+      "date_published": "later",
+      "date_modified": "2006-01-04",
+      "language": "tr",
+      "authors": {"name": "Bo"},
+      "_private": {"ignored": [1, 2.5e3, null]}
+    },
+    {
+      "Summary": "No date, no address",
+      "id": null
+    }
+  ]
+}

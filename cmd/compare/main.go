@@ -74,10 +74,12 @@ var brotliFeed = func() []byte {
 }()
 
 func run(ours, theirs string, damaged int, seed uint64, update bool, extra []string) error {
-	sampleFiles, err := filepath.Glob(filepath.Join(samples, "*.xml"))
+	sampleFiles, err := filepath.Glob(filepath.Join(samples, "*"))
 	if err != nil {
 		return err
 	}
+	// The stored results are next to the samples.
+	sampleFiles = slices.DeleteFunc(sampleFiles, func(file string) bool { return filepath.Ext(file) == ".json" })
 	if len(sampleFiles) == 0 {
 		return errors.New("no samples in " + samples)
 	}
@@ -296,7 +298,7 @@ func addDamaged(feeds map[string][]byte, copies int, seed uint64) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	pieces := []string{"<", ">", "&", "\"", "</", "]]>", "<![CDATA[", "<!--", "&#0;", "\x80", "\x00", "<title>", "</item>", "/>"}
+	pieces := []string{"<", ">", "&", "\"", "</", "]]>", "<![CDATA[", "<!--", "&#0;", "\x80", "\x00", "<title>", "</item>", "/>", "{", "}", "[", ",", ":", "null", "\\ud83d"}
 	random := rand.New(rand.NewPCG(seed, 0))
 	for _, name := range names {
 		if len(feeds[name]) == 0 {
@@ -341,7 +343,7 @@ func store(theirs, base string, files []string) error {
 		if err := encoder.Encode(read.feed); err != nil {
 			return err
 		}
-		if err := os.WriteFile(strings.TrimSuffix(file, ".xml")+".json", text.Bytes(), 0o644); err != nil {
+		if err := os.WriteFile(strings.TrimSuffix(file, filepath.Ext(file))+".json", text.Bytes(), 0o644); err != nil {
 			return err
 		}
 	}
