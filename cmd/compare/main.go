@@ -64,7 +64,7 @@ func main() {
 // privateRequests counts the requests that no program should make.
 var privateRequests atomic.Int64
 
-// brotliFeed is a short feed that github.com/andybalholm/brotli packed, which Miniflux unpacks it with.
+// brotliFeed is a short feed that github.com/andybalholm/brotli packed, the package that Miniflux unpacks with.
 var brotliFeed = func() []byte {
 	packed, err := base64.StdEncoding.DecodeString("G3gAAETnliqhffbvm4ZiSQSmEkCd3HY6OPTkYM2DtsTjPMaWZUPGsVjdYkpSPa0cx9aDYNzIIxSaYDO+v9yz0905nAEI06iqbgE=")
 	if err != nil {
@@ -122,6 +122,15 @@ func run(ours, theirs string, damaged int, seed uint64, update bool, extra []str
 	fmt.Printf("%d addresses, %d refused by Miniflux, %d differ\n", len(paths), refused, differences)
 	if differences > 0 {
 		return errors.New("the programs do not agree")
+	}
+	for _, file := range sampleFiles {
+		sample, err := read(theirs, "http://"+address+"/feeds/"+filepath.Base(file), true)
+		if err != nil {
+			return err
+		}
+		if sample.feed == nil {
+			return fmt.Errorf("Miniflux does not read the sample %s: %s", file, sample.refusal)
+		}
 	}
 	if update {
 		return store(theirs, "http://"+address, sampleFiles)
@@ -349,7 +358,7 @@ var answers = []string{
 	"/redirect", "/redirect#part", "/redirect-cut-off", "/redirect-too-large", "/redirect-not-gzip", "/redirect-twice", "/redirect-signed-in", "/redirect-cut-off#part", "/redirect-cut-off?a=b#p%20q",
 	"/brotli", "/brotli-broken", "/brotli-tail",
 	"/redirect-to/0", "/redirect-to/1", "/redirect-to/2", "/redirect-to/3", "/redirect-to/4", "/redirect-to/5", "/redirect-to/6",
-	"/request", "/request?a=b&c=%20d", "/request/a%2fb;c", "/gzip-name", "/gzip-list", "/gzip-tail", "/plain-as-gzip", "/redirects/9", "/redirects/10", "/redirect-loop", "/redirect-nowhere", "/redirect-empty",
+	"/request", "/request?a=b&c=%20d", "/request/a%2fb;c", "/gzip-name", "/gzip-list", "/gzip-tail", "/plain-as-gzip", "/short-feed?a=100%&b=%zz", "/redirects/9", "/redirects/10", "/redirect-loop", "/redirect-nowhere", "/redirect-empty",
 	"/short-feed#part", "/gzip", "/gzip-broken", "/gzip-bomb", "/empty", "/cut-off", "/too-large", "/largest",
 	"/status/204", "/status/304", "/status/400", "/status/401", "/status/403", "/status/404", "/status/410",
 	"/status/429", "/status/500", "/status/503", "/hang-up", "/missing-page", "/spaced/a b", "/spaced/é?q=ü", "/spaced/a%2fb", "/spaced/%7Ea", "/%zz",
@@ -415,7 +424,7 @@ func routes(feeds map[string][]byte) http.Handler {
 	targets := []string{"/spaced/a b", "/spaced/a[1]", "/spaced/\xe9", "/short-feed#new", "short-feed", "//" + address + "/short-feed", "\\short-feed"}
 	page("/redirect-to/{number}", func(w http.ResponseWriter, r *http.Request) {
 		var number int
-		if _, err := fmt.Sscan(r.PathValue("number"), &number); err != nil || number >= len(targets) {
+		if _, err := fmt.Sscan(r.PathValue("number"), &number); err != nil || number < 0 || number >= len(targets) {
 			http.NotFound(w, r)
 			return
 		}
