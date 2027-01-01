@@ -1,0 +1,9 @@
+# Blood build output
+.blood/
+/miniflux-blood
+
+# macOS
+.DS_Store
+
+# Local notes
+CLAUDE.local.md
