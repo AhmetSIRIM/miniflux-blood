@@ -73,6 +73,8 @@ func wideTables() string {
 // Written by cmd/tables from the tables of Go.
 namespace miniflux_blood.charset
 
+// MINIFLUX-BLOOD-PATCH-5
+
 /// Where the characters of a run of four-byte sequences in GB18030 start: the number of the sequence, and the character.
 `)
 	runs := gb18030Runs()

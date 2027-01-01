@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed version="0.3" xmlns="http://purl.org/atom/ns#" xmlns:dc="http://purl.org/dc/elements/1.1/" xml:lang="en">
+  <title mode="escaped" type="text/html">Harbour &amp;amp; Ferry</title>
+  <link rel="alternate" type="text/html" href="https://harbour.example/"/>
+  <link rel="self" href="/atom.xml"/>
+  <author><name> Deniz </name><email>deniz@harbour.example</email></author>
+  <tagline>Boats and tides</tagline>
+  <entry xml:lang="tr">
+    <id>tag:harbour.example,2006:1</id>
+    <title>Fish &lt;3</title>
+    <link rel="alternate" type="text/html" href="fish"/>
+    <issued>2006-01-02T15:04:05+02:00</issued>
+    <modified>2006-01-03T00:00:00Z</modified>
+    <content type="text/html" mode="xml"><p>Fresh <b>fish</b> at six.</p></content>
+  </entry>
+  <entry>
+    <title type="text/html" mode="base64">PGI+VGlkZXM8L2I+</title>
+    <link type="text/html" href="https://harbour.example/tides?a=1&amp;b=2"/>
+    <modified>soon</modified>
+    <created>2006-01-04T08:00:00Z</created>
+    <summary type="text/plain">High at 4 &amp; low at 10</summary>
+    <author><email>eva@harbour.example</email></author>
+  </entry>
+  <entry>
+    <dc:title>The ferry "Ada" is late</dc:title>
+    <content type="text/html" mode="escaped">&lt;p&gt;It waits for the fog.&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <content type="text/html" mode="base64">aWNlIP8g/iBpY2U=</content>
+  </entry>
+</feed>

@@ -86,6 +86,8 @@ func charsetTables() string {
 // Written by cmd/tables from the tables of Go.
 namespace miniflux_blood.charset
 
+// MINIFLUX-BLOOD-PATCH-5
+
 /// The upper half of the encodings with one byte for each character, from the WHATWG Encoding Standard.
 /// 0xfffd stands for a byte that the encoding does not use.
 priv fn table(label: str) -> Option<[u16; 128]> {

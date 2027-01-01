@@ -35,8 +35,8 @@ test "an entry without a title takes one from its content or its address" {
 test "items that share a GUID have different hashes" {
     provide { std.sys.Host } {
         let feed = channel("<item><guid>g</guid><link>/1</link></item><item><guid>g</guid><link>/2</link></item>")?
-        assert feed.entries[0].hash == sha256("g")
-        assert feed.entries[1].hash == sha256("g|https://x.example/2")
+        assert feed.entries[0].hash == miniflux_blood.feed.sha256("g")
+        assert feed.entries[1].hash == miniflux_blood.feed.sha256("g|https://x.example/2")
     }
 }
 
@@ -47,6 +47,23 @@ test "an entry without an author or tags takes those of the channel" {
         assert feed.entries[0].tags == ["c"]
         assert feed.entries[1].author == "Ed"
         assert feed.entries[1].tags == ["t"]
+    }
+}
+
+test "the markup of an author is read as bytes" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        // The name of an encoding outside of a declaration keeps the reader from leaving broken bytes out.
+        let document = b"<!-- encoding='x' --><rss><channel><item><author><?a >\xe2\x82<b>\xac</b>?></author></item></channel></rss>"
+        assert parse(document.to_vec(), setting)?.entries[0].author == "€?>"
+        assert channel("<item><author><![CDATA[<i>A</i> &amp; B]]></author></item>")?.entries[0].author == "A & B"
+    }
+}
+
+test "an enclosure with a known address is left out" {
+    provide { std.sys.Host } {
+        let feed = channel("<item><enclosure url='/a' length='1'/><enclosure url='https://x.example/a' length='2'/><media:content url='/a'/></item>")?
+        assert [file.size for file in feed.entries[0].enclosures] == [1]
     }
 }
 

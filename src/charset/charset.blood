@@ -12,6 +12,15 @@ pub struct Unsupported { pub label: str }
 @derive(Copy)
 priv enum Wide { Big5, EucJp, EucKr, Gb18030, Gbk, Iso2022Jp, Replacement, ShiftJis, Utf16Be, Utf16Le, Utf8 }
 
+// MINIFLUX-BLOOD-PATCH-5
+//
+// What this patch does: reads the encodings of the WHATWG Encoding Standard with tables and code of our own.
+//
+// What this patch affects, side effects included: every document that is no UTF-8. The tables make the program larger.
+// Broken bytes are read as Go reads them, so a decoder of Blood can only take over where it gives the same text.
+//
+// Remove this patch when Blood fixes: https://github.com/anomalyco/blood/issues/13987
+
 /// Returns `data` as UTF-8, if `label` names an encoding. Data that is UTF-8 already stays as it is, because feeds often
 /// declare the wrong encoding.
 pub fn to_utf8(label: str, data: [u8]) -> Vec<u8> fails { Unsupported } {

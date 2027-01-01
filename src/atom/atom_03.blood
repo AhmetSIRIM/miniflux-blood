@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.atom
+
+priv const ATOM_03: str = "http://purl.org/atom/ns#"
+
+priv struct Feed03 {
+    title: Text = Text {},
+    language: str = "",
+    links: Vec<Link> = [],
+    author: Person = Person {},
+    entries: Vec<Entry03> = [],
+}
+
+priv struct Entry03 {
+    id: str = "",
+    language: str = "",
+    title: Text = Text {},
+    modified: str = "",
+    issued: str = "",
+    created: str = "",
+    links: Vec<Link> = [],
+    summary: Text = Text {},
+    content: Text = Text {},
+    author: Person = Person {},
+}
+
+/// Whether the first element `feed` says that it is Atom 0.3. That element can be inside of others.
+pub fn is_version_03(data: [u8]) -> bool {
+    let d = miniflux_blood.xml.Decoder.new(data.to_vec())
+    while true {
+        match d.next() catch { miniflux_blood.xml.Error { .. } => return false } {
+            .Some(.Start { name, attributes }) => if name.local == "feed" {
+                for attribute in attributes { if attribute.name.local == "version" && attribute.value == "0.3" { return true } }
+                return false
+            },
+            .Some(_) => {},
+            .None => return false,
+        }
+    }
+    false
+}
+
+/// Reads a feed in Atom 0.3. The outermost element can have any name.
+pub fn parse_03(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
+    let d = miniflux_blood.xml.Decoder.new(move data)
+    let .Some(root) = d.next_child()? else { fail d.refuse("no element") }
+    let feed = Feed03 { language: language_of(d, root) }
+    while d.next_child()? is .Some(element) {
+        if !d.is_space(element.name.space, ATOM_03) { d.skip_to_end()?; continue }
+        match element.name.local {
+            "title" => feed.title.read(element, mut d)?,
+            "link" => { feed.links.push(link_of(element)); d.skip_to_end()? },
+            "author" => feed.author.read(mut d)?,
+            "entry" => feed.entries.push(read_entry_03(element, mut d)?),
+            _ => d.skip_to_end()?,
+        }
+    }
+    feed.convert(setting)
+}
+
+/// As in Miniflux, the elements of an entry count in every namespace.
+priv fn read_entry_03(entry_element: miniflux_blood.xml.Element, mut d: miniflux_blood.xml.Decoder) -> Entry03 fails { miniflux_blood.xml.Error } {
+    let entry = Entry03 { language: language_of(d, entry_element) }
+    while d.next_child()? is .Some(element) {
+        match element.name.local {
+            "id" => { entry.id = d.text_to_end()? },
+            "title" => entry.title.read(element, mut d)?,
+            "modified" => { entry.modified = d.text_to_end()? },
+            "issued" => { entry.issued = d.text_to_end()? },
+            "created" => { entry.created = d.text_to_end()? },
+            "link" => { entry.links.push(link_of(element)); d.skip_to_end()? },
+            "summary" => entry.summary.read(element, mut d)?,
+            "content" => entry.content.read(element, mut d)?,
+            "author" => entry.author.read(mut d)?,
+            _ => d.skip_to_end()?,
+        }
+    }
+    entry
+}
+
+/// Returns the text as HTML, which can have bytes that are no UTF-8.
+priv fn Text.html_03(t: Text) -> Vec<u8> {
+    let content = match t.mode {
+        "xml" => t.markup.clone(),
+        "base64" => decoded(t.plain),
+        _ => std.bytes.of_str(t.plain),
+    }
+    miniflux_blood.text.trim_bytes(if t.mime_type == "text/html" { content } else { miniflux_blood.text.escaped(content) })
+}
+
+/// Decodes base64 as Go does, which needs the right padding but ignores line ends and the bits behind the last byte.
+/// Anything else gives an empty text.
+priv fn decoded(text: str) -> Vec<u8> {
+    let digits = text.replace("\r", "").replace("\n", "")
+    let size = std.bytes.find_byte(digits, 0, digits.len(), '=')
+    if digits.len() % 4 != 0 || digits.len() - size > 2 { return [] }
+    for at in size..digits.len() { if digits.byte(at) != '=' { return [] } }
+    std.enc.base64_decode_vec_with(digits, .Standard, .Lenient) catch { std.Malformed { .. } => [] }
+}
+
+priv fn Feed03.convert(f: Feed03, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed {
+    let site_url = resolved(setting.address, page_address(f.links), setting.address)
+    let title = miniflux_blood.text.from_bytes(f.title.html_03())
+    let author = f.author.label()
+    let entries: Vec<miniflux_blood.feed.Entry> = []
+    for item in f.entries {
+        let entry = item.convert(site_url, setting)
+        if entry.language == "" { entry.language = f.language.clone() }
+        if entry.author == "" { entry.author = author.clone() }
+        entries.push(entry)
+    }
+    miniflux_blood.feed.Feed {
+        title: if title == "" { site_url.clone() } else { title },
+        feed_url: resolved(setting.address, own_address(f.links), setting.address),
+        site_url,
+        description: "",
+        language: f.language.clone(),
+        icon_url: "",
+        ttl_minutes: 0,
+        entries,
+    }
+}
+
+priv fn Entry03.convert(e: Entry03, site_url: str, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
+    let link = page_address(e.links)
+    let url = resolved(site_url, link, link)
+    let content = e.content.html_03()
+    if content.len() == 0 { content = e.summary.html_03() }
+    let title = e.title.html_03()
+    if title.len() == 0 { title = miniflux_blood.html.truncate(content, 100) }
+    let identity = if e.id == "" { link } else { e.id.clone() }
+    miniflux_blood.feed.Entry {
+        hash: if identity == "" { "" } else { miniflux_blood.feed.sha256(identity) },
+        title: if title.len() == 0 { url.clone() } else { miniflux_blood.text.from_bytes(title) },
+        url,
+        comments_url: "",
+        language: e.language.clone(),
+        published_at: setting.first_date([e.issued.clone(), e.modified.clone(), e.created.clone()]),
+        content: miniflux_blood.text.from_bytes(content),
+        author: e.author.label(),
+        reading_time: 0,
+        enclosures: [],
+        tags: [],
+    }
+}

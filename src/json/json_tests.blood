@@ -1,0 +1,78 @@
+namespace miniflux_blood.json
+
+/// Reads a document that was fetched from https://x.example/dir/feed.
+priv fn feed_of(document: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fails { Error, time.TzError, std.sys.IoError } {
+    let setting = miniflux_blood.feed.Setting {
+        address: "https://x.example/dir/feed",
+        now: miniflux_blood.date.Moment { seconds: 1_136_214_245 },
+        zones: miniflux_blood.date.Zones.load()?,
+    }
+    parse(std.bytes.of_str(document), setting)?
+}
+
+/// Reads an item with [members].
+priv fn item_of(members: str) -> miniflux_blood.feed.Entry needs { std.sys.Fs } fails { Error, time.TzError, std.sys.IoError } {
+    feed_of("{\"items\": [{$members}]}")?.entries[0].clone()
+}
+
+test "addresses are resolved, and a missing one is replaced" {
+    provide { std.sys.Host } {
+        let feed = feed_of(r#"{"home_page_url": " /home/ ", "feed_url": "new", "favicon": "%zz", "icon": "i.png", "items": [{"url": "%zz", "external_url": "a"}]}"#)?
+        assert feed.site_url == "https://x.example/home/" && feed.title == feed.site_url
+        assert feed.feed_url == "https://x.example/dir/new"
+        assert feed.icon_url == "https://x.example/home/i.png"
+        assert feed.entries[0].url == "https://x.example/home/a"
+        assert feed_of(r#"{"feed_url": "/f"}"#)?.site_url == "https://x.example/f"
+        assert feed_of(r#"{"icon": "a", "favicon": "b"}"#)?.icon_url == "https://x.example/dir/b"
+        assert feed_of("{}")?.feed_url == "https://x.example/dir/feed"
+    }
+}
+
+test "plain text becomes HTML, and HTML comes first" {
+    provide { std.sys.Host } {
+        assert item_of(r#""content_text": " a < b\n\"c\" ", "summary": "d""#)?.content == "a &lt; b<br>&#34;c&#34;"
+        assert item_of(r#""content_text": "a", "content_html": " <i>b</i> ""#)?.content == "<i>b</i>"
+        assert item_of(r#""content_text": " ", "summary": "a & b""#)?.content == "a &amp; b"
+    }
+}
+
+test "an item without a title takes one from its summary, text, HTML or address" {
+    provide { std.sys.Host } {
+        assert item_of(r#""title": " ", "summary": "<b>a</b>", "content_text": "b""#)?.title == "a"
+        assert item_of(r#""content_html": "<b>a</b>", "content_text": "b""#)?.title == "b"
+        assert item_of(r#""content_html": "<b>a</b>""#)?.title == "a"
+        assert item_of(r#""url": "/a""#)?.title == "https://x.example/a"
+    }
+}
+
+test "the hash is from the first member that tells items apart" {
+    provide { std.sys.Host } {
+        assert item_of(r#""id": " ", "url": " /a ", "external_url": "b""#)?.hash == miniflux_blood.feed.sha256("/a")
+        assert item_of(r#""id": " 1 ", "url": "/a""#)?.hash == miniflux_blood.feed.sha256("1")
+        assert item_of(r#""summary": "c ", "content_html": "b", "content_text": "a""#)?.hash == miniflux_blood.feed.sha256("abc")
+        assert item_of("")?.hash == ""
+    }
+}
+
+test "authors of the feed and the item are joined, and tags are sorted" {
+    provide { std.sys.Host } {
+        let feed = feed_of(r#"{"authors": [{"name": "d"}, {"name": " "}], "author": {"name": "b"}, "items": [{"authors": {"name": "c"}, "author": {"name": "a "}, "tags": ["z", " y", "z", ""]}]}"#)?
+        assert feed.entries[0].author == "a, b, c, d"
+        assert feed.entries[0].tags == ["y", "z"]
+    }
+}
+
+test "attachments need an address" {
+    provide { std.sys.Host } {
+        let entry = item_of(r#""attachments": [{"mime_type": "a"}, {"url": "%zz"}, {"url": "/b", "mime_type": "c", "size_in_bytes": 7}]"#)?
+        assert entry.enclosures == [miniflux_blood.feed.Enclosure { url: "https://x.example/b", mime_type: "c", size: 7 }]
+    }
+}
+
+test "an item takes its language from the feed, and its date from the first member that has one" {
+    provide { std.sys.Host } {
+        let feed = feed_of(r#"{"language": "en_US", "items": [{"date_published": "x", "date_modified": "1970-01-01T00:00:02Z"}, {"language": "tr"}]}"#)?
+        assert feed.entries[0].language == "en-us" && feed.entries[0].published_at.seconds == 2
+        assert feed.entries[1].language == "tr" && feed.entries[1].published_at.seconds == 1_136_214_245
+    }
+}

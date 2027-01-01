@@ -1,0 +1,98 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// JSON Feed, in all its versions.
+namespace miniflux_blood.json
+
+pub fn parse(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed fails { Error } {
+    read_document(move data)?.feed(setting)
+}
+
+priv fn trim(text: str) -> str { miniflux_blood.text.trim(text) }
+
+/// Returns the absolute address of the first link that is neither empty nor malformed, or an empty text.
+priv fn first_address(base: str, links: [str]) -> str {
+    for link in links {
+        if trim(link) == "" { continue }
+        return miniflux_blood.url.resolve_link(base, trim(link)) catch { miniflux_blood.url.Malformed { .. } => continue }
+    }
+    ""
+}
+
+priv fn Document.feed(d: Document, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed {
+    let feed_url = trim(d.feed_url)
+    if feed_url == "" { feed_url = setting.address.clone() }
+    let site_url = trim(d.home_page_url)
+    if site_url == "" { site_url = feed_url.clone() }
+    site_url = miniflux_blood.url.resolved(setting.address, site_url, site_url)
+    let title = trim(d.title)
+    let feed = miniflux_blood.feed.Feed {
+        title: if title == "" { site_url.clone() } else { title },
+        feed_url: miniflux_blood.url.resolved(setting.address, feed_url, feed_url),
+        description: trim(d.description),
+        language: miniflux_blood.feed.language_tag(d.language),
+        icon_url: first_address(site_url, [d.favicon.clone(), d.icon.clone()]),
+        ttl_minutes: 0,
+        entries: [],
+        site_url,
+    }
+    // Once for all entries, because a feed can have many of both.
+    let authors = [trim(name) for name in d.authors.names]
+    authors.push(trim(d.author.name))
+    authors = miniflux_blood.feed.sorted_names(authors)
+    for item in d.items.values() { feed.entries.push(item.entry(feed, authors, setting)) }
+    feed
+}
+
+priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, feed_authors: [str], setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
+    let url = first_address(feed.site_url, [item.url.clone(), item.external_url.clone()])
+    let language = miniflux_blood.feed.language_tag(item.language)
+    let authors = [trim(name) for name in item.authors.names]
+    authors.push(trim(item.author.name))
+    for name in feed_authors { authors.push(name.clone()) }
+    let enclosures: Vec<miniflux_blood.feed.Enclosure> = []
+    for file in item.attachments.values() {
+        let address = first_address(feed.site_url, [file.url.clone()])
+        if address != "" { enclosures.push(miniflux_blood.feed.Enclosure { url: address, mime_type: file.mime_type.clone(), size: file.size }) }
+    }
+    miniflux_blood.feed.Entry {
+        hash: item.hash(),
+        title: item.title(url),
+        url,
+        comments_url: "",
+        language: if language == "" { feed.language.clone() } else { language },
+        published_at: setting.first_date([item.published.clone(), item.modified.clone()]),
+        content: item.content(),
+        author: std.text.join(miniflux_blood.feed.sorted_names(authors), ", "),
+        reading_time: 0,
+        enclosures,
+        tags: miniflux_blood.feed.sorted_names([trim(tag) for tag in item.tags.values()]),
+    }
+}
+
+priv fn Item.hash(item: Item) -> str {
+    for text in [item.id.clone(), item.url.clone(), item.external_url.clone(), "${item.content_text}${item.content_html}${item.summary}"] {
+        if trim(text) != "" { return miniflux_blood.feed.sha256(trim(text)) }
+    }
+    ""
+}
+
+priv fn Item.title(item: Item, url: str) -> str {
+    let title = trim(item.title)
+    if title != "" { return title }
+    for text in [item.summary.clone(), item.content_text.clone(), item.content_html.clone()] {
+        let start = miniflux_blood.html.truncate(text, 100)
+        if start.len() > 0 { return miniflux_blood.text.from_bytes(start) }
+    }
+    url.clone()
+}
+
+/// The content as HTML. The line breaks of a plain text are written as such, because HTML shows them as spaces.
+priv fn Item.content(item: Item) -> str {
+    let markup = trim(item.content_html)
+    if markup != "" { return markup }
+    let text = trim(item.content_text)
+    if text == "" { text = trim(item.summary) }
+    miniflux_blood.text.from_bytes(miniflux_blood.text.escaped(text)).replace("\n", "<br>")
+}

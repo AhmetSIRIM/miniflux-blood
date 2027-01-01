@@ -1,0 +1,148 @@
+namespace miniflux_blood.atom
+
+/// Reads an Atom 1.0 feed with [inner] in it, fetched from https://x.example/dir/feed.
+priv fn feed_10(inner: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fails { miniflux_blood.xml.Error, time.TzError, std.sys.IoError } {
+    let setting = miniflux_blood.feed.Setting {
+        address: "https://x.example/dir/feed",
+        now: miniflux_blood.date.Moment { seconds: 1_136_214_245 },
+        zones: miniflux_blood.date.Zones.load()?,
+    }
+    parse_10(std.bytes.of_str("<feed xmlns='$ATOM_10' xmlns:h='$XHTML' xmlns:m='${miniflux_blood.media.SPACE}' xmlns:o='urn:o'>$inner</feed>"), setting)?
+}
+
+test "the type tells how a text is written" {
+    provide { std.sys.Host } {
+        let feed = feed_10("""
+            <title type="XHTML"><h:div><h:b>a</h:b> &amp;</h:div></title><subtitle> b<h:div>c</h:div> </subtitle>
+            <entry><content type="xhtml">a<h:b>b</h:b></content></entry>
+            <entry><content type="html">&lt;b>a<h:b>b</h:b></content></entry>
+            <entry><content type="xhtml"><h:div/>a</content><summary>b</summary></entry>
+            <entry><content type="xhtml"><h:div>a</h:div></content><content>b</content></entry>
+        """)?
+        assert feed.title == "<h:b>a</h:b> &amp;"
+        assert feed.description == "b"
+        assert feed.entries[0].content == "a<h:b>b</h:b>"
+        assert feed.entries[1].content == "<b>a"
+        assert feed.entries[2].content == "b"
+        assert feed.entries[3].content == "a"
+    }
+}
+
+test "only CDATA in the title of an entry is unescaped once more" {
+    provide { std.sys.Host } {
+        let feed = feed_10("""
+            <title><![CDATA[a &amp; b]]></title>
+            <entry><title><![CDATA[a &amp; b]]></title></entry>
+            <entry><title>a &amp;amp; b</title></entry>
+        """)?
+        assert feed.title == "a &amp; b"
+        assert feed.entries[0].title == "a & b"
+        assert feed.entries[1].title == "a &amp; b"
+    }
+}
+
+test "a broken byte in the markup counts as one character" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let inner = "<?a > ${"~".repeat(60)} ?>"
+        // The name of an encoding outside of a declaration keeps the reader from leaving broken bytes out.
+        let document = std.bytes.of_str("""
+            <!-- encoding='x' --><feed xmlns='$ATOM_10'>
+                <entry><content type="xhtml">$inner</content></entry>
+                <entry><content type="xhtml"><div xmlns="$XHTML">$inner</div></content></entry>
+            </feed>
+        """)
+        for at in 0..document.len() { if document[at] == '~' { document[at] = 0xff } }
+        let feed = parse_10(move document, setting)?
+        for entry in feed.entries { assert entry.title == "${"\u{fffd}".repeat(60)} ?>" }
+        assert feed.entries.len() == 2
+    }
+}
+
+test "authors and categories are sorted, and come from the feed if an entry has none" {
+    provide { std.sys.Host } {
+        let feed = feed_10("""
+            <author><name>Zoe</name></author><author><name>Ali</name></author><category term="z"/>
+            <entry><author><email>c@x.example</email></author><author><name> B </name></author><author><name>B</name></author><author/></entry>
+            <entry><category term="b" label=" a "/><category term="c" label=" "/><category term="a"/><category/></entry>
+        """)?
+        assert feed.entries[0].author == "B, c@x.example" && feed.entries[0].tags == ["z"]
+        assert feed.entries[1].author == "Ali, Zoe" && feed.entries[1].tags == ["a", "c"]
+    }
+}
+
+test "an entry without a link takes its ID as the address if it is one, or else the site" {
+    provide { std.sys.Host } {
+        let feed = feed_10("""
+            <link href="/home/"/>
+            <entry><id>https://y.example/1</id></entry>
+            <entry><id>urn:1</id></entry>
+            <entry><id>https://y.example/2</id><link href="2"/></entry>
+            <entry><link href=" 3 "/></entry>
+            <entry/>
+        """)?
+        assert feed.entries[0].url == "https://y.example/1"
+        assert feed.entries[1].url == "https://x.example/home/" && feed.entries[1].hash == miniflux_blood.feed.sha256("urn:1")
+        assert feed.entries[2].url == "https://x.example/home/2"
+        assert feed.entries[3].hash == miniflux_blood.feed.sha256("3")
+        assert feed.entries[4].hash == ""
+    }
+}
+
+test "the icon is the first address that is not malformed" {
+    provide { std.sys.Host } {
+        assert feed_10("<logo>/logo</logo><icon>/icon</icon>")?.icon_url == "https://x.example/icon"
+        assert feed_10("<logo>/logo</logo><icon>%zz</icon>")?.icon_url == "https://x.example/logo"
+        assert feed_10("")?.icon_url == ""
+    }
+}
+
+test "the comments are the first reply link to a page, if it is absolute" {
+    provide { std.sys.Host } {
+        let feed = feed_10("""
+            <entry><link rel="replies" href="https://x.example/feed"/><link rel="replies" type="text/HTML" href="https://x.example/c"/></entry>
+            <entry><link rel="replies" type="text/html" href="c"/><link rel="replies" type="application/xhtml+xml" href="https://x.example/c"/></entry>
+        """)?
+        assert feed.entries[0].comments_url == "https://x.example/c"
+        assert feed.entries[1].comments_url == ""
+    }
+}
+
+test "files come once, except for thumbnails with a relative address" {
+    provide { std.sys.Host } {
+        let feed = feed_10("""
+            <entry>
+                <m:content url="/c" fileSize="5"/><m:content url="/b"/><link rel="enclosure" href="/b" length="7" type="t"/><m:peerLink href="/c"/><m:peerLink href="/d"/>
+                <m:thumbnail url="a"/><m:group><m:thumbnail url="a"/><m:thumbnail url="https://x.example/dir/a"/><m:content url="/e"/></m:group><m:thumbnail url="%zz"/>
+            </entry>
+        """)?
+        let files = ["${file.url} ${file.mime_type} ${file.size}" for file in feed.entries[0].enclosures]
+        assert files == [
+            "https://x.example/dir/a image/* 0", "https://x.example/dir/a image/* 0", "https://x.example/b t 7",
+            "https://x.example/c application/octet-stream 5", "https://x.example/e application/octet-stream 0", "https://x.example/d application/octet-stream 0",
+        ]
+    }
+}
+
+test "a description of the media is the last source of the content" {
+    provide { std.sys.Host } {
+        let feed = feed_10("""
+            <entry><m:group><m:description>a</m:description></m:group><m:description>b</m:description></entry>
+            <entry><m:group><m:description>a</m:description></m:group><summary>c</summary></entry>
+            <entry><m:group/><m:group><m:description>a</m:description></m:group></entry>
+        """)?
+        assert [entry.content.clone() for entry in feed.entries] == ["b", "c", "a"]
+    }
+}
+
+test "only elements in the namespace of Atom count" {
+    provide { std.sys.Host } {
+        let feed = feed_10("<title>A</title><o:title>B</o:title><entry><title>C</title><o:title>D</o:title></entry><o:entry/>")?
+        assert feed.title == "A"
+        assert feed.entries.len() == 1 && feed.entries[0].title == "C"
+        let zones = miniflux_blood.date.Zones.load()?
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones }
+        let feed: Option<miniflux_blood.feed.Feed> = try parse_10(std.bytes.of_str("<feed/>"), setting)
+        assert feed is .None
+    }
+}

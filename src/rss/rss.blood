@@ -19,13 +19,8 @@ priv fn first_of(texts: [str]) -> str {
     ""
 }
 
-/// Returns the absolute address of a link, or what `otherwise` is if the link is malformed.
-priv fn resolved(base: str, link: str, otherwise: str) -> str {
-    miniflux_blood.url.resolve_link(base, link) catch { miniflux_blood.url.Malformed { .. } => otherwise.clone() }
-}
-
 priv fn Channel.feed(c: Channel, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed {
-    let site_url = resolved(setting.address, trim(c.link), trim(c.link))
+    let site_url = miniflux_blood.url.resolved(setting.address, trim(c.link), trim(c.link))
     let feed_url = trim(setting.address)
     for link in c.links {
         let address = trim(link.address)
@@ -41,7 +36,7 @@ priv fn Channel.feed(c: Channel, setting: miniflux_blood.feed.Setting) -> minifl
         title: first_of([miniflux_blood.html.unescape(trim(c.title)), site_url.clone()]),
         feed_url, site_url, language,
         description: trim(c.description),
-        icon_url: match c.image_url { .Some(address) => resolved(site_url, address, ""), .None => "" },
+        icon_url: match c.image_url { .Some(address) => miniflux_blood.url.resolved(site_url, address, ""), .None => "" },
         // Miniflux has this as a number of nanoseconds, which overflows.
         ttl_minutes: (ttl ?? 0).wrapping_mul(MINUTE_NS) / MINUTE_NS,
         entries: [],
@@ -55,7 +50,7 @@ priv fn Channel.feed(c: Channel, setting: miniflux_blood.feed.Setting) -> minifl
         if item.guid != "" {
             let is_known = seen_guids.get_cloned(item.guid) is .Some(_)
             seen_guids.insert(item.guid.clone(), true)
-            entry.hash = sha256(std.bytes.of_str(if is_known { "${item.guid}|${entry.url}" } else { item.guid.clone() }))
+            entry.hash = miniflux_blood.feed.sha256(std.bytes.of_str(if is_known { "${item.guid}|${entry.url}" } else { item.guid.clone() }))
         }
         if entry.author == "" { entry.author = channel_author.clone() }
         if entry.tags.len() == 0 { entry.tags = channel_tags.clone() }
@@ -63,8 +58,6 @@ priv fn Channel.feed(c: Channel, setting: miniflux_blood.feed.Setting) -> minifl
     }
     feed
 }
-
-priv fn sha256(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
 
 /// The author of items that name none.
 priv fn Channel.author(c: Channel) -> str {
@@ -87,7 +80,7 @@ priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, setting: miniflux
     ])
     let enclosures = item.files(feed.site_url)
     let own_url = item.url()
-    let url = if own_url != "" { resolved(feed.site_url, own_url, own_url) } else { "" }
+    let url = if own_url != "" { miniflux_blood.url.resolved(feed.site_url, own_url, own_url) } else { "" }
     if url == "" { url = if enclosures.len() > 0 { enclosures[0].url.clone() } else { feed.site_url.clone() } }
     let own_title = trim(first_of([item.dublin_core_title.clone(), item.title.clone()]))
     // Bytes, because the hash covers a character that was cut in two as it is.
@@ -99,7 +92,7 @@ priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, setting: miniflux
     let date = trim(first_of([item.dublin_core_date.clone(), item.published.clone()]))
     let comments_url = trim(item.comments)
     miniflux_blood.feed.Entry {
-        hash: sha256(hashed),
+        hash: miniflux_blood.feed.sha256(hashed),
         published_at: miniflux_blood.date.parse(date, setting.zones) ?? setting.now,
         language: first_of([miniflux_blood.feed.language_tag(item.dublin_core_language), feed.language.clone()]),
         comments_url: if miniflux_blood.url.is_absolute(comments_url) { comments_url } else { "" },
@@ -123,17 +116,14 @@ priv fn Item.url(item: Item) -> str {
 }
 
 priv fn Item.author_name(item: Item) -> str {
-    let plain = if item.author.markup.contains("<![CDATA[") { item.author.text.clone() } else { item.author.markup.clone() }
-    let author = first_of([
-        item.google_play_author.clone(), item.itunes_author.clone(), item.dublin_core_creator.clone(),
-        trim(item.atom_author.name), trim(item.atom_author.email), plain,
-    ])
-    miniflux_blood.html.strip_tags(author)
+    let author = first_of([item.google_play_author.clone(), item.itunes_author.clone(), item.dublin_core_creator.clone(), item.atom_author.label()])
+    if author != "" { return miniflux_blood.html.strip_tags(author) }
+    if miniflux_blood.text.has_cdata(item.author.markup) { miniflux_blood.html.strip_tags(item.author.text) } else { miniflux_blood.html.strip_tags(item.author.markup) }
 }
 
 /// The files of the item, each address once.
 priv fn Item.files(item: Item, site_url: str) -> Vec<miniflux_blood.feed.Enclosure> {
-    let out = Files { known: std.BTreeMap.new<str, bool>(), files: [] }
+    let out = miniflux_blood.media.Files.new()
     out.add_all(item.media.thumbnails, site_url)
     for group in item.groups { out.add_all(group.thumbnails, site_url) }
     for file in item.enclosures {
@@ -142,36 +132,15 @@ priv fn Item.files(item: Item, site_url: str) -> Vec<miniflux_blood.feed.Enclosu
             address = item.original_enclosure_link.clone()
         }
         // Unlike those of the other elements, a malformed address stays here.
-        if trim(address) != "" { out.add(file, resolved(site_url, trim(address), trim(address))) }
+        if trim(address) == "" { continue }
+        let url = miniflux_blood.url.resolved(site_url, trim(address), trim(address))
+        if !out.has(url) { out.add(file, url) }
     }
     out.add_all(item.media.contents, site_url)
     for group in item.groups { out.add_all(group.contents, site_url) }
     out.add_all(item.media.peer_links, site_url)
     for group in item.groups { out.add_all(group.peer_links, site_url) }
-    out.files.clone()
-}
-
-priv struct Files {
-    known: std.BTreeMap<str, bool>,
-    files: Vec<miniflux_blood.feed.Enclosure>,
-}
-
-priv fn Files.add_all(mut f: Files, files: Vec<Enclosure>, site_url: str) {
-    for file in files { if trim(file.address) != "" { f.add(file, resolved(site_url, trim(file.address), "")) } }
-}
-
-priv fn Files.add(mut f: Files, file: Enclosure, url: str) {
-    if url == "" || f.known.get_cloned(url) is .Some(_) { return }
-    f.known.insert(url.clone(), true)
-    f.files.push(miniflux_blood.feed.Enclosure { url: url.clone(), mime_type: file.mime_type.clone(), size: size_of(file.size) })
-}
-
-/// Reads a size in bytes. What is no number gives 0, and a number that does not fit the nearest one that does.
-priv fn size_of(text: str) -> i64 {
-    std.num.parse_i64(text) catch {
-        std.Malformed { .. } => 0,
-        std.Overflow { .. } => if text.starts_with("-") { std.i64.MIN } else { std.i64.MAX },
-    }
+    out.all.clone()
 }
 
 /// The last part of a path, as the function `path.Base` of Go has it.

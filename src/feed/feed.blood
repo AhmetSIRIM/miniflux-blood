@@ -47,3 +47,27 @@ pub struct Setting {
     pub now: miniflux_blood.date.Moment,
     pub zones: miniflux_blood.date.Zones,
 }
+
+/// The SHA-256 of the data in hexadecimal digits.
+pub fn sha256(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+/// The first of the dates that can be read, or now. Like Miniflux, this takes the first second of year 1 for a missing
+/// date, because Go has no other sign for one.
+pub fn Setting.first_date(s: Setting, texts: [str]) -> miniflux_blood.date.Moment {
+    for text in texts {
+        if miniflux_blood.date.parse(text, s.zones) is .Some(moment) {
+            return if moment == (miniflux_blood.date.Moment { seconds: YEAR_1 }) { s.now } else { moment }
+        }
+    }
+    s.now
+}
+
+priv const YEAR_1: i64 = -62_135_596_800
+
+/// Returns all names that are not empty in the order of their bytes, each of them once.
+pub fn sorted_names(names: [str]) -> Vec<str> {
+    let out = [name.clone() for name in names if name != ""]
+    out.sort()
+    out.dedup()
+    out
+}

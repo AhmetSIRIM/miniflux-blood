@@ -1,0 +1,129 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Atom, and the parts of it that feeds in RSS also have.
+namespace miniflux_blood.atom
+
+/// The elements that Atom takes from XHTML.
+priv const XHTML: str = "http://www.w3.org/1999/xhtml"
+
+pub struct Link {
+    pub address: str,
+    pub relation: str,
+    priv mime_type: str,
+    priv size: str,
+}
+
+pub fn link_of(element: miniflux_blood.xml.Element) -> Link {
+    Link {
+        address: element.attribute("href") ?? "",
+        relation: element.attribute("rel") ?? "",
+        mime_type: element.attribute("type") ?? "",
+        size: element.attribute("length") ?? "",
+    }
+}
+
+/// The address of the page that a feed or an entry describes, or an empty text.
+priv fn page_address(links: [Link]) -> str {
+    for link in links {
+        let is_page = link.relation == "" && (link.mime_type == "" || link.mime_type == "text/html")
+        if is_page || std.text.eq_fold(link.relation, "alternate") { return miniflux_blood.text.trim(link.address) }
+    }
+    ""
+}
+
+/// The address of the feed itself, or an empty text.
+priv fn own_address(links: [Link]) -> str {
+    for link in links { if std.text.eq_fold(link.relation, "self") { return miniflux_blood.text.trim(link.address) } }
+    ""
+}
+
+/// Returns the absolute address of a link, or `otherwise` if the link is empty or malformed.
+priv fn resolved(base: str, link: str, otherwise: str) -> str {
+    if link == "" { return otherwise.clone() }
+    miniflux_blood.url.resolved(base, link, otherwise)
+}
+
+/// The language that the attribute `xml:lang` of an element declares.
+priv fn language_of(d: miniflux_blood.xml.Decoder, element: miniflux_blood.xml.Element) -> str {
+    let language = ""
+    for attribute in element.attributes {
+        let is_xml = d.is_space(attribute.name.space, "http://www.w3.org/XML/1998/namespace")
+        if is_xml && attribute.name.local == "lang" { language = attribute.value.clone() }
+    }
+    miniflux_blood.feed.language_tag(language)
+}
+
+/// A text that can have markup. If it comes again, the last one counts, but keeps the attributes and the `div` that only
+/// an earlier one has.
+priv struct Text {
+    mime_type: str = "",
+    /// How Atom 0.3 wrote the text into the document.
+    mode: str = "",
+    /// The text that is directly in the element.
+    plain: str = "",
+    /// What is in the element, as the document has it. Comments and instructions in it can have bytes that are no UTF-8.
+    markup: Vec<u8> = [],
+    /// The same of an element `div` of XHTML in it.
+    division: Option<Vec<u8>> = .None,
+}
+
+pub fn Text.read(mut t: Text, element: miniflux_blood.xml.Element, mut d: miniflux_blood.xml.Decoder) fails { miniflux_blood.xml.Error } {
+    if element.attribute("type") is .Some(mime_type) { t.mime_type = mime_type }
+    if element.attribute("mode") is .Some(mode) { t.mode = mode }
+    t.plain = ""
+    let from = d.position()
+    let to = from
+    while true {
+        to = d.position()
+        match d.next()? {
+            .Some(.Start { name, .. }) => {
+                if name.local == "div" && d.is_space(name.space, XHTML) { t.division = .Some(read_markup(mut d)?) } else { d.skip_to_end()? }
+            },
+            .Some(.End { .. }) => break,
+            .Some(.Text(text)) => t.plain.push(text),
+            .Some(_) => {},
+            .None => fail d.refuse("unexpected EOF"),
+        }
+    }
+    t.markup = d.between(from, to).to_vec()
+}
+
+/// Reads the rest of an element and returns it as it is in the document.
+priv fn read_markup(mut d: miniflux_blood.xml.Decoder) -> Vec<u8> fails { miniflux_blood.xml.Error } {
+    let from = d.position()
+    let to = from
+    let depth: u64 = 0
+    while true {
+        to = d.position()
+        match d.next()? {
+            .Some(.Start { .. }) => { depth += 1 },
+            .Some(.End { .. }) => { if depth == 0 { break } else { depth -= 1 } },
+            .Some(_) => {},
+            .None => fail d.refuse("unexpected EOF"),
+        }
+    }
+    d.between(from, to).to_vec()
+}
+
+/// An author. If a text comes again, the last one counts.
+pub struct Person { pub name: str = "", pub email: str = "" }
+
+/// Reads what is in the element of a person.
+pub fn Person.read(mut p: Person, mut d: miniflux_blood.xml.Decoder) fails { miniflux_blood.xml.Error } {
+    while d.next_child()? is .Some(element) {
+        let text = d.text_to_end()?
+        match element.name.local {
+            "name" => { p.name = text },
+            "email" => { p.email = text },
+            _ => {},
+        }
+    }
+}
+
+/// The name of the person, or the email address if there is none.
+pub fn Person.label(p: Person) -> str {
+    let name = miniflux_blood.text.trim(p.name)
+    if name == "" { miniflux_blood.text.trim(p.email) } else { name }
+}

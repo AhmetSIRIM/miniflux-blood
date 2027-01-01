@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel rdf:about="https://library.example/news.rdf">
+    <title>Town &lt;b&gt;Library&lt;/b&gt;</title>
+    <link>https://library.example/news/</link>
+    <description> New books and opening hours </description>
+    <dc:creator>The &lt;i&gt;librarians&lt;/i&gt;</dc:creator>
+    <dc:language>en_GB</dc:language>
+    <items><rdf:Seq><rdf:li rdf:resource="https://library.example/news/maps"/></rdf:Seq></items>
+  </channel>
+  <item rdf:about="https://library.example/news/maps">
+    <title>Old maps &amp;amp; atlases</title>
+    <link>maps?shelf=3</link>
+    <description>Short text</description>
+    <content:encoded><![CDATA[<p>The maps are on the <em>third</em> shelf.</p>]]></content:encoded>
+    <dc:date>2006-01-02T15:04:05+01:00</dc:date>
+    <dc:creator>Cem</dc:creator>
+    <dc:language>tr</dc:language>
+  </item>
+  <item>
+    <title> </title>
+    <dc:title>Closed on Monday</dc:title>
+    <description>The library is closed.</description>
+    <dc:date>next week</dc:date>
+  </item>
+  <item>
+    <link>%zz</link>
+  </item>
+</rdf:RDF>

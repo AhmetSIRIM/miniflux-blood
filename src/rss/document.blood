@@ -19,7 +19,7 @@ priv const SPACES: [(str, Space); 8] = [
     ("http://rssnamespace.org/feedburner/ext/1.0", .FeedBurner),
     ("http://www.google.com/schemas/play-podcasts/1.0", .GooglePlay),
     ("http://www.itunes.com/dtds/podcast-1.0.dtd", .Itunes),
-    ("http://search.yahoo.com/mrss/", .Media),
+    (miniflux_blood.media.SPACE, .Media),
 ]
 
 priv fn space_of(d: miniflux_blood.xml.Decoder, name: miniflux_blood.xml.Name) -> Space {
@@ -39,9 +39,9 @@ priv struct Channel {
     ttl: str = "",
     image_url: Option<str> = .None,
     categories: Vec<str> = [],
-    links: Vec<Link> = [],
+    links: Vec<miniflux_blood.atom.Link> = [],
     itunes_author: str = "",
-    itunes_owner: Person = Person {},
+    itunes_owner: miniflux_blood.atom.Person = miniflux_blood.atom.Person {},
     itunes_categories: Vec<str> = [],
     google_play_author: str = "",
     google_play_category: str = "",
@@ -55,12 +55,12 @@ priv struct Item {
     author: Author = Author {},
     categories: Vec<str> = [],
     comments: str = "",
-    enclosures: Vec<Enclosure> = [],
+    enclosures: Vec<miniflux_blood.media.File> = [],
     guid: str = "",
     guid_is_link: str = "",
     published: str = "",
-    links: Vec<Link> = [],
-    atom_author: Person = Person {},
+    links: Vec<miniflux_blood.atom.Link> = [],
+    atom_author: miniflux_blood.atom.Person = miniflux_blood.atom.Person {},
     dublin_core_title: str = "",
     dublin_core_date: str = "",
     dublin_core_creator: str = "",
@@ -74,26 +74,13 @@ priv struct Item {
     itunes_summary: str = "",
     google_play_author: str = "",
     google_play_description: str = "",
-    media: Media = Media {},
-    groups: Vec<Media> = [],
+    media: miniflux_blood.media.Media = miniflux_blood.media.Media {},
+    groups: Vec<miniflux_blood.media.Media> = [],
     media_categories: Vec<str> = [],
 }
 
-priv struct Link { address: str, relation: str }
-
-priv struct Person { name: str = "", email: str = "" }
-
-/// The text of an author, and the same with its markup.
-priv struct Author { text: str = "", markup: str = "" }
-
-/// A file as an element describes it. `size` is not always a number.
-priv struct Enclosure { address: str, mime_type: str, size: str }
-
-priv struct Media {
-    thumbnails: Vec<Enclosure> = [],
-    contents: Vec<Enclosure> = [],
-    peer_links: Vec<Enclosure> = [],
-}
+/// The text of an author, and the bytes in the element, which can be broken in comments and instructions.
+priv struct Author { text: str = "", markup: Vec<u8> = [] }
 
 priv fn read_channel(move data: Vec<u8>) -> Channel fails { miniflux_blood.xml.Error } {
     let d = miniflux_blood.xml.Decoder.new(move data, OWN_SPACE)
@@ -138,7 +125,7 @@ priv fn Channel.read(mut c: Channel, mut d: miniflux_blood.xml.Decoder) fails { 
                 _ => d.skip_to_end()?,
             },
             .Atom => match name {
-                "link" => { c.links.push(link_of(element)); d.skip_to_end()? },
+                "link" => { c.links.push(miniflux_blood.atom.link_of(element)); d.skip_to_end()? },
                 _ => d.skip_to_end()?,
             },
             .Itunes => match name {
@@ -173,7 +160,7 @@ priv fn read_item(mut d: miniflux_blood.xml.Decoder) -> Item fails { miniflux_bl
                 "category" => item.categories.push(d.text_to_end()?),
                 "comments" => { item.comments = d.text_to_end()? },
                 "enclosure" => {
-                    item.enclosures.push(enclosure_of(element, "url", element.attribute("type") ?? "", "length"))
+                    item.enclosures.push(miniflux_blood.media.file_of(element, "url", element.attribute("type") ?? "", "length"))
                     d.skip_to_end()?
                 },
                 "guid" => {
@@ -196,7 +183,7 @@ priv fn read_item(mut d: miniflux_blood.xml.Decoder) -> Item fails { miniflux_bl
             },
             .Atom => match name {
                 "author" => item.atom_author.read(mut d)?,
-                "link" => { item.links.push(link_of(element)); d.skip_to_end()? },
+                "link" => { item.links.push(miniflux_blood.atom.link_of(element)); d.skip_to_end()? },
                 _ => d.skip_to_end()?,
             },
             .FeedBurner => match name {
@@ -218,63 +205,13 @@ priv fn read_item(mut d: miniflux_blood.xml.Decoder) -> Item fails { miniflux_bl
             },
             .Media => match name {
                 "category" => { item.media_categories.push(element.attribute("label") ?? ""); d.skip_to_end()? },
-                "group" => {
-                    let group = Media {}
-                    while d.next_child()? is .Some(part) { group.read(part, mut d)? }
-                    item.groups.push(group)
-                },
+                "group" => item.groups.push(miniflux_blood.media.read_group(mut d)?),
                 _ => item.media.read(element, mut d)?,
             },
             _ => d.skip_to_end()?,
         }
     }
     item
-}
-
-/// Reads one element that describes a file.
-priv fn Media.read(mut m: Media, element: miniflux_blood.xml.Element, mut d: miniflux_blood.xml.Decoder) fails { miniflux_blood.xml.Error } {
-    if space_of(d, element.name) == .Media {
-        let mime_type = element.attribute("type") ?? ""
-        match element.name.local {
-            "thumbnail" => m.thumbnails.push(enclosure_of(element, "url", "image/*", "")),
-            "content" => {
-                if mime_type == "" {
-                    mime_type = match element.attribute("medium") ?? "" {
-                        "image" => "image/*",
-                        "video" => "video/*",
-                        "audio" => "audio/*",
-                        _ => "application/octet-stream",
-                    }
-                }
-                m.contents.push(enclosure_of(element, "url", mime_type, "fileSize"))
-            },
-            "peerLink" => {
-                if mime_type == "" { mime_type = "application/octet-stream" }
-                m.peer_links.push(enclosure_of(element, "href", mime_type, ""))
-            },
-            _ => {},
-        }
-    }
-    d.skip_to_end()?
-}
-
-priv fn enclosure_of(element: miniflux_blood.xml.Element, address: str, mime_type: str, size: str) -> Enclosure {
-    Enclosure { address: element.attribute(address) ?? "", mime_type: mime_type.clone(), size: element.attribute(size) ?? "" }
-}
-
-priv fn link_of(element: miniflux_blood.xml.Element) -> Link {
-    Link { address: element.attribute("href") ?? "", relation: element.attribute("rel") ?? "" }
-}
-
-priv fn Person.read(mut p: Person, mut d: miniflux_blood.xml.Decoder) fails { miniflux_blood.xml.Error } {
-    while d.next_child()? is .Some(element) {
-        let text = d.text_to_end()?
-        match element.name.local {
-            "name" => { p.name = text },
-            "email" => { p.email = text },
-            _ => {},
-        }
-    }
 }
 
 /// Returns all the text in a title, also that in its markup.
@@ -314,7 +251,7 @@ priv fn read_author(mut d: miniflux_blood.xml.Decoder) -> Author fails { miniflu
             .None => fail d.refuse("unexpected EOF"),
         }
     }
-    Author { text: out, markup: miniflux_blood.text.from_bytes(d.between(from, to)) }
+    Author { text: out, markup: d.between(from, to).to_vec() }
 }
 
 /// How deep the categories of a channel can be, which is where the XML package of Go stops.

@@ -165,7 +165,14 @@ priv fn too_large() -> str { "the document has more than $MAX_BYTES bytes" }
 
 priv fn description(e: http.ClientError) -> str {
     match e {
-        // Blood does not tell why a server ends the handshake.
+        // MINIFLUX-BLOOD-PATCH-4
+        //
+        // What this patch does: adds to the message of a failed TLS handshake that the server may only speak an older version.
+        //
+        // What this patch affects, side effects included: only the words of that message. They also show when the handshake fails
+        // for another reason.
+        //
+        // Remove this patch when Blood fixes: https://github.com/anomalyco/blood/issues/177
         .Request { kind: .Tls { kind: .Handshake, .. }, .. } => "${e.describe()} (this program needs TLS 1.3, and the server may only speak an older version)",
         _ => e.describe(),
     }

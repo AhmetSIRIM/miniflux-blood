@@ -30,6 +30,8 @@ priv const ABBREVIATIONS: [(str, i64); 4] = [("PST", -8), ("PDT", -7), ("EST", -
 /// Reads a date, or returns `.None` if it has no form that is known.
 pub fn parse(input: str, zones: Zones) -> Option<Moment> {
     let value = miniflux_blood.text.trim(input)
+    // No layout matches an empty text, and many feeds have entries without a date.
+    if value == "" { return .None }
     let seconds: Option<i64> = try std.num.parse_i64(value)
     if seconds is .Some(seconds) { return .Some(Moment { seconds }) }
     for (name, zone) in zones.named {

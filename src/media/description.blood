@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.media
+
+/// Returns a plain text as HTML, with its web addresses as links.
+priv fn linked(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = address_end(text, at)
+        if end == at { at += 1; continue }
+        let link = without_punctuation(text[at..end])
+        out.push("${text[from..at]}<a href=\"$link\">$link</a>")
+        from = at + link.len()
+        at = end
+    }
+    out.push(text[from..text.len()])
+    out.replace("\n", "<br>")
+}
+
+/// The end of the web address that starts at a position, or the position itself if none does.
+priv fn address_end(text: str, from: u64) -> u64 {
+    if std.text.ascii_lower(text.byte(from)) != 'h' { return from }
+    if from > 0 && (std.text.is_ascii_alnum(text.byte(from - 1)) || text.byte(from - 1) == '_') { return from }
+    let head = text[from..text.floor_char_boundary(std.num.min(from + 9, text.len()))].clone()
+    let start: u64 = 0
+    // The long s is an "s" for Go, where upper and lower case do not matter.
+    for scheme in ["http://", "https://", "http\u{17f}://"] {
+        if head.len() >= scheme.len() && head.is_char_boundary(scheme.len()) && std.text.eq_fold(head[0..scheme.len()], scheme) { start = from + scheme.len() }
+    }
+    if start == 0 || start == text.len() || "().,;:!?'".contains(text[start..start + std.text.scalar_len(text.byte(start))]) { return from }
+    let end = start
+    while end < text.len() && !ends_address(text.byte(end)) { end += 1 }
+    if end == start { from } else { end }
+}
+
+priv fn ends_address(byte: u8) -> bool {
+    byte == ' ' || (byte >= 9 && byte <= 13 && byte != 11) || byte == '<' || byte == '>' || byte == '"'
+}
+
+/// Leaves out the punctuation behind an address. A closing bracket only counts as such if the address does not open it.
+priv fn without_punctuation(link: str) -> str {
+    let unopened: i64 = 0
+    for byte in std.bytes.of_str(link) { if byte == ')' { unopened += 1 } else if byte == '(' { unopened -= 1 } }
+    let end = link.len()
+    while end > 0 {
+        let byte = link.byte(end - 1)
+        let is_mark = byte == '.' || byte == ',' || byte == ';' || byte == ':' || byte == '!' || byte == '?' || byte == '\''
+        if !is_mark && (byte != ')' || unopened <= 0) { break }
+        if byte == ')' { unopened -= 1 }
+        end -= 1
+    }
+    link[0..end].clone()
+}

@@ -7,45 +7,36 @@
 namespace miniflux_blood.html
 
 /// Returns the text without its tags and comments. The result is not safe to use as HTML.
-pub fn strip_tags(input: str) -> str {
-    let out = ""
-    let tokens = Tokens { data: std.bytes.of_str(input), at: 0, raw: "" }
-    while tokens.next_text() is .Some(text) { out.push(text) }
-    miniflux_blood.text.trim(out)
+///
+/// The input can be broken, and only becomes text when its tags are gone: what was around one can be a character then.
+pub fn strip_tags(input: [u8]) -> str {
+    let out: Vec<u8> = []
+    let tokens = Tokens { data: input.to_vec(), at: 0, raw: "" }
+    while tokens.next_text() is .Some(text) { out.append_copy(text) }
+    miniflux_blood.text.trim(miniflux_blood.text.from_bytes(out))
 }
 
 /// Returns the text without its tags, with single spaces, and with at most `limit` characters before an ellipsis.
-pub fn truncate(input: str, limit: u64) -> Vec<u8> {
+pub fn truncate(input: [u8], limit: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     let count: u64 = 0
     let needs_space = false
-    let tokens = Tokens { data: std.bytes.of_str(input), at: 0, raw: "" }
+    let tokens = Tokens { data: input.to_vec(), at: 0, raw: "" }
     while tokens.next_text() is .Some(text) {
-        if out.len() > 0 && miniflux_blood.text.starts_with_space(text) { needs_space = true }
-        for word in miniflux_blood.text.words(text) {
-            if needs_space {
-                count += 1
-                if count > limit { out.append_copy(std.bytes.of_str("…")); return out }
-            }
-            let kept = ""
-            let cut: Vec<u8> = []
-            for char in word.chars() {
-                // Miniflux counts each byte of a replacement character, and cuts between them.
-                let size: u64 = if char == '\u{fffd}' { 3 } else { 1 }
-                count += size
-                if count > limit {
-                    for byte in [0xefu8, 0xbfu8][0..limit + size - count] { cut.push(byte) }
-                    break
-                }
-                kept.push_char(char)
-            }
-            if needs_space && kept.len() + cut.len() > 0 { out.push(' ') }
-            out.append_copy(std.bytes.of_str(kept))
-            out.append_copy(cut)
+        let at: u64 = 0
+        while at < text.len() {
+            // Miniflux counts each byte of a replacement character, and cuts between them.
+            let is_replacement = text.view_of()[at..].starts_with(b"\xef\xbf\xbd")
+            let end = at + if is_replacement { 1 } else { miniflux_blood.text.character_size(text, at) }
+            let character = text.view_of()[at..end]
+            at = end
+            if miniflux_blood.text.is_space(character) { needs_space = out.len() > 0; continue }
+            count += if needs_space { 2 } else { 1 }
             if count > limit { out.append_copy(std.bytes.of_str("…")); return out }
-            needs_space = true
+            if needs_space { out.push(' ') }
+            for byte in character { out.push(byte) }
+            needs_space = false
         }
-        needs_space = out.len() > 0 && miniflux_blood.text.ends_with_space(text)
     }
     out
 }
@@ -100,7 +91,7 @@ priv struct Tokens {
     raw: str,
 }
 
-priv fn Tokens.next_text(mut t: Tokens) -> Option<str> {
+priv fn Tokens.next_text(mut t: Tokens) -> Option<Vec<u8>> {
     while true {
         if t.raw != "" {
             let name = t.raw.clone()
@@ -127,9 +118,29 @@ priv fn Tokens.next_text(mut t: Tokens) -> Option<str> {
 /// The byte at a position, or 0 behind the end.
 priv fn Tokens.byte(t: Tokens, at: u64) -> u8 { if at < t.data.len() { t.data[at] } else { 0 } }
 
-/// The text from a position up to the current one.
-priv fn Tokens.text(t: Tokens, from: u64, is_raw: bool, replaces_nul: bool) -> str {
-    let text = std.text.from_utf8_lossy(t.data.view_of()[from..t.at]).replace("\r\n", "\n").replace("\r", "\n")
+/// The text from a position up to the current one. Bytes that are no UTF-8 stay as they are.
+priv fn Tokens.text(t: Tokens, from: u64, is_raw: bool, replaces_nul: bool) -> Vec<u8> {
+    let bytes = t.data.view_of()[from..t.at]
+    if std.bytes.is_valid_utf8(bytes) { return std.bytes.of_str(decoded(bytes, is_raw, replaces_nul)) }
+    let out: Vec<u8> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        at += std.bytes.utf8_step(bytes, at) catch {
+            std.Malformed { .. } => {
+                out.append_copy(std.bytes.of_str(decoded(bytes[start..at], is_raw, replaces_nul)))
+                out.push(bytes[at])
+                start = at + 1
+                1
+            },
+        }
+    }
+    out.append_copy(std.bytes.of_str(decoded(bytes[start..], is_raw, replaces_nul)))
+    out
+}
+
+priv fn decoded(bytes: [u8], is_raw: bool, replaces_nul: bool) -> str {
+    let text = std.text.from_utf8_lossy(bytes).replace("\r\n", "\n").replace("\r", "\n")
     if replaces_nul { text = text.replace("\0", "\u{fffd}") }
     if is_raw { text } else { html.decode_entities(text) }
 }
