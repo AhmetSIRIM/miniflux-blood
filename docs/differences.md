@@ -22,4 +22,5 @@ What this program does differently from Miniflux in the parts that it covers, an
 | More networks count as private. Miniflux allows `192.88.99.0/24`, `2001:10::/28`, `2001:20::/28` and public IPv4 addresses inside of `::ffff:0:0/96`, `64:ff9b::/96`, `64:ff9b:1::/48` and `2002::/16`. | The HTTP client of Blood has its own list. | |
 | Proxies are not used, not even those in `HTTP_PROXY` and `HTTPS_PROXY`. | Not written yet. | |
 | A date more than 292 billion years in the past keeps its sign. | It overflows in Go. | |
+| A password hash with line breaks inside of its salt is refused as broken. Miniflux skips them. | Neither program writes such a hash. | |
 | The program names itself in the `User-Agent` header. | It is not Miniflux. | |

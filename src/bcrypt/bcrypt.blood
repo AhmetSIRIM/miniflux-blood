@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: Copyright 2011 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Hashes of passwords that take long to guess.
+namespace miniflux_blood.bcrypt
+
+/// Each step up doubles the work.
+priv const COST: u64 = 10
+
+/// What one hash can cover.
+priv const MAX_PASSWORD_BYTES: u64 = 72
+
+priv const SALT_CHARS: u64 = 22
+priv const DIGEST_CHARS: u64 = 31
+
+@derive(Eq, Show)
+pub struct TooLong {}
+
+/// A text that is not a hash of bcrypt.
+@derive(Eq, Show)
+pub struct Malformed {}
+
+/// Returns a hash of `password` that `matches` can check.
+pub fn hash(password: str) -> str needs { std.sys.Random } fails { TooLong, std.os.Errno } {
+    if password.len() > MAX_PASSWORD_BYTES { fail TooLong {} }
+    let salt = std.sys.Random.bytes(16)?
+    "$$2a$$$COST$$${encoded(salt)}${digest(password, COST, salt)}"
+}
+
+/// Whether `hash` was made from `password`. Only the start of a long password counts, and whatever follows a hash does not.
+pub fn matches(hash: str, password: str) -> bool fails { Malformed } {
+    let bytes = std.bytes.of_str(hash)
+    if bytes.len() < 59 || bytes[0] != '$' || bytes[1] > '2' { fail Malformed {} }
+    // The letter behind the version is optional.
+    let at: u64 = if bytes[2] == '$' { 3 } else { 4 }
+    let cost = std.num.parse_u64(std.text.from_utf8_lossy(bytes.view_of()[at..at + 2])) catch { _ => fail Malformed {} }
+    if cost < 4 || cost > 31 { fail Malformed {} }
+    at += 3
+    let salt = decoded(bytes.view_of()[at..at + SALT_CHARS])?
+    at += SALT_CHARS
+    let end = std.num.min(at + DIGEST_CHARS, bytes.len())
+    std.crypto.ct_eq(bytes.view_of()[at..end], std.bytes.of_str(digest(password, cost, salt)))
+}
+
+priv fn digest(password: str, cost: u64, salt: [u8]) -> str {
+    let key = std.bytes.of_str(password)
+    key.push(0)
+    let cipher = Cipher.new(key, salt)
+    for _ in 0..1u64 << cost {
+        cipher.expand(key)
+        cipher.expand(salt)
+    }
+    let out: Vec<u8> = []
+    for text in [b"OrpheanB", b"eholderS", b"cryDoubt"] {
+        let pair = Pair { left: word(text, 0), right: word(text, 4) }
+        for _ in 0..64 { pair = cipher.encrypt(pair) }
+        for half in [pair.left, pair.right] { for shift in [24u32, 16, 8, 0] { out.push(((half >> shift) & 0xff).to_u8()) } }
+    }
+    // The last byte has never been a part of the hash.
+    encoded(out.view_of()[0..23])
+}
+
+/// The digits of Base64 in the order that bcrypt has for them.
+priv const DIGITS: str = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+priv fn encoded(data: [u8]) -> str {
+    let digits = std.bytes.of_str(DIGITS)
+    let out: Vec<u8> = []
+    let held: u32 = 0
+    let bits: u32 = 0
+    for byte in data {
+        held = held << 8 | byte.to_u32()
+        bits += 8
+        while bits >= 6 {
+            bits -= 6
+            out.push(digits[((held >> bits) & 63).to_u64()])
+        }
+    }
+    if bits > 0 { out.push(digits[((held << (6 - bits)) & 63).to_u64()]) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Reads whole bytes, and leaves out the bits behind the last one.
+priv fn decoded(text: [u8]) -> Vec<u8> fails { Malformed } {
+    let digits = std.bytes.of_str(DIGITS)
+    let out: Vec<u8> = []
+    let held: u32 = 0
+    let bits: u32 = 0
+    for char in text {
+        let .Some(value) = std.bytes.find_byte_opt(digits, char) else { fail Malformed {} }
+        held = held << 6 | value.to_u32()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((held >> bits) & 0xff).to_u8())
+        }
+    }
+    out
+}

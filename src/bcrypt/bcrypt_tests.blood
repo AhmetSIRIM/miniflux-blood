@@ -1,0 +1,60 @@
+namespace miniflux_blood.bcrypt
+
+priv const OF_TEST123: str = "$$2a$$04$$ks7IF4CiQqUlbWgnwVwXK.rJkQna2izImx7kHHN2HUyztqpEZ9DpW"
+
+test "reads hashes that Go made" {
+    assert matches(OF_TEST123, "test123")?
+    assert matches("$$2a$$04$$H6luc4ZguorePaQleZCVHeXDQgRDRSwsbZLeu0QTghO5L0ehGIrlm", "")?
+    assert matches("$$2a$$04$$S9NqKhUrdpV6l0yMb3gGKeVSqbUlkjtVJ86qo7JEOX3amduHbzHBS", "a")?
+    assert matches("$$2a$$04$$L26Sw1Bv8WD8QrxSdd93YehkgWRlTq8LwgGZqU5ywrvPrgy7uDD3i", "şifre 日本")?
+    assert matches("$$2a$$10$$fIWwgUBMttnSCdllbvainO3hQzQnIDHQrttPZPBlWQbdkewM0HpWq", "test123")?
+}
+
+test "another password does not match" {
+    for password in ["test124", "", "test123\0", "Test123"] { assert !matches(OF_TEST123, password)? }
+}
+
+test "only the first 72 bytes of a password count" {
+    let hash = "$$2a$$04$$FyYR445nKbXZKYky7AlGM.kSj1pBiRrZKyvNohCLJ805FQDgYwZTK"
+    assert matches(hash, std.text.repeat("x", 72))?
+    assert matches(hash, "${std.text.repeat("x", 72)}y")?
+    assert !matches(hash, std.text.repeat("x", 71))?
+}
+
+test "the letter of the version can be another one or be missing, and text behind the hash does not count" {
+    let rest = std.text.strip_prefix(OF_TEST123, "$$2a") ?? ""
+    let salted = std.text.strip_prefix(rest, "$$04") ?? ""
+    for hash in ["$$2b$rest", "$$2$rest", "$$1a$rest", "$$2a$$+4$salted", "${OF_TEST123}x"] { assert matches(hash, "test123")? }
+}
+
+test "a hash without its last character matches nothing" {
+    assert !matches(OF_TEST123[0..59].clone(), "test123")?
+}
+
+test "text that is not a hash is an error" {
+    let rest = std.text.strip_prefix(OF_TEST123, "$$2a$$04") ?? ""
+    let short = OF_TEST123[0..58].clone()
+    for hash in ["", "test123", short, "#2a$$04$rest", "$$3a$$04$rest", "$$2a$$03$rest", "$$2a$$32$rest", "$$2a$$xx$rest", "$$2a$$04$$=${std.text.repeat("a", 52)}"] {
+        assert (try matches(hash, "test123")) is .Err(_)
+    }
+}
+
+test "a new hash has a salt of its own and matches" {
+    provide { std.sys.Random.Live } {
+        let first = hash("test123")?
+        let second = hash("test123")?
+        assert first != second
+        assert std.text.starts_with(first, "$$2a$$10$$")
+        assert first.len() == 60
+        assert matches(first, "test123")?
+    }
+}
+
+test "a password of more than 72 bytes gets no hash" {
+    provide { std.sys.Random.Live } {
+        let longest = std.text.repeat("x", 72)
+        assert matches(hash(longest)?, longest)?
+        let refused: Option<str> = try hash("${longest}y")
+        assert refused == Option.None
+    }
+}
