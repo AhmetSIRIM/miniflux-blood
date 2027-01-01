@@ -3,9 +3,11 @@ namespace miniflux_blood.text
 test "spaces outside of ASCII count as spaces" {
     assert trim("\u{a0}\u{3000} a\u{a0}b \u{2003}\n") == "a\u{a0}b"
     assert trim("\u{a0}\u{85}") == ""
-    assert words("\u{2003}a\u{a0}b  c\n") == ["a", "b", "c"]
-    assert starts_with_space("\u{a0}a") && !starts_with_space("a ")
-    assert ends_with_space("a\u{a0}") && !ends_with_space(" a") && !ends_with_space("")
+    assert is_space("\u{a0}") && is_space(" ") && !is_space("a") && !is_space("") && !is_space("  ")
+}
+
+test "each broken byte gives one replacement character" {
+    assert from_bytes(b"\xffa\xe2\x82\xf4\x8f\xbf\xbf") == "\u{fffd}a\u{fffd}\u{fffd}\u{10ffff}"
 }
 
 test "a zero width space is no space" { assert trim("\u{200b}a") == "\u{200b}a" }

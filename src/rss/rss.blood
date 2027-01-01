@@ -116,12 +116,9 @@ priv fn Item.url(item: Item) -> str {
 }
 
 priv fn Item.author_name(item: Item) -> str {
-    let plain = if item.author.markup.contains("<![CDATA[") { item.author.text.clone() } else { item.author.markup.clone() }
-    let author = first_of([
-        item.google_play_author.clone(), item.itunes_author.clone(), item.dublin_core_creator.clone(),
-        item.atom_author.label(), plain,
-    ])
-    miniflux_blood.html.strip_tags(author)
+    let author = first_of([item.google_play_author.clone(), item.itunes_author.clone(), item.dublin_core_creator.clone(), item.atom_author.label()])
+    if author != "" { return miniflux_blood.html.strip_tags(author) }
+    if miniflux_blood.text.has_cdata(item.author.markup) { miniflux_blood.html.strip_tags(item.author.text) } else { miniflux_blood.html.strip_tags(item.author.markup) }
 }
 
 /// The files of the item, each address once.

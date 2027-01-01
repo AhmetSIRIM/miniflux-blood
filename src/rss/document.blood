@@ -79,8 +79,8 @@ priv struct Item {
     media_categories: Vec<str> = [],
 }
 
-/// The text of an author, and the same with its markup.
-priv struct Author { text: str = "", markup: str = "" }
+/// The text of an author, and the bytes in the element, which can be broken in comments and instructions.
+priv struct Author { text: str = "", markup: Vec<u8> = [] }
 
 priv fn read_channel(move data: Vec<u8>) -> Channel fails { miniflux_blood.xml.Error } {
     let d = miniflux_blood.xml.Decoder.new(move data, OWN_SPACE)
@@ -251,7 +251,7 @@ priv fn read_author(mut d: miniflux_blood.xml.Decoder) -> Author fails { miniflu
             .None => fail d.refuse("unexpected EOF"),
         }
     }
-    Author { text: out, markup: miniflux_blood.text.from_bytes(d.between(from, to)) }
+    Author { text: out, markup: d.between(from, to).to_vec() }
 }
 
 /// How deep the categories of a channel can be, which is where the XML package of Go stops.

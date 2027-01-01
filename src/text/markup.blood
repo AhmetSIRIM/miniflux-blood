@@ -1,0 +1,4 @@
+namespace miniflux_blood.text
+
+/// Whether there is a CDATA section in the markup.
+pub fn has_cdata(markup: [u8]) -> bool { std.bytes.find(markup, 0, markup.len(), b"<![CDATA[") < markup.len() }
