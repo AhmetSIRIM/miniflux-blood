@@ -58,3 +58,17 @@ test "damaged feeds are read or refused, and never crash the program" (seed: u64
         let _ = format_of(data)
     }
 }
+
+test "damaged feeds of the other formats never crash the program" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Host } {
+        let now = miniflux_blood.date.Moment { seconds: 1_136_214_245 }
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now, zones: miniflux_blood.date.Zones.load()? }
+        let samples = ["library.xml"]
+        let data = std.sys.Fs.read("testdata/feeds/${samples[t.pick(samples.len())]}")?
+        for _ in 0..1 + t.pick(6) {
+            let at = t.pick(data.len())
+            if t.pick(8) == 0 { data.truncate(at + 1) } else { data[at] = t.pick(256).to_u8() }
+        }
+        let _: Option<miniflux_blood.feed.Feed> = try parse(move data, setting)
+    }
+}

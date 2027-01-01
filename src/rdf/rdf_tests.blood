@@ -1,0 +1,58 @@
+namespace miniflux_blood.rdf
+
+/// Reads a document with [inner] in it, fetched from https://x.example/dir/feed.
+priv fn document(inner: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fails { miniflux_blood.xml.Error, time.TzError, std.sys.IoError } {
+    let setting = miniflux_blood.feed.Setting {
+        address: "https://x.example/dir/feed",
+        now: miniflux_blood.date.Moment { seconds: 1_136_214_245 },
+        zones: miniflux_blood.date.Zones.load()?,
+    }
+    parse(std.bytes.of_str("<r:RDF xmlns:r='$RDF' xmlns='$RSS' xmlns:dc='$DUBLIN_CORE' xmlns:content='$CONTENT'>$inner</r:RDF>"), setting)?
+}
+
+test "items take their site, author and language from the channel" {
+    provide { std.sys.Host } {
+        let feed = document("<item><link>a</link></item><channel><title>T</title><link>/home/</link><dc:creator>&lt;b>Ada&lt;/b></dc:creator><dc:language>tr</dc:language></channel><item><dc:creator>Bo</dc:creator><dc:language>en</dc:language></item>")?
+        assert feed.site_url == "https://x.example/home/"
+        assert feed.entries[0].url == "https://x.example/home/a"
+        assert feed.entries[0].author == "Ada" && feed.entries[0].language == "tr"
+        assert feed.entries[1].url == "https://x.example/home/"
+        assert feed.entries[1].author == "Bo" && feed.entries[1].language == "en"
+    }
+}
+
+test "a title without markup is taken first from the item and then from Dublin Core" {
+    provide { std.sys.Host } {
+        let feed = document("<item><title>A &amp;amp; B</title><dc:title>C</dc:title></item><item><dc:title>C</dc:title></item><item/>")?
+        assert feed.title == "https://x.example/dir/feed"
+        assert feed.entries[0].title == "A & B"
+        assert feed.entries[1].title == "C"
+        assert feed.entries[2].title == "https://x.example/dir/feed"
+    }
+}
+
+test "the title of an item only counts in the namespace of RSS 1.0, and its link in every one" {
+    provide { std.sys.Host } {
+        let feed = document("<item xmlns:o='urn:o'><title>A</title><o:title>B</o:title><link>1</link><o:link>2</o:link></item>")?
+        assert feed.entries[0].title == "A"
+        assert feed.entries[0].url == "https://x.example/dir/2"
+    }
+}
+
+test "an item without a link is known by its title and description" {
+    provide { std.sys.Host } {
+        let feed = document("<item><title>A</title><description>b</description><content:encoded>c</content:encoded></item><item><link> 1 </link></item>")?
+        assert feed.entries[0].hash == miniflux_blood.feed.sha256("Ab")
+        assert feed.entries[0].content == "c"
+        assert feed.entries[1].hash == miniflux_blood.feed.sha256("1")
+    }
+}
+
+test "another element named RDF is refused" {
+    provide { std.sys.Host } {
+        let zones = miniflux_blood.date.Zones.load()?
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones }
+        let feed: Option<miniflux_blood.feed.Feed> = try parse(std.bytes.of_str("<RDF/>"), setting)
+        assert feed is .None
+    }
+}

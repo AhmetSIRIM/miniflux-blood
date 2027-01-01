@@ -35,8 +35,8 @@ test "an entry without a title takes one from its content or its address" {
 test "items that share a GUID have different hashes" {
     provide { std.sys.Host } {
         let feed = channel("<item><guid>g</guid><link>/1</link></item><item><guid>g</guid><link>/2</link></item>")?
-        assert feed.entries[0].hash == sha256("g")
-        assert feed.entries[1].hash == sha256("g|https://x.example/2")
+        assert feed.entries[0].hash == miniflux_blood.feed.sha256("g")
+        assert feed.entries[1].hash == miniflux_blood.feed.sha256("g|https://x.example/2")
     }
 }
 

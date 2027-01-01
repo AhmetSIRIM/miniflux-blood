@@ -16,8 +16,11 @@ pub fn parse(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> minifl
     fails { Unsupported, miniflux_blood.xml.Error }
 {
     let format = format_of(data)
-    if format != .Rss { fail Unsupported { format } }
-    miniflux_blood.rss.parse(move data, setting)?
+    match format {
+        .Rdf => miniflux_blood.rdf.parse(move data, setting)?,
+        .Rss => miniflux_blood.rss.parse(move data, setting)?,
+        .Atom | .Json | .Unknown => fail Unsupported { format },
+    }
 }
 
 /// Tells the format from the first tokens. What makes an element a feed is its name, wherever it is among them.

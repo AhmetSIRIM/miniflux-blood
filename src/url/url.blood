@@ -35,6 +35,11 @@ pub fn resolve_link(base: str, link: str) -> str fails { Malformed } {
     Url.parse(base)?.resolve(parsed).text()
 }
 
+/// Returns the absolute address of a link, or what `otherwise` is if the link is malformed.
+pub fn resolved(base: str, link: str, otherwise: str) -> str {
+    resolve_link(base, link) catch { Malformed { .. } => otherwise.clone() }
+}
+
 /// Whether `link` is a complete address of a web page.
 pub fn is_absolute(link: str) -> bool {
     (link.starts_with("https://") || link.starts_with("http://")) && (try Url.parse(link)) is .Ok(_)

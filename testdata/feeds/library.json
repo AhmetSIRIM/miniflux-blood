@@ -1,0 +1,50 @@
+{
+  "description": "New books and opening hours",
+  "entries": [
+    {
+      "author": "Cem",
+      "comments_url": "",
+      "content": "<p>The maps are on the <em>third</em> shelf.</p>",
+      "enclosures": [],
+      "hash": "3ee1bfa4cefef8ba22eac90d5d9b8794b32b1b9063dd485c2f704aae4368fc2f",
+      "language": "tr",
+      "published_at": "2006-01-02T14:04:05Z",
+      "reading_time": 0,
+      "tags": [],
+      "title": "Old maps & atlases",
+      "url": "https://library.example/news/maps?shelf=3"
+    },
+    {
+      "author": "The librarians",
+      "comments_url": "",
+      "content": "The library is closed.",
+      "enclosures": [],
+      "hash": "ef638da2a67a3de94742b9c0f328715b61031f1660b8697a07b77af38483699f",
+      "language": "en-gb",
+      "published_at": "now",
+      "reading_time": 0,
+      "tags": [],
+      "title": "Closed on Monday",
+      "url": "https://library.example/news/"
+    },
+    {
+      "author": "The librarians",
+      "comments_url": "",
+      "content": "",
+      "enclosures": [],
+      "hash": "6fca9bb6789bd085f9ee729608a588b958c97bbc9521f314d9af39424a320e8e",
+      "language": "en-gb",
+      "published_at": "now",
+      "reading_time": 0,
+      "tags": [],
+      "title": "%zz",
+      "url": "%zz"
+    }
+  ],
+  "feed_url": "http://127.0.0.1:18080/feeds/library.xml",
+  "icon_url": "",
+  "language": "en-gb",
+  "site_url": "https://library.example/news/",
+  "title": "Town Library",
+  "ttl_minutes": 0
+}

@@ -47,3 +47,6 @@ pub struct Setting {
     pub now: miniflux_blood.date.Moment,
     pub zones: miniflux_blood.date.Zones,
 }
+
+/// The SHA-256 of the data in hexadecimal digits.
+pub fn sha256(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
