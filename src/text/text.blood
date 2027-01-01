@@ -1,4 +1,4 @@
-/// Spaces as Unicode has them. The functions of `str` only know those of ASCII.
+/// Text as Go handles it: with the spaces and the letters of Unicode, where the functions of `str` only know ASCII.
 namespace miniflux_blood.text
 
 /// Returns the text without the spaces around it.

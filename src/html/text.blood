@@ -220,7 +220,8 @@ priv fn Tokens.raw_end(t: Tokens, from: u64, name: str) -> u64 {
 @derive(Copy)
 priv enum Script { Plain, InComment, InNestedScript }
 
-/// The position where a script ends. A script can hold the text "</script>" within a comment.
+/// The position where a script ends. The text "</script>" does not end it in a comment that opens
+/// another script.
 priv fn Tokens.script_end(t: Tokens) -> u64 {
     let state = Script.Plain
     let dashes: u64 = 0

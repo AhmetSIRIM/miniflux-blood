@@ -27,7 +27,7 @@ priv fn space_of(d: miniflux_blood.xml.Decoder, name: miniflux_blood.xml.Name) -
     .Other
 }
 
-/// The texts of a channel, as they are in the document. If an element comes again, the last one counts.
+/// The texts of a channel, as they are in the document. If a plain text comes again, the last one counts.
 priv struct Channel {
     title: str = "",
     link: str = "",

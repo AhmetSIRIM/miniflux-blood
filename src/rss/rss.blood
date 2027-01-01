@@ -72,7 +72,7 @@ priv fn Channel.author(c: Channel) -> str {
     miniflux_blood.html.strip_tags(first_of([c.itunes_author.clone(), c.google_play_author.clone(), owner, c.managing_editor.clone(), c.webmaster.clone()]))
 }
 
-/// Returns all tags in alphabetical order, each of them once.
+/// Returns all tags in the order of their bytes, each of them once.
 priv fn tags_of(lists: [Vec<str>]) -> Vec<str> {
     let out: Vec<str> = []
     for list in lists { for text in list { if trim(text) != "" { out.push(trim(text)) } } }
