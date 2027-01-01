@@ -1,0 +1,60 @@
+namespace miniflux_blood.date
+
+/// The date in UTC, or "none".
+priv fn read(input: str) -> str needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+    match parse(input, Zones.load()?) { .Some(moment) => moment.text(), .None => "none" }
+}
+
+test "dates of RSS, Atom and plain timestamps" {
+    provide { std.sys.Host } {
+        assert read("Mon, 02 Jan 2006 15:04:05 -0700")? == "2006-01-02T22:04:05Z"
+        assert read(" 2006-01-02T15:04:05.120+02:00\n")? == "2006-01-02T13:04:05.12Z"
+        assert read("1136214245")? == "2006-01-02T15:04:05Z"
+        assert read("02 Jan 69 15:04 GMT")? == "1969-01-02T15:04:00Z"
+    }
+}
+
+test "the day comes before the month if both orders fit" {
+    provide { std.sys.Host } {
+        assert read("02/01/2006")? == "2006-01-02T00:00:00Z"
+        assert read("01/13/2006")? == "2006-01-13T00:00:00Z"
+    }
+}
+
+test "names in German and French" {
+    provide { std.sys.Host } {
+        assert read("Do, 03 Dez 2015 14:00:00 +0100")? == "2015-12-03T13:00:00Z"
+        assert read("5 août 2014")? == "2014-08-05T00:00:00Z"
+    }
+}
+
+test "only four abbreviations have an offset" {
+    provide { std.sys.Host } {
+        assert read("Mon, 02 Jan 2006 15:04:05 EST")? == "2006-01-02T20:04:05Z"
+        assert read("Mon, 02 Jul 2006 15:04:05 PDT")? == "2006-07-02T22:04:05Z"
+        assert read("Mon, 02 Jan 2006 15:04:05 CET")? == "2006-01-02T15:04:05Z"
+        // The zone does not count if it is not at the end.
+        assert read("Mon Jan  2 15:04:05 EST 2006")? == "2006-01-02T15:04:05Z"
+    }
+}
+
+test "a named zone knows its summer time, and the hour that it skips" {
+    provide { std.sys.Host } {
+        assert read("2024-01-15 12:00:00 Europe/Brussels")? == "2024-01-15T11:00:00Z"
+        assert read("2024-07-15 12:00:00 Europe/Brussels")? == "2024-07-15T10:00:00Z"
+        assert read("2024-03-31 02:30:00 Europe/Brussels")? == "2024-03-31T01:30:00Z"
+    }
+}
+
+test "what is no date" {
+    provide { std.sys.Host } {
+        for input in ["", "yesterday", "2023-02-29", "Mon, 32 Jan 2006 15:04:05 GMT", "2006-01-02T24:00:00Z", "99999999999999999999"] {
+            assert read(input)? == "none"
+        }
+    }
+}
+
+test "years at both ends" {
+    assert Moment { seconds: -62167219200 }.text() == "0000-01-01T00:00:00Z"
+    assert Moment { seconds: 253402300799, nanos: 1 }.text() == "9999-12-31T23:59:59.000000001Z"
+}
