@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Garden &amp;amp; Kitchen</title>
+    <link>https://garden.example/</link>
+    <atom:link rel="self" href="https://garden.example/feed.xml"/>
+    <description>Notes about &lt;b&gt;plants&lt;/b&gt;</description>
+    <language>en_GB</language>
+    <ttl>90</ttl>
+    <managingEditor>editor@garden.example (Ada Green)</managingEditor>
+    <image><url>/logo.png</url><title>Logo</title><link>https://garden.example/</link></image>
+    <category>Hobby</category>
+    <item>
+      <title>Tomatoes &lt;em&gt;in&lt;/em&gt; pots</title>
+      <link>https://garden.example/tomatoes</link>
+      <guid isPermaLink="false">tomatoes-1</guid>
+      <pubDate>Mon, 02 Jan 2006 15:04:05 -0700</pubDate>
+      <category>Vegetables</category>
+      <category>Balcony, small</category>
+      <comments>https://garden.example/tomatoes#comments</comments>
+      <description>Short text</description>
+      <content:encoded><![CDATA[<p>Use a <strong>big</strong> pot &amp; water it often.</p>]]></content:encoded>
+      <dc:creator>Ada Green</dc:creator>
+    </item>
+    <item>
+      <title></title>
+      <link>herbs?kind=mint</link>
+      <guid>herbs-1</guid>
+      <pubDate>2 Feb 2006 08:00 EST</pubDate>
+      <description>Mint grows &lt;i&gt;everywhere&lt;/i&gt;.</description>
+    </item>
+    <item>
+      <guid isPermaLink="true">https://garden.example/soil</guid>
+      <title><![CDATA[Soil <1>]]></title>
+      <description>The feed gives no date for this one.</description>
+      <enclosure url="/files/soil.pdf" length="1024" type="application/pdf"/>
+    </item>
+  </channel>
+</rss>

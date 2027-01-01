@@ -1,0 +1,55 @@
+{
+  "description": "",
+  "entries": [
+    {
+      "author": "Slow Trains Radio",
+      "comments_url": "",
+      "content": "A longer text about the night train.",
+      "enclosures": [
+        {
+          "mime_type": "audio/mpeg",
+          "size": 9223372036854775807,
+          "url": "https://trains.example/ep2.mp3"
+        }
+      ],
+      "hash": "7e98dcc838c170ef655efe8d724a325bbc35e832cfb20e05e7ac63edd200c046",
+      "language": "",
+      "published_at": "2006-01-03T06:00:00Z",
+      "reading_time": 62,
+      "tags": [
+        "Places",
+        "Travel"
+      ],
+      "title": "Night train",
+      "url": "https://trains.example/ep-2"
+    },
+    {
+      "author": "Slow Trains Radio",
+      "comments_url": "",
+      "content": "About the day train.",
+      "enclosures": [
+        {
+          "mime_type": "",
+          "size": 0,
+          "url": "https://cdn.example/ep1.mp3"
+        }
+      ],
+      "hash": "2542283432f8b6b2e09d999a6adf71522d2f6d513525b9842b4cc6e047a2fdd2",
+      "language": "",
+      "published_at": "2006-01-02T06:00:00Z",
+      "reading_time": 12,
+      "tags": [
+        "Places",
+        "Travel"
+      ],
+      "title": "Day train",
+      "url": "https://trains.example/day"
+    }
+  ],
+  "feed_url": "http://127.0.0.1:18080/feeds/podcast.xml",
+  "icon_url": "",
+  "language": "",
+  "site_url": "https://trains.example",
+  "title": "Slow Trains",
+  "ttl_minutes": 0
+}

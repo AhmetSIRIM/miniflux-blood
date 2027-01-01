@@ -1,0 +1,79 @@
+{
+  "description": "",
+  "entries": [
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "",
+      "enclosures": [
+        {
+          "mime_type": "image/*",
+          "size": 0,
+          "url": "http://127.0.0.1:18080/1-small.jpg"
+        },
+        {
+          "mime_type": "image/jpeg",
+          "size": 5000,
+          "url": "http://127.0.0.1:18080/1-large.jpg"
+        },
+        {
+          "mime_type": "video/*",
+          "size": 0,
+          "url": "http://127.0.0.1:18080/1.mp4"
+        }
+      ],
+      "hash": "5a456383896d245bb53b62a232607ce971ecbdc8ca3c20a8a40154cb0685c8ac",
+      "language": "tr-tr",
+      "published_at": "2006-01-02T13:04:05.25Z",
+      "reading_time": 0,
+      "tags": [
+        "Sea"
+      ],
+      "title": "Harbour",
+      "url": "https://pictures.example/1"
+    },
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "",
+      "enclosures": [
+        {
+          "mime_type": "image/*",
+          "size": 0,
+          "url": "https://pictures.example/2.png"
+        },
+        {
+          "mime_type": "application/x-bittorrent",
+          "size": 0,
+          "url": "https://pictures.example/2.torrent"
+        }
+      ],
+      "hash": "0967115f2813a3541eaef77de9d9d5773f1c0c04314b0bbfe4ff3b3b1c55b5d5",
+      "language": "",
+      "published_at": "2006-01-02T15:04:05Z",
+      "reading_time": 0,
+      "tags": [],
+      "title": "https://pictures.example/2",
+      "url": "https://pictures.example/2"
+    },
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "",
+      "enclosures": [],
+      "hash": "2fa04dbafad976b08b4b9b8acc1c1aadd5cbf1a731fe44bdcec26fc641e21216",
+      "language": "",
+      "published_at": "now",
+      "reading_time": 0,
+      "tags": [],
+      "title": "https://pictures.example/3",
+      "url": "https://pictures.example/3"
+    }
+  ],
+  "feed_url": "http://127.0.0.1:18080/feeds/pictures.xml",
+  "icon_url": "",
+  "language": "",
+  "site_url": "http://127.0.0.1:18080/gallery",
+  "title": "Pictures",
+  "ttl_minutes": 0
+}

@@ -1,0 +1,24 @@
+{
+  "description": "",
+  "entries": [
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "",
+      "enclosures": [],
+      "hash": "31bdec14c36c23a1bbf3b9951803f233a9f290583f2c8f0c4b649e4b0dc5dc18",
+      "language": "",
+      "published_at": "2006-01-02T15:04:05Z",
+      "reading_time": 0,
+      "tags": [],
+      "title": "Crème €",
+      "url": "https://cafe.example/crème"
+    }
+  ],
+  "feed_url": "http://127.0.0.1:18080/feeds/latin1.xml",
+  "icon_url": "",
+  "language": "",
+  "site_url": "https://cafe.example/",
+  "title": "Café à côté",
+  "ttl_minutes": 0
+}
