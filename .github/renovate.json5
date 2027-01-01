@@ -17,7 +17,7 @@
   "packageRules": [
     {
       // The version in the manifests and the setup action in the workflow move together.
-      "matchDepNames": ["anomalyco/blood"],
+      "matchPackageNames": ["anomalyco/blood"],
       "groupName": "Blood",
       // package.lock names the commit behind the version, and Renovate cannot write it.
       "prBodyNotes": ["Run `blood pkg lock` with the new version and commit `package.lock` if it changed."]

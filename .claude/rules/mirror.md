@@ -1,7 +1,7 @@
 # Mirror
 
 - Rebuild [Miniflux](https://github.com/miniflux/v2/tree/2.3.7) in Blood and compare the two servers: send both the
-  same requests and feeds. Fix every difference, or write down why it stays.
+  same requests and feeds. Fix every difference, or write down in `docs/differences.md` why it stays.
 
   Why: our goal is to try Blood on a real kind of server, not to design a product. A difference shows a mistake of
   ours or a gap in Blood.
