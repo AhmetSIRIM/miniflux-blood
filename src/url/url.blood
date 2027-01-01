@@ -1,5 +1,6 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
 // SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 // Changed: translated from Go to Blood.
 
 /// Addresses as RFC 3986 has them. `std.url` follows browsers instead, and repairs what Miniflux keeps or refuses.
@@ -118,6 +119,44 @@ pub fn Url.text(url: Url) -> str {
     }
     if url.query is .Some(query) { out.push("?$query") }
     if url.fragment != "" { out.push("#${url.fragment}") }
+    out
+}
+
+/// Returns the address as a request needs it: only ASCII, and without the user and the fragment.
+pub fn Url.request_text(url: Url) -> str fails { Malformed } {
+    let (host, port) = match try url.host.rfind(":") {
+        .Ok(at) if !url.host.ends_with("]") => (url.host[0..at].clone(), url.host[at..url.host.len()].clone()),
+        _ => (url.host.clone(), ""),
+    }
+    if host.contains("%") {
+        let name = std.text.from_utf8_lossy(unescaped(host)?)
+        host = std.url.domain_to_ascii(name) catch { std.Malformed { .. } => fail Malformed { reason: "host $name" } }
+    }
+    let out = "${url.scheme}://$host$port"
+    out.push(if url.path == "" { "/" } else { with_ascii_only(url.path) })
+    if url.query is .Some(query) { out.push("?${with_ascii_only(query)}") }
+    out
+}
+
+/// The user and the password as "user:password", with their escapes read.
+pub fn Url.credentials(url: Url) -> Option<Vec<u8>> {
+    let .Some(user) = url.user else { return .None }
+    let (name, password, _) = cut(user, ":")
+    let .Ok(out) = try unescaped(name) else { return .None }
+    out.push(':')
+    out.append_copy(unescaped(password) catch { Malformed { .. } => return .None })
+    .Some(out)
+}
+
+/// Escapes what RFC 3986 does not allow in a path or a query. Go sends these characters as they are, but the HTTP client
+/// of Blood refuses them.
+priv fn with_ascii_only(text: str) -> str {
+    let out = ""
+    for byte in std.bytes.of_str(text) {
+        if byte > ' ' && byte < 0x7f && std.text.find_byte_in("\"<>[]\\^`{|}", 0, 11, byte) == 11 {
+            out.push_byte(byte)
+        } else { std.url.encode_component_bytes(mut out, [byte]) }
+    }
     out
 }
 

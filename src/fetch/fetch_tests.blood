@@ -18,7 +18,7 @@ test "the address of a document is the one after all redirects" {
 
 test "the tenth redirect is refused" {
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(redirect("/again")?)) } {
-        assert (try fetch("http://x.example/")) is .Err(.Connection { .. })
+        assert (try fetch("http://x.example/")) is .Err(.NoAnswer { .. })
         assert http.ClientStubCtrl.request_count() == 10
     }
 }
@@ -30,5 +30,51 @@ test "an error status and an empty answer are refused, and nothing is tried twic
         assert http.ClientStubCtrl.request_count() == 1
         http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
         assert (try fetch("http://x.example/")) is .Err(.Empty)
+    }
+}
+
+test "a failed handshake names the version of TLS that is needed" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Err { kind: .Tls { kind: .Handshake, detail: "refused" } })) } {
+        match try fetch("https://x.example/") {
+            .Err(.NoAnswer { reason }) => assert reason.contains("refused") && reason.contains("needs TLS 1.3"),
+            _ => assert false,
+        }
+    }
+}
+
+test "the user of an address signs in, and the next address is told where the redirect came from" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url("http://x.example/old"), reply: redirect("http://y.example/new#part")? })
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url("http://y.example/new"), reply: .Ok { status: 200, body: b"text".to_vec() } })
+        assert fetch("http://ada:pw@x.example/old")?.address == "http://y.example/new#part"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].headers.get("Authorization") == Option.Some("Basic YWRhOnB3")
+        assert requests[1].headers.get("Authorization") is .None
+        assert requests[1].headers.get("Referer") == Option.Some("http://x.example/old")
+    }
+}
+
+priv fn packed(encoding: str, move body: Vec<u8>) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Encoding", encoding)?
+    http.StubReply.Ok { status: 200, headers, body }
+}
+
+test "documents are unpacked up to the size limit" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(packed("gzip", std.compress.gzip.compress("text"))?))
+        assert fetch("http://x.example/")?.content == b"text".to_vec()
+        http.ClientStubCtrl.set_default_reply(.Some(packed("br", brotli.compress("text"))?))
+        assert fetch("http://x.example/")?.content == b"text".to_vec()
+        http.ClientStubCtrl.set_default_reply(.Some(packed("gzip", b"text".to_vec())?))
+        assert (try fetch("http://x.example/")) is .Err(.NoAnswer { .. })
+        let large: Vec<u8> = std.Vec.filled(MAX_BYTES + 1, 32u8)
+        for (encoding, body) in [("gzip", std.compress.gzip.compress(large)), ("br", brotli.compress(large))] {
+            http.ClientStubCtrl.set_default_reply(.Some(packed(encoding, body.clone())?))
+            match try fetch("http://x.example/") {
+                .Err(.NoAnswer { reason }) => assert reason == too_large(),
+                _ => assert false,
+            }
+        }
     }
 }
