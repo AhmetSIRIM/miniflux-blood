@@ -1,0 +1,38 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.database
+
+priv fn summary(variables: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    match try settings_of(variables) {
+        .Ok(settings) => "${settings.address}, ${settings.min_connections} to ${settings.max_connections}, ${settings.lifetime_minutes} minutes, ${settings.has_default_address}",
+        .Err(e) => "refused: ${e.message}",
+    }
+}
+
+test "the settings have the defaults of Miniflux" {
+    provide { std.sys.Host } {
+        assert summary([]) == "$DEFAULT_ADDRESS, 1 to 20, 5 minutes, true"
+        assert summary([("DATABASE_URL", "")]) == "$DEFAULT_ADDRESS, 1 to 20, 5 minutes, false"
+        assert summary([("DATABASE_URL", DEFAULT_ADDRESS)]) == "$DEFAULT_ADDRESS, 1 to 20, 5 minutes, true"
+    }
+}
+
+test "the settings are read and checked as in Miniflux" {
+    provide { std.sys.Host } {
+        let variables: Vec<(str, str)> = [
+            ("DATABASE_URL", " postgres://user:pass@localhost/db "), ("DATABASE_MIN_CONNS", "2"), (" DATABASE_MAX_CONNS\t", "+10"), ("DATABASE_CONNECTION_LIFETIME", "10"),
+        ]
+        assert summary(variables) == "postgres://user:pass@localhost/db, 2 to 10, 10 minutes, false"
+        assert summary([("DATABASE_MIN_CONNS", "0"), ("DATABASE_MAX_CONNS", "1")]) == "$DEFAULT_ADDRESS, 0 to 1, 5 minutes, true"
+        assert summary([("DATABASE_MIN_CONNS", "10"), ("DATABASE_MAX_CONNS", "10")]) == "$DEFAULT_ADDRESS, 10 to 10, 5 minutes, true"
+        assert summary([("DATABASE_MIN_CONNS", "25"), ("DATABASE_MAX_CONNS", "10")]) == "refused: DATABASE_MIN_CONNS must be less than or equal to DATABASE_MAX_CONNS"
+        assert summary([("DATABASE_MIN_CONNS", "-1")]) == "refused: invalid value for key DATABASE_MIN_CONNS: value must be greater or equal than 0"
+        assert summary([("DATABASE_MAX_CONNS", "0")]) == "refused: invalid value for key DATABASE_MAX_CONNS: value must be greater or equal than 1"
+        assert summary([("DATABASE_URL_FILE", "/missing/file")]) == "refused: error reading secret file for key DATABASE_URL_FILE: no such file or directory"
+        assert summary([("DATABASE_MAX_CONNS", "")]) == "refused: invalid value for key DATABASE_MAX_CONNS: value must be an integer"
+        assert summary([("DATABASE_CONNECTION_LIFETIME", "0")]) == "refused: invalid value for key DATABASE_CONNECTION_LIFETIME: value must be at least 0"
+        assert summary([("DATABASE_CONNECTION_LIFETIME", "x"), ("DATABASE_MAX_CONNS", "x")]).contains("LIFETIME")
+    }
+}

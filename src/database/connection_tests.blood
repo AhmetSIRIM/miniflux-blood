@@ -1,0 +1,85 @@
+// SPDX-FileCopyrightText: Copyright (c) 2011-2013, 'pq' Contributors. Portions Copyright (c) 2011 Blake Mizerany
+// SPDX-License-Identifier: MIT
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.database
+
+priv fn server(address: str, variables: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let options = try server_options(address, variables)
+    let .Ok(known) = options else { return "refused" }
+    match try server_of(known, variables) {
+        .Ok(server) => "${server.config.user}@${server.config.host}:${server.config.port}/${server.config.database}${server.config.options}",
+        .Err(e) => "refused: ${e.message}",
+    }
+}
+
+test "what the address leaves out has the defaults of lib/pq" {
+    provide { std.sys.Host } {
+        assert server("sslmode=disable", [("USER", "ada")]) == "ada@localhost:5432/ -c datestyle=ISO,\\ MDY"
+        assert server("user=u host=::1 port=1 dbname=d sslmode=disable", []) == "u@::1:1/d -c datestyle=ISO,\\ MDY"
+        assert server("sslmode=disable", []) == "refused: DATABASE_URL names no user"
+        assert server("sslmode=disable user='' host=''", [("USER", "ada")]) == "refused: DATABASE_URL names no user"
+        assert server("user=u host='' sslmode=disable", []) == "u@localhost:5432/ -c datestyle=ISO,\\ MDY"
+    }
+}
+
+test "settings for the session are escaped" {
+    provide { std.sys.Host } {
+        let start = "u@localhost:5432/"
+        let style = " -c datestyle=ISO,\\ MDY"
+        assert server(r"user=u sslmode=disable b='x\\y' a=1", []) == "$start$style -c a=1 -c b=x\\\\y"
+        assert server("user=u sslmode=disable a='x y'", []) == "$start$style -c a=x\\ y"
+        assert server("user=u sslmode=disable options='-c a=b\\\\' c=d", []) == "$start-c a=b$style -c c=d"
+        assert server("user=u sslmode=disable options='-c a=b\\\\ \\\\'", []) == "$start-c a=b\\ $style"
+        for text in ["-c a=b \\\\", "-c a=b\\\\\\\\ \\\\", "\\\\"] { assert server("user=u sslmode=disable options='$text'", []).starts_with("refused: ") }
+        assert server("user=u sslmode=disable a-b=c", []).starts_with("refused: ")
+    }
+}
+
+test "what the client cannot do is refused" {
+    provide { std.sys.Host } {
+        for text in [
+            "host=/tmp", "host=@socket", "host=a,b", "port=1,2", "hostaddr=127.0.0.1,127.0.0.2", "min_protocol_version=3.2",
+            "sslmode=allow", "sslmode=verify-ca", "sslmode=require sslcert=/", "sslmode=require sslinline=1", "sslmode=require sslsni=0",
+            "sslmode=require sslnegotiation=direct", "sslmode=require ssl_max_protocol_version=TLSv1.2", "sslmode=require sslrootcert=system", "sslrootcert=system", "sslnegotiation=direct",
+            "sslmode=verify-full host=''", "sslmode=verify-full hostaddr=127.0.0.1",
+            "sslmode=require host=a hostaddr=127.0.0.1", "sslmode=verify-full sslrootcert=/missing/file", "sslmode=prefer sslrootcert=/dev/null",
+        ] { assert server("user=u sslmode=disable $text", []).starts_with("refused: ") }
+    }
+}
+
+test "files that are not there do not count, as in lib/pq" {
+    provide { std.sys.Host } {
+        for text in ["sslmode=require sslcert=/missing/file sslkey=/", "sslmode=require sslrootcert=/missing/file", "sslmode=prefer sslrootcert=/missing/file"] {
+            assert server("user=u $text", []) == "u@localhost:5432/ -c datestyle=ISO,\\ MDY"
+        }
+    }
+}
+
+test "the password comes from the first line that fits" {
+    let content = r"# comment
+server:5432:some_db:some_user:pass_A
+*:5432:some_db:some_user:pass_B
+too:few
+colon:*:a\:b:*:pass\:\\C
+localhost:*:*:*:pass_D
+"
+    assert password_for(content, ["server", "5432", "some_db", "some_user"]) == "pass_A"
+    assert password_for(content, ["other", "5432", "some_db", "some_user"]) == "pass_B"
+    assert password_for(content, ["colon", "1", "a:b", "u"]) == r"pass:\C"
+    assert password_for(content, ["localhost", "1", "d", "u"]) == "pass_D"
+    assert password_for(content, ["", "1", "d", "u"]) == "pass_D"
+    assert password_for(content, ["other", "1", "d", "u"]) == ""
+}
+
+test "a refusal does not repeat a setting" {
+    for code in ["42704", "22023", "42602", "42601", "42501", "58P01", "08P01", "XX000", ""] {
+        let refused = refusal(pg.Error.Server(pg.ServerError { severity: "FATAL", code: code.clone(), message: "wrong: secret" }))
+        assert refused == "the server refuses the connection, maybe because of a setting in DATABASE_URL ($code)"
+    }
+    assert !refusal(pg.Error.Io("DnsError.NotFound { host: secret }")).contains("secret")
+    assert !refusal(pg.Error.Tls("invalid TLS server name: secret")).contains("secret")
+    for (code, message) in [("28P01", "password authentication failed for user \"ada\""), ("42501", "permission denied for database \"x\"")] {
+        assert refusal(pg.Error.Server(pg.ServerError { severity: "FATAL", code: code.clone(), message: message.clone() })) == "pq: $message ($code)"
+    }
+}

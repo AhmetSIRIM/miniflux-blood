@@ -1,0 +1,310 @@
+// SPDX-FileCopyrightText: Copyright (c) 2011-2013, 'pq' Contributors. Portions Copyright (c) 2011 Blake Mizerany
+// SPDX-License-Identifier: MIT
+// Changed: translated from Go to Blood.
+
+/// Reads the address of a PostgreSQL server as github.com/lib/pq does, the package that Miniflux connects with.
+///
+/// The address can hold a password, so no message repeats a part of it.
+namespace miniflux_blood.database
+
+/// Why the database cannot be used, in words for the person who runs the program.
+@derive(Eq, Show)
+pub struct Failure { pub message: str }
+
+/// Returns what `address` and the variables of PostgreSQL say about the server, by the names of lib/pq. Names that it
+/// does not know are settings for the session, such as "search_path".
+priv fn server_options(address: str, variables: Vec<(str, str)>) -> Map<str, str> needs { std.sys.Fs } fails { Failure } {
+    let options: Map<str, str> = Map.new()
+    for (name, value) in variables {
+        if is_refused(name) { fail Failure { message: "the environment variable $name is not supported" } }
+        let .Some(option) = option_of(name) else { continue }
+        check_value(option, value, name)?
+        options.insert(option, value.clone())
+    }
+    let is_url = address.starts_with("postgres://") || address.starts_with("postgresql://")
+    let pairs = pairs_of(if is_url { pairs_text(address)? } else { address.clone() })?
+    for (option, value) in pairs { options.insert(option.clone(), value.clone()) }
+    for (option, _) in pairs { check_value(option, options.get_cloned(option) ?? "", "$option in DATABASE_URL")? }
+    // An old name that lib/pq still takes.
+    if options.remove("database") is .Some(name) { options.insert("dbname", name) }
+    let service = options.get_cloned("service") ?? ""
+    if service != "" {
+        for (option, value) in settings_of_service(service, variables)?.entries() { options.insert(option.clone(), value.clone()) }
+    }
+    // Only the value that counts is checked, unlike that of other options.
+    if !is_utf8(options.get_cloned("client_encoding") ?? "UTF8") { fail Failure { message: "wrong value for client_encoding" } }
+    if (options.get_cloned("datestyle") ?? "ISO, MDY") != "ISO, MDY" { fail Failure { message: "wrong value for datestyle" } }
+    options
+}
+
+/// Reads what the file of services says about the server. It wins over the address.
+priv fn settings_of_service(service: str, variables: Vec<(str, str)>) -> Map<str, str> needs { std.sys.Fs } fails { Failure } {
+    let home = value_of(variables, "HOME")
+    let path = if home == "" { "" } else { "$home/.pg_service.conf" }
+    for (name, value) in variables { if name == "PGSERVICEFILE" { path = value.clone() } }
+    let content = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Failure { message: "cannot read the service file: $kind" } }
+    if !std.bytes.is_valid_utf8(content) { fail Failure { message: "the service file is no UTF-8 text" } }
+    let settings: Map<str, str> = Map.new()
+    let is_found = false
+    for untrimmed in miniflux_blood.text.from_bytes(content).split("\n") {
+        let line = miniflux_blood.text.trim(untrimmed)
+        if line == "" || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            if is_found { break }
+            is_found = miniflux_blood.text.trim(line[1..line.len() - 1].clone()) == service
+            continue
+        }
+        if !is_found { continue }
+        let (name, value, has_value) = cut(line, "=")
+        let option = miniflux_blood.text.trim(name)
+        if !has_value || option == "" { fail Failure { message: "the service file has a line that is no setting" } }
+        settings.insert(option, miniflux_blood.text.trim(value))
+    }
+    if !is_found { fail Failure { message: "the service file does not have the service" } }
+    for (option, value) in settings.entries() {
+        if !is_known(option) { fail Failure { message: "the service file has an unknown setting" } }
+        check_value(option, value, "$option in the service file")?
+    }
+    settings
+}
+
+/// The option that an environment variable sets.
+priv fn option_of(variable: str) -> Option<str> {
+    .Some(match variable {
+        "PGHOST" => "host",
+        "PGHOSTADDR" => "hostaddr",
+        "PGPORT" => "port",
+        "PGDATABASE" => "dbname",
+        "PGUSER" => "user",
+        "PGPASSWORD" => "password",
+        "PGPASSFILE" => "passfile",
+        "PGOPTIONS" => "options",
+        "PGAPPNAME" => "application_name",
+        "PGSSLMODE" => "sslmode",
+        "PGSSLNEGOTIATION" => "sslnegotiation",
+        "PGSSLCERT" => "sslcert",
+        "PGSSLKEY" => "sslkey",
+        "PGSSLROOTCERT" => "sslrootcert",
+        "PGSSLSNI" => "sslsni",
+        "SSLPGMINPROTOCOLVERSION" => "ssl_min_protocol_version",
+        "SSLPGMAXPROTOCOLVERSION" => "ssl_max_protocol_version",
+        "PGCONNECT_TIMEOUT" => "connect_timeout",
+        "PGCLIENTENCODING" => "client_encoding",
+        "PGDATESTYLE" => "datestyle",
+        "PGTARGETSESSIONATTRS" => "target_session_attrs",
+        "PGLOADBALANCEHOSTS" => "load_balance_hosts",
+        "PGMINPROTOCOLVERSION" => "min_protocol_version",
+        "PGMAXPROTOCOLVERSION" => "max_protocol_version",
+        "PGSERVICE" => "service",
+        _ => return .None,
+    })
+}
+
+/// Whether lib/pq stops when it finds the variable, instead of ignoring what it asks for.
+priv fn is_refused(variable: str) -> bool {
+    match variable {
+        "PGREQUIRESSL" | "PGSSLCOMPRESSION" | "PGREALM" | "PGGSSENCMODE" | "PGGSSDELEGATION" | "PGGSSLIB" => true,
+        "PGREQUIREAUTH" | "PGCHANNELBINDING" | "PGSSLCERTMODE" | "PGSSLCRL" | "PGSSLCRLDIR" | "PGREQUIREPEER" => true,
+        "PGKRBSRVNAME" => true,
+        _ => false,
+    }
+}
+
+/// Whether the option has a meaning here. All others are for the session.
+priv fn is_known(option: str) -> bool {
+    match option {
+        "host" | "hostaddr" | "port" | "dbname" | "user" | "password" | "passfile" | "options" => true,
+        "application_name" | "fallback_application_name" | "sslmode" | "sslnegotiation" | "sslcert" | "sslkey" => true,
+        "sslrootcert" | "sslsni" | "ssl_min_protocol_version" | "ssl_max_protocol_version" | "sslinline" => true,
+        "krbsrvname" | "krbspn" | "connect_timeout" | "binary_parameters" | "disable_prepared_binary_result" => true,
+        "client_encoding" | "datestyle" | "tz" | "geqo" | "target_session_attrs" | "load_balance_hosts" => true,
+        "min_protocol_version" | "max_protocol_version" | "service" => true,
+        _ => false,
+    }
+}
+
+priv fn check_value(option: str, value: str, source: str) fails { Failure } {
+    let is_right = match option {
+        "port" => {
+            let parts = value.split(",")
+            let right = is_port(parts[0])
+            for at in 1..parts.len() { right = right && (parts[at] == "" || is_port(parts[at])) }
+            right
+        },
+        "hostaddr" => {
+            let parts = value.split(",")
+            let right = is_ip_address(parts[0])
+            for at in 1..parts.len() { right = right && (parts[at] == "" || is_ip_address(parts[at])) }
+            right
+        },
+        "connect_timeout" => {
+            let seconds: Option<i64> = try std.num.parse_i64(value)
+            seconds is .Some(_)
+        },
+        "sslmode" => value is "disable" | "allow" | "prefer" | "require" | "verify-ca" | "verify-full",
+        "sslnegotiation" => value is "postgres" | "direct",
+        "target_session_attrs" => value is "any" | "read-write" | "read-only" | "primary" | "standby" | "prefer-standby",
+        "load_balance_hosts" => value is "disable" | "random",
+        "min_protocol_version" | "max_protocol_version" => value is "3.0" | "3.2" | "latest",
+        "ssl_min_protocol_version" | "ssl_max_protocol_version" => value is "TLSv1.0" | "TLSv1.1" | "TLSv1.2" | "TLSv1.3",
+        "sslsni" | "sslinline" | "binary_parameters" | "disable_prepared_binary_result" => on_or_off(value) is .Some(_),
+        _ => true,
+    }
+    if !is_right { fail Failure { message: "wrong value for $source" } }
+}
+
+priv fn is_port(text: str) -> bool {
+    let port: Option<u16> = try std.num.parse_u16(text)
+    port is .Some(_) && !text.starts_with("+")
+}
+
+priv fn is_ip_address(text: str) -> bool { (try std.sys.IpAddr.parse(text)) is .Ok(_) }
+
+priv fn on_or_off(value: str) -> Option<bool> {
+    match value {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" | "yes" | "on" => .Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" | "no" | "off" => .Some(false),
+        _ => .None,
+    }
+}
+
+/// Whether the name means UTF-8 to PostgreSQL, which only looks at letters and digits.
+priv fn is_utf8(name: str) -> bool {
+    let letters = ""
+    for byte in std.bytes.of_str(std.text.ascii_lower_str(name)) {
+        if (byte >= 'a' && byte <= 'z') || std.text.is_ascii_digit(byte) { letters.push_byte(byte) }
+    }
+    letters is "utf8" | "unicode"
+}
+
+/// Writes a URL as pairs, which lib/pq also does before it reads them. Empty values are left out.
+priv fn pairs_text(address: str) -> str fails { Failure } {
+    let url = miniflux_blood.url.Url.parse(address) catch {
+        miniflux_blood.url.Malformed { .. } => fail Failure { message: "DATABASE_URL is not a valid URL" },
+    }
+    let pairs: Vec<str> = []
+    if url.user is .Some(user) {
+        let (name, password, _) = cut(user, ":")
+        push_pair(mut pairs, "user", decoded(name)?)
+        push_pair(mut pairs, "password", decoded(password)?)
+    }
+    let (host, port) = host_and_port(decoded(url.host)?)
+    push_pair(mut pairs, "host", host)
+    push_pair(mut pairs, "port", port)
+    if url.path != "" { push_pair(mut pairs, "dbname", decoded(url.path[1..url.path.len()])?) }
+    let seen: Map<str, bool> = Map.new()
+    for part in (url.query ?? "").split("&") {
+        // Go leaves out the parts that it cannot read.
+        if part == "" || part.contains(";") || !has_whole_escapes(part) { continue }
+        let (name, value, _) = cut(part, "=")
+        let key = decoded(name.replace("+", " "))?
+        let text = decoded(value.replace("+", " "))?
+        if seen.contains(key) { continue }
+        seen.insert(key.clone(), true)
+        push_pair(mut pairs, key, text)
+    }
+    // If a name is there twice, the last one counts.
+    pairs.sort()
+    std.text.join(pairs, " ")
+}
+
+priv fn push_pair(mut pairs: Vec<str>, name: str, value: str) {
+    if value != "" { pairs.push("$name='${value.replace("\\", "\\\\").replace("'", "\\'")}'") }
+}
+
+/// Splits as net.SplitHostPort of Go does. What it refuses is a host without a port.
+priv fn host_and_port(text: str) -> (str, str) {
+    let .Ok(colon) = try text.rfind(":") else { return (text.clone(), "") }
+    let host = text[0..colon].clone()
+    let port = text[colon + 1..text.len()].clone()
+    if host.starts_with("[") && host.ends_with("]") { return (host[1..host.len() - 1].clone(), port) }
+    if host.contains(":") || host.contains("[") || host.contains("]") || port.contains("]") { return (text.clone(), "") }
+    (host, port)
+}
+
+/// Whether two hexadecimal digits follow every percent sign.
+priv fn has_whole_escapes(text: str) -> bool {
+    for at in 0..text.len() {
+        if text.byte(at) != '%' { continue }
+        if at + 2 >= text.len() || !std.text.is_ascii_hexdigit(text.byte(at + 1)) || !std.text.is_ascii_hexdigit(text.byte(at + 2)) { return false }
+    }
+    true
+}
+
+priv fn decoded(text: str) -> str fails { Failure } {
+    let out = ""
+    std.enc.push_percent_decode(mut out, text) catch {
+        std.Malformed { .. } => fail Failure { message: "DATABASE_URL has an escape that is no UTF-8 text" },
+    }
+    out
+}
+
+/// What is before and after the first `mark`, and whether there is one.
+priv fn cut(text: str, mark: str) -> (str, str, bool) {
+    match try text.find(mark) {
+        .Ok(at) => (text[0..at].clone(), text[at + mark.len()..text.len()].clone(), true),
+        .Err(_) => (text.clone(), "", false),
+    }
+}
+
+priv struct Reader { priv chars: Vec<std.text.Char>, priv at: u64 }
+
+priv fn Reader.next(mut reader: Reader) -> Option<std.text.Char> {
+    if reader.at == reader.chars.len() { return .None }
+    reader.at += 1
+    .Some(reader.chars[reader.at - 1])
+}
+
+priv fn Reader.next_after_space(mut reader: Reader) -> Option<std.text.Char> {
+    while reader.next() is .Some(char) { if !std.text.is_whitespace(char) { return .Some(char) } }
+    .None
+}
+
+/// Reads pairs such as `user=miniflux password='it\'s secret'`.
+priv fn pairs_of(text: str) -> Vec<(str, str)> fails { Failure } {
+    let reader = Reader { chars: [char for char in text.chars()], at: 0 }
+    let pairs: Vec<(str, str)> = []
+    while reader.next_after_space() is .Some(first) {
+        let name = ""
+        let char: Option<std.text.Char> = .Some(first)
+        while char is .Some(letter) && !std.text.is_whitespace(letter) && letter != '=' {
+            name.push_char(letter)
+            char = reader.next()
+        }
+        if char is .Some(after) && after != '=' { char = reader.next_after_space() }
+        if !(char is .Some(sign) && sign == '=') {
+            fail Failure { message: "DATABASE_URL has a word without \"=\"; a value with spaces needs quotes" }
+        }
+        // As in PostgreSQL, the value can come after spaces, even if that was meant to be an empty value.
+        let value = match reader.next_after_space() {
+            .None => "",
+            .Some(quote) if quote == '\'' => reader.quoted_value()?,
+            .Some(start) => reader.plain_value(start)?,
+        }
+        if name == "" { fail Failure { message: "DATABASE_URL has a value without a name" } }
+        pairs.push((name, value))
+    }
+    pairs
+}
+
+priv fn Reader.plain_value(mut reader: Reader, first: std.text.Char) -> str fails { Failure } {
+    let value = ""
+    let char: Option<std.text.Char> = .Some(first)
+    while char is .Some(letter) && !std.text.is_whitespace(letter) {
+        if letter == '\\' {
+            let .Some(escaped) = reader.next() else { fail Failure { message: "DATABASE_URL ends after a backslash" } }
+            value.push_char(escaped)
+        } else { value.push_char(letter) }
+        char = reader.next()
+    }
+    value
+}
+
+priv fn Reader.quoted_value(mut reader: Reader) -> str fails { Failure } {
+    let value = ""
+    while reader.next() is .Some(letter) {
+        if letter == '\'' { return value }
+        if letter != '\\' { value.push_char(letter) } else if reader.next() is .Some(escaped) { value.push_char(escaped) }
+    }
+    fail Failure { message: "DATABASE_URL has a quote that is not closed" }
+}

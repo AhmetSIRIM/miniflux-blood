@@ -22,4 +22,5 @@ It writes the feed as JSON. Like Miniflux, it refuses addresses in private netwo
 
 [Apache 2.0](LICENSE), the license of Miniflux. Files translated from Miniflux, which is copyright The Miniflux
 Authors, say so at the top. Files that follow the standard library of Go or its `golang.org/x` modules carry its
-notice, and its [BSD license](LICENSES/BSD-3-Clause.txt) is here as well.
+notice, and its [BSD license](LICENSES/BSD-3-Clause.txt) is here as well. The same goes for files that follow
+[lib/pq](https://github.com/lib/pq), the PostgreSQL client of Miniflux, and its [MIT license](LICENSES/MIT.txt).

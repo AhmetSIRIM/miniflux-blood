@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: Copyright (c) 2011-2013, 'pq' Contributors. Portions Copyright (c) 2011 Blake Mizerany
+// SPDX-License-Identifier: MIT
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.database
+
+priv fn shown(options: Map<str, str>) -> str {
+    let names = options.keys()
+    names.sort()
+    std.text.join(["$name=[${options.get_cloned(name) ?? ""}]" for name in names], " ")
+}
+
+priv fn options(address: str) -> str needs { std.sys.Fs } { options_with(address, []) }
+
+priv fn options_with(address: str, variables: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    match try server_options(address, variables) { .Ok(options) => shown(options), .Err(e) => "refused: ${e.message}" }
+}
+
+test "pairs are read as lib/pq reads them" {
+    provide { std.sys.Host } {
+        for (address, expected) in [
+            ("dbname=hello user=goodbye", "dbname=[hello] user=[goodbye]"),
+            ("dbname=hello user=goodbye  ", "dbname=[hello] user=[goodbye]"),
+            ("dbname = hello user=goodbye", "dbname=[hello] user=[goodbye]"),
+            ("dbname=hello user =goodbye", "dbname=[hello] user=[goodbye]"),
+            ("dbname=hello user= goodbye", "dbname=[hello] user=[goodbye]"),
+            ("host=localhost password='correct horse battery staple'", "host=[localhost] password=[correct horse battery staple]"),
+            ("dbname=データベース password=パスワード", "dbname=[データベース] password=[パスワード]"),
+            ("dbname=hello user=''", "dbname=[hello] user=[]"),
+            ("user='' dbname=hello", "dbname=[hello] user=[]"),
+            ("dbname=hello user=   ", "dbname=[hello] user=[]"),
+            ("user= password=foo", "user=[password=foo]"),
+            (r"user=a\ \'\\b", r"user=[a '\b]"),
+            (r"user='a \'b'", "user=[a 'b]"),
+            ("user=one user=two", "user=[two]"),
+            ("dbname=two database=one", "dbname=[one]"),
+            ("user=u search_path=abc", "search_path=[abc] user=[u]"),
+            ("", ""),
+        ] { assert options(address) == expected }
+    }
+}
+
+test "pairs that lib/pq refuses are refused without a word of them" {
+    provide { std.sys.Host } {
+        for address in [
+            r"user=secret\", r"user='secret\", "postgre://secret@internet", "dbname secret=goodbye", "user=foo secret", "user=foo secret   ", "dbname=hello user='secret",
+            "sslmode=secret", "connect_timeout=secret", "port=secret", "port=65536", "port=+1", "hostaddr=secret", "sslinline=secret", "client_encoding=secret", "datestyle=secret",
+            "postgres://ada:secret%zz@localhost", "postgres://ada:secret@local host", "postgres://localhost:secret", "postgres://localhost/?a=secret%ff",
+        ] {
+            let answer = options(address)
+            assert answer.starts_with("refused: ")
+            assert !answer.contains("secret")
+        }
+    }
+}
+
+test "URLs are read as lib/pq reads them" {
+    provide { std.sys.Host } {
+        for (address, expected) in [
+            ("postgres://", ""),
+            ("postgres://hostname.remote", "host=[hostname.remote]"),
+            ("postgres://[::1]:1234", "host=[::1] port=[1234]"),
+            ("postgres://username:top%20secret@hostname.remote:1234/database", "dbname=[database] host=[hostname.remote] password=[top secret] port=[1234] user=[username]"),
+            ("postgres://localhost/a%2Fb", "dbname=[a/b] host=[localhost]"),
+            ("postgresql://u:pw@example.com:1/db?opt=val&sslmode=require", "dbname=[db] host=[example.com] opt=[val] password=[pw] port=[1] sslmode=[require] user=[u]"),
+            ("postgres://u:%27%5C+%25@example.com/?a=b+c%2B", r"a=[b c+] host=[example.com] password=['\+%] user=[u]"),
+            ("postgres://localhost/one?dbname=two&dbname=zero", "dbname=[two] host=[localhost]"),
+            ("postgres://localhost/?a;b=c&bad=%zz&good=x", "good=[x] host=[localhost]"),
+        ] { assert options(address) == expected }
+    }
+}
+
+test "the variables of PostgreSQL fill in what the address leaves out" {
+    provide { std.sys.Host } {
+        let variables: Vec<(str, str)> = [("PGUSER", "u"), ("PGPORT", "1"), ("PGHOST", "example.com"), ("HOME", "/"), ("PGUNKNOWN", "x")]
+        assert options_with("", variables) == "host=[example.com] port=[1] user=[u]"
+        assert options_with("port=2 user=''", variables) == "host=[example.com] port=[2] user=[]"
+        assert options_with("port=2", [("PGPORT", "secret")]) == "refused: wrong value for PGPORT"
+        // These two only have to be right if they count.
+        assert options_with("client_encoding=UTF8 datestyle='ISO, MDY'", [("PGCLIENTENCODING", "latin1"), ("PGDATESTYLE", "German")]) == "client_encoding=[UTF8] datestyle=[ISO, MDY]"
+        assert options_with("", [("PGCLIENTENCODING", "latin1")]) == "refused: wrong value for client_encoding"
+        assert options_with("", [("PGDATESTYLE", "German")]) == "refused: wrong value for datestyle"
+        assert options_with("", [("PGREALM", "secret")]) == "refused: the environment variable PGREALM is not supported"
+    }
+}
+
+test "damaged addresses never crash the program" {
+    provide { std.sys.Host } {
+        for (address, sign) in [("postgres://ada:se%63ret@[::1]:5432/db?a=b&c=d", "%"), (r"user=ada password='a \'b' dbname = x", "'"), (r"user=ada password='a \'b' dbname = x", "\\")] {
+            for at in 0..address.len() {
+                for answer in [options(address[0..at].clone()), options("${address[0..at]}$sign${address[at..address.len()]}")] {
+                    assert !answer.starts_with("refused: ") || !answer.contains("ada")
+                }
+            }
+        }
+    }
+}
+
+test "the settings of a service win over the address" {
+    let file = r"# comment
+dbname=before
+
+[ other ]
+dbname = wrong
+[ mine ]
+  dbname = right
+# password=comment
+password = a = b
+port=1
+[mine]
+dbname=later
+[broken]
+secret
+[unknown]
+search_path=secret
+[wrong]
+port=secret
+"
+    provide { std.sys.MemFs } {
+        let variables: Vec<(str, str)> = [("HOME", "/home"), ("PGSERVICE", "mine")]
+        assert options_with("user=u port=2", variables) == "refused: cannot read the service file: No such file or directory"
+        let made = try std.sys.Fs.make_dir_all("/home")
+        assert made is .Ok(_)
+        let written = try std.sys.Fs.write("/home/.pg_service.conf", std.bytes.of_str(file))
+        assert written is .Ok(_)
+        assert options_with("user=u port=2", variables) == "dbname=[right] password=[a = b] port=[1] service=[mine] user=[u]"
+        assert options_with("user=u service=''", variables) == "service=[] user=[u]"
+        for (service, expected) in [
+            ("none", "refused: the service file does not have the service"),
+            ("broken", "refused: the service file has a line that is no setting"),
+            ("unknown", "refused: the service file has an unknown setting"),
+            ("wrong", "refused: wrong value for port in the service file"),
+        ] { assert options_with("service=$service", variables) == expected }
+        assert options_with("", [("PGSERVICEFILE", "/home/.pg_service.conf"), ("PGSERVICE", "other")]) == "dbname=[wrong] service=[other]"
+    }
+}
