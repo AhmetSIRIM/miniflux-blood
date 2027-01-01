@@ -1,6 +1,6 @@
 # Blood build output
 .blood/
-/miniflux-blood
+/build/
 
 # macOS
 .DS_Store

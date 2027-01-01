@@ -1,0 +1,15 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.feed
+
+/// Returns a language tag in the form of the HTML attribute `lang`, or an empty text for what cannot be one.
+pub fn language_tag(declared: str) -> str {
+    let tag = std.text.ascii_lower_str(miniflux_blood.text.trim(declared)).replace("_", "-")
+    if tag.len() > 50 { return "" }
+    for byte in std.bytes.of_str(tag) {
+        if !std.text.is_ascii_alnum(byte) && byte != '-' { return "" }
+    }
+    tag
+}

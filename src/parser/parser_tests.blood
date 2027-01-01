@@ -1,0 +1,60 @@
+namespace miniflux_blood.parser
+
+test "samples give what Miniflux reads from them" {
+    provide { std.sys.Host } {
+        let now = miniflux_blood.date.Moment { seconds: 1_136_214_245 }
+        let count: u64 = 0
+        for file in std.sys.Fs.list("testdata/feeds")? {
+            if !file.name.ends_with(".xml") { continue }
+            let name = file.name[0..file.name.len() - 4].clone()
+            count += 1
+            let setting = miniflux_blood.feed.Setting { address: "http://127.0.0.1:18080/feeds/$name.xml", now, zones: miniflux_blood.date.Zones.load()? }
+            let actual = parse(std.sys.Fs.read("testdata/feeds/$name.xml")?, setting)?
+            // The stored results say "now" where the feed has no date.
+            let stored = std.sys.Fs.read_text("testdata/feeds/$name.json")?.replace("\"now\"", "\"${now.text()}\"")
+            let expected: miniflux_blood.feed.Feed = std.json.decode(stored)?
+            assert actual == expected
+        }
+        assert count > 0
+    }
+}
+
+test "the format is the first known element among the first tokens" {
+    assert format_of(b"<rss/>") == .Rss
+    assert format_of(b"<html><!-- x --><feed/></html>") == .Atom
+    assert format_of(b"<r:RDF xmlns:r='x'/>") == .Rdf
+    assert format_of(b"<html/>") == .Unknown
+    assert format_of(b"<RSS/>") == .Unknown
+    assert format_of(b"") == .Unknown
+}
+
+test "a brace at the start makes a feed JSON" {
+    assert format_of(b" \n\t{\"items\": []}") == .Json
+    assert format_of(b"\xef\xbb\xbf{}") == .Json
+    assert format_of(b"<rss>{</rss>") == .Rss
+}
+
+test "the search for the format ends after fifty tokens" {
+    let text = "<a>"
+    for _ in 0..48 { text = "$text<b>" }
+    assert format_of(std.bytes.of_str("$text<rss>")) == .Rss
+    assert format_of(std.bytes.of_str("$text<b><rss>")) == .Unknown
+}
+
+test "damaged feeds are read or refused, and never crash the program" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Host } {
+        let now = miniflux_blood.date.Moment { seconds: 1_136_214_245 }
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now, zones: miniflux_blood.date.Zones.load()? }
+        let samples = ["blog", "latin1", "pictures", "podcast", "sloppy"]
+        let data = std.sys.Fs.read("testdata/feeds/${samples[t.pick(samples.len())]}.xml")?
+        for _ in 0..1 + t.pick(6) {
+            let at = t.pick(data.len())
+            if t.pick(8) == 0 { data.truncate(at + 1) } else { data[at] = t.pick(256).to_u8() }
+        }
+        match try miniflux_blood.rss.parse(data.clone(), setting) {
+            .Ok(feed) => { for entry in feed.entries { assert entry.hash.len() == 64 && entry.title != "" } },
+            .Err(e) => assert e.message != "",
+        }
+        let _ = format_of(data)
+    }
+}

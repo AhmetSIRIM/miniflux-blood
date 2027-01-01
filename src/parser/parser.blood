@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Finds out which format a feed has, and reads it.
+namespace miniflux_blood.parser
+
+@derive(Copy, Eq, Show)
+pub enum Format { Atom, Json, Rdf, Rss, Unknown }
+
+/// The feed has a format that is not read yet, or none that is known.
+@derive(Copy, Eq, Show)
+pub struct Unsupported { pub format: Format }
+
+pub fn parse(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed
+    fails { Unsupported, miniflux_blood.xml.Error }
+{
+    let format = format_of(data)
+    if format != .Rss { fail Unsupported { format } }
+    miniflux_blood.rss.parse(move data, setting)?
+}
+
+/// Tells the format from the first tokens. What makes an element a feed is its name, wherever it is among them.
+pub fn format_of(data: [u8]) -> Format {
+    if is_json(data) { return .Json }
+    let d = miniflux_blood.xml.Decoder.new(data.to_vec())
+    for _ in 0..50 {
+        let token = d.next() catch { miniflux_blood.xml.Error { .. } => return .Unknown }
+        match token {
+            .Some(.Start { name, .. }) => match name.local {
+                "rss" => return .Rss,
+                "feed" => return .Atom,
+                "RDF" => return .Rdf,
+                _ => {},
+            },
+            .Some(_) => {},
+            .None => return .Unknown,
+        }
+    }
+    .Unknown
+}
+
+priv fn is_json(data: [u8]) -> bool {
+    let start: u64 = if std.bytes.starts_with(data, [0xefu8, 0xbb, 0xbf]) { 3 } else { 0 }
+    for byte in data[start..data.len()] {
+        // Go looks at single bytes, so these two stand for spaces although they are only parts of characters.
+        let is_space = byte == ' ' || (byte >= 9 && byte <= 13) || byte == 0x85 || byte == 0xa0
+        if !is_space { return byte == '{' }
+    }
+    false
+}

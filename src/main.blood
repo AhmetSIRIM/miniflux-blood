@@ -1,0 +1,62 @@
+/// Fetches a feed and writes it as JSON.
+namespace miniflux_blood
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: miniflux_blood <address of a feed>")
+            return 2
+        }
+        // Like Miniflux, this refuses addresses in private networks unless it is told otherwise.
+        let setting = std.sys.Env.var("FETCHER_ALLOW_PRIVATE_NETWORKS") ?? ""
+        let .Some(allow_private_ips) = yes_or_no(setting) else {
+            std.sys.Stdio.eprintln("FETCHER_ALLOW_PRIVATE_NETWORKS is neither yes nor no: $setting")
+            return 1
+        }
+        provide {
+            std.tasks.PoolTasks, http.DnsLookup, miniflux_blood.fetch.PublicLookup(allow_private_ips), tls.awslc.Sys, tls.awslc.Live,
+            http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips, max_idle_per_host: 0 }),
+        } {
+            match try json_of(args[0]) {
+                .Ok(json) => {
+                    std.sys.Stdio.write_out("$json\n")?
+                    0
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln(e.message)
+                    1
+                },
+            }
+        }
+    }
+}
+
+struct Failure { message: str }
+
+fn json_of(address: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let zones = miniflux_blood.date.Zones.load() catch {
+        time.TzError { kind, .. } => fail Failure { message: "cannot read the time zones: $kind" },
+        std.sys.IoError { .. } => fail Failure { message: "cannot find the time zones of the system" },
+    }
+    let document = match try miniflux_blood.fetch.fetch(address) {
+        .Ok(document) => document,
+        .Err(e) => fail Failure { message: e.describe() },
+    }
+    let now = miniflux_blood.date.Moment { seconds: std.time.wall_ns().div_floor(1_000_000_000) }
+    let setting = miniflux_blood.feed.Setting { address: document.address.clone(), now, zones }
+    let feed = miniflux_blood.parser.parse(document.content.clone(), setting) catch {
+        miniflux_blood.parser.Unsupported { format } => fail Failure { message: "cannot read a feed in this format: $format" },
+        miniflux_blood.xml.Error { message, line } => fail Failure { message: "line $line: $message" },
+    }
+    std.json.encode(feed)
+}
+
+/// Reads a setting that is on or off, with the words that Miniflux knows.
+fn yes_or_no(value: str) -> Option<bool> {
+    match miniflux_blood.text.lower(miniflux_blood.text.trim(value)) {
+        "1" | "yes" | "true" | "on" => .Some(true),
+        "" | "0" | "no" | "false" | "off" => .Some(false),
+        _ => .None,
+    }
+}

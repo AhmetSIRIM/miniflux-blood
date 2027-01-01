@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Gets documents from other servers, in the way that Go and Miniflux do.
+namespace miniflux_blood.fetch
+
+pub struct Document {
+    /// The address that the document came from in the end, after all redirects.
+    pub address: str,
+    pub content: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The server answered with an error.
+    Status { status: u16 },
+    /// The server answered with nothing.
+    Empty,
+    /// There is no answer that can be used: the address is malformed, the server is out of reach, or what it sent is
+    /// broken or too large.
+    NoAnswer { reason: str },
+}
+
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .Status { status } => "the server answered with status $status",
+        .Empty => "the server sent nothing",
+        .NoAnswer { reason } => reason.clone(),
+    }
+}
+
+/// The most bytes that a document can have after it is unpacked.
+pub const MAX_BYTES: u64 = 15 * 1024 * 1024
+
+/// The most bytes to read from the network. A document that does not get smaller by packing gets a little larger.
+priv const MAX_PACKED_BYTES: u64 = MAX_BYTES + 64 * 1024
+
+priv const CHUNK_BYTES: u64 = 64 * 1024
+
+/// The time for one document with all its redirects.
+priv const TOTAL_MS: u64 = 20_000
+
+/// How many requests one document can take.
+priv const MAX_REQUESTS: u64 = 10
+
+priv const ACCEPT: str = "application/xml,application/atom+xml,application/rss+xml,application/rdf+xml,application/feed+json,text/html,*/*;q=0.9"
+
+priv const USER_AGENT: str = "Mozilla/5.0 (compatible; miniflux-blood; +https://github.com/AhmetSIRIM/miniflux-blood)"
+
+pub fn fetch(address: str) -> Document needs { http.Client, std.sys.Clock } fails { Error } {
+    let end_ns = std.sys.Clock.now() + TOTAL_MS * 1_000_000
+    let url = parsed(address)?
+    let referrer = ""
+    for _ in 0..MAX_REQUESTS {
+        let request = request_for(url, referrer, remaining_ms(end_ns)?)?
+        let response = match try http.Client.open(request) {
+            .Ok(response) => response,
+            .Err(e) => fail Error.NoAnswer { reason: description(e) },
+        }
+        let (status, headers, body) = http.OpenedResponse.into_parts(move response)
+        let target = if http.is_redirect(status) { first_value(headers, "Location") } else { "" }
+        if target == "" {
+            if status >= 400 { http.Client.close_body_quiet(move body); fail Error.Status { status } }
+            let content = unpacked(read_all(move body)?, first_value(headers, "Content-Encoding"))?
+            if content.len() == 0 { fail Error.Empty }
+            return Document { address: url.text(), content }
+        }
+        // A redirect from HTTPS to HTTP is followed, as in Miniflux. What a redirect has as its content does not matter, so it is not read.
+        http.Client.close_body_quiet(move body)
+        let next = url.resolve(parsed(target)?)
+        referrer = if url.scheme == "https" && next.scheme == "http" { "" } else {
+            url.referrer_text() catch { miniflux_blood.url.Malformed { reason } => fail Error.NoAnswer { reason: "invalid address: $reason" } }
+        }
+        url = next
+    }
+    fail Error.NoAnswer { reason: "stopped after $MAX_REQUESTS redirects" }
+}
+
+priv fn parsed(address: str) -> miniflux_blood.url.Url fails { Error } {
+    miniflux_blood.url.Url.parse(address) catch {
+        miniflux_blood.url.Malformed { reason } => fail Error.NoAnswer { reason: "invalid address: $reason" },
+    }
+}
+
+priv fn remaining_ms(end_ns: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= end_ns { fail Error.NoAnswer { reason: "no whole answer within $TOTAL_MS milliseconds" } }
+    (end_ns - now) / 1_000_000 + 1
+}
+
+priv fn request_for(url: miniflux_blood.url.Url, referrer: str, remaining: u64) -> http.ClientRequest fails { Error } {
+    let address = url.request_text() catch {
+        miniflux_blood.url.Malformed { reason } => fail Error.NoAnswer { reason: "invalid address: $reason" },
+    }
+    let request = http.ClientRequest.get(address)
+    let headers: Vec<(str, str)> = [("Accept", ACCEPT), ("User-Agent", USER_AGENT), ("Accept-Encoding", "br,gzip")]
+    if referrer != "" { headers.push(("Referer", referrer.clone())) }
+    if url.credentials() is .Some(credentials) {
+        let value = "Basic "
+        std.enc.push_base64(mut value, credentials, credentials.len(), .Standard)
+        headers.push(("Authorization", value))
+    }
+    for (name, value) in headers {
+        request.headers.set(name, value) catch { e => fail Error.NoAnswer { reason: "$name: $e" } }
+    }
+    request.timeout = http.ClientTimeout {
+        connect_ms: remaining, headers_ms: remaining, total_ms: remaining, idle_ms: remaining,
+    }
+    request.max_response_bytes = MAX_PACKED_BYTES
+    request
+}
+
+/// Returns the first header of that name, or an empty text. Bytes that are no UTF-8 are escaped, because a text
+/// cannot hold them.
+priv fn first_value(headers: http.ClientHeaders, name: str) -> str {
+    for header in headers.entries() {
+        if !std.text.eq_ignore_ascii_case(header.name, name) { continue }
+        if std.bytes.is_valid_utf8(header.value) { return std.text.from_utf8_lossy(header.value) }
+        let out = ""
+        for byte in header.value { if byte < 0x80 { out.push_byte(byte) } else { std.url.encode_component_bytes(mut out, [byte]) } }
+        return out
+    }
+    ""
+}
+
+priv fn read_all(move body: http.BodyHandle) -> Vec<u8> needs { http.Client } fails { Error } {
+    let out: Vec<u8> = []
+    let failure = ""
+    while failure == "" {
+        match try http.Client.read_body(mut body, CHUNK_BYTES) {
+            .Ok(chunk) => {
+                out.append_copy(chunk.data)
+                if out.len() > MAX_PACKED_BYTES { failure = "the server sent more than $MAX_PACKED_BYTES bytes" }
+                if chunk.done { break }
+            },
+            .Err(e) => { failure = description(e) },
+        }
+    }
+    http.Client.close_body_quiet(move body)
+    if failure != "" { fail Error.NoAnswer { reason: failure } }
+    out
+}
+
+/// Returns the document without its compression. Like Miniflux, this knows two kinds by their exact names.
+priv fn unpacked(move data: Vec<u8>, encoding: str) -> Vec<u8> fails { Error } {
+    let name = miniflux_blood.text.lower(encoding)
+    if name == "gzip" {
+        return std.compress.gzip.decompress(data, MAX_BYTES) catch {
+            std.compress.gzip.Error.OutputTooLarge => fail Error.NoAnswer { reason: too_large() },
+            e => fail Error.NoAnswer { reason: "cannot unpack the document: $e" },
+        }
+    }
+    if name == "br" {
+        return brotli.decompress(data, MAX_BYTES) catch {
+            brotli.Error.OutputTooLarge => fail Error.NoAnswer { reason: too_large() },
+            e => fail Error.NoAnswer { reason: "cannot unpack the document: $e" },
+        }
+    }
+    if data.len() > MAX_BYTES { fail Error.NoAnswer { reason: too_large() } }
+    data
+}
+
+priv fn too_large() -> str { "the document has more than $MAX_BYTES bytes" }
+
+priv fn description(e: http.ClientError) -> str {
+    match e {
+        // Blood does not tell why a server ends the handshake.
+        .Request { kind: .Tls { kind: .Handshake, .. }, .. } => "${e.describe()} (this program needs TLS 1.3, and the server may only speak an older version)",
+        _ => e.describe(),
+    }
+}

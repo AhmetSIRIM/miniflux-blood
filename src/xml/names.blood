@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.xml
+
+priv fn in_ranges(scalar: u32, ranges: [(u32, u32)]) -> bool {
+    let low: u64 = 0
+    let high: u64 = ranges.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let (first, last) = ranges[middle]
+        if scalar < first { high = middle } else if scalar > last { low = middle + 1 } else { return true }
+    }
+    false
+}
+
+priv fn is_blank(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' }
+
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn is_letter(byte: u8) -> bool { (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') }
+
+/// Whether a name goes on with `byte`. Whether the characters outside of ASCII fit is only known at its end.
+priv fn is_name_byte(byte: u8) -> bool {
+    byte >= 128 || is_letter(byte) || is_digit(byte) || byte == '_' || byte == ':' || byte == '.' || byte == '-'
+}
+
+priv fn is_name(text: str) -> bool {
+    let first = true
+    for char in text.chars() {
+        let scalar: u32 = char
+        let starts = if scalar < 128 {
+            is_letter(scalar.to_u8()) || scalar == 95 || scalar == 58
+        } else { in_ranges(scalar, NAME_START) }
+        let follows = if scalar < 128 { true } else { in_ranges(scalar, NAME_REST) }
+        if !starts && (first || !follows) { return false }
+        first = false
+    }
+    !first
+}
+
+/// The text of `&name;`, or `.None` if XML and HTML 4 do not have it.
+priv fn entity(name: str) -> Option<str> {
+    // The last two have other characters in HTML 5, which is what the HTML package knows.
+    match name {
+        "apos" => return .Some("'"),
+        "lang" => return .Some("\u{2329}"),
+        "rang" => return .Some("\u{232a}"),
+        _ => {},
+    }
+    let low: u64 = 0
+    let high: u64 = HTML_ENTITIES.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        match name.cmp(HTML_ENTITIES[middle]) {
+            .Less => { high = middle },
+            .Greater => { low = middle + 1 },
+            .Equal => return .Some(html.decode_entities("&$name;")),
+        }
+    }
+    .None
+}

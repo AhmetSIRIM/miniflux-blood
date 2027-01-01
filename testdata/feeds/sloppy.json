@@ -1,0 +1,37 @@
+{
+  "description": "",
+  "entries": [
+    {
+      "author": "someone@sloppy.example",
+      "comments_url": "",
+      "content": "",
+      "enclosures": [],
+      "hash": "5c58ea0a95234326866821e4c1a67bad39fb388a8fa6280eb606c712af6e27a9",
+      "language": "",
+      "published_at": "2006-01-02T15:04:00Z",
+      "reading_time": 0,
+      "tags": [],
+      "title": "A & B   © &unknown;",
+      "url": "https://sloppy.example/a b"
+    },
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "",
+      "enclosures": [],
+      "hash": "07bbde9b4ee9e6b4f2a8cf2ae6b6332738073591998ee0c32dd710356b9c5cfe",
+      "language": "",
+      "published_at": "now",
+      "reading_time": 0,
+      "tags": [],
+      "title": "https://sloppy.example",
+      "url": "https://sloppy.example"
+    }
+  ],
+  "feed_url": "http://127.0.0.1:18080/feeds/sloppy.xml",
+  "icon_url": "",
+  "language": "",
+  "site_url": "https://sloppy.example",
+  "title": "Missing version & loose ends",
+  "ttl_minutes": 0
+}

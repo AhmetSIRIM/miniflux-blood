@@ -1,0 +1,33 @@
+<?xml version="1.0"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Pictures</title>
+    <link>/gallery</link>
+    <item>
+      <link>https://pictures.example/1</link>
+      <dc:title>Harbour</dc:title>
+      <dc:date>2006-01-02T15:04:05.25+02:00</dc:date>
+      <dc:language>tr-TR</dc:language>
+      <media:group>
+        <media:content url="/1-large.jpg" type="image/jpeg" fileSize="5000"/>
+        <media:content url="/1.mp4" medium="video" fileSize="many"/>
+        <media:thumbnail url="/1-small.jpg"/>
+        <media:description type="plain">Boats &amp; gulls
+At noon</media:description>
+      </media:group>
+      <media:category label="Sea">sea</media:category>
+    </item>
+    <item>
+      <link>https://pictures.example/2</link>
+      <guid>same</guid>
+      <pubDate>1136214245</pubDate>
+      <media:thumbnail url="https://pictures.example/2.png"/>
+      <media:peerLink href="https://pictures.example/2.torrent" type="application/x-bittorrent"/>
+    </item>
+    <item>
+      <link>https://pictures.example/3</link>
+      <guid>same</guid>
+      <pubDate>not a date</pubDate>
+    </item>
+  </channel>
+</rss>

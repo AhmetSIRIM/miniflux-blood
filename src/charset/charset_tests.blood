@@ -1,0 +1,16 @@
+namespace miniflux_blood.charset
+
+test "labels of UTF-8 and spaces around a label count" {
+    for label in ["utf8", " UTF-8 ", "unicode-1-1-utf-8"] { assert to_utf8(label, b"caf\xe9")? == std.bytes.of_str("caf\u{fffd}") }
+    for label in ["\u{a0}latin1", "\u{130}SO-8859-1"] { assert to_utf8(label, b"caf\xe9")? == std.bytes.of_str("café") }
+}
+
+test "UTF-16 can start with any space" {
+    assert from_utf16(b"\xff\xfe\xa0\x00<\x00a\x00>\x00") == Option.Some(std.bytes.of_str("\u{a0}<a>"))
+}
+
+test "two second halves in a row are one mistake, and a pair before them stays" {
+    assert from_utf16(b"<\x00a\x00\x00\xdc\x00\xdc") == Option.Some(std.bytes.of_str("<a\u{fffd}"))
+    assert from_utf16(b"<\x00a\x00\x00\xdc\x00\xdc\x00\xdc") == Option.Some(std.bytes.of_str("<a\u{fffd}\u{fffd}"))
+    assert from_utf16(b"<\x00a\x00\x00\xd8\x00\xdc\x00\xdc") == Option.Some(std.bytes.of_str("<a\u{10000}\u{fffd}"))
+}

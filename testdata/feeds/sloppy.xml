@@ -1,0 +1,16 @@
+
+<rss>
+<channel>
+<title>Missing version & loose ends</title>
+<link>https://sloppy.example</link>
+<item>
+<title>A & B &nbsp; &copy; &unknown;</title>
+<link> https://sloppy.example/a b </link>
+<description><p>Bare <b>markup</b></p></description>
+<author>someone@sloppy.example</author>
+<pubDate>02 Jan 06 15:04 MST</pubDate>
+</item>
+<ITEM><title>Wrong case</title></ITEM>
+<item></item>
+</channel>
+</rss>

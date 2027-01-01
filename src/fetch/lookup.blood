@@ -1,0 +1,28 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.fetch
+
+/// Refuses the addresses that Miniflux counts as private and the HTTP client of Blood does not. The client asks for the
+/// address of every server here, also if it is written as a number, and then connects to nothing else.
+pub layer PublicLookup(allow_private_ips: bool): http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let found = http.HostLookup.resolve(host)?
+        if allow_private_ips { return found }
+        for address in found {
+            if is_reserved(address) { fail http.FetchError.PrivateAddress { host: host.clone(), addr: address.clone() } }
+        }
+        found
+    }
+}
+
+priv fn is_reserved(address: str) -> bool {
+    match http.parse_ip(address) {
+        // 168.63.129.16, which leads to the host of a virtual machine in Azure.
+        .Some(.V4 { addr }) => addr == 0xa83f_8110,
+        // 3fff::/20 for documentation and 5f00::/16 for segment routing.
+        .Some(.V6 { hi, .. }) => hi >> 44 == 0x3fff0 || hi >> 48 == 0x5f00,
+        .None => false,
+    }
+}

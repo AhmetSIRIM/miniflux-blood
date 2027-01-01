@@ -1,0 +1,275 @@
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Dates in the form that a layout of Go describes.
+namespace miniflux_blood.date
+
+/// A part of a layout that stands for a value. `fixed` ones have two digits, and others have one or two.
+@derive(Copy, Eq)
+priv enum Element {
+    Weekday, LongWeekday, Month, LongMonth,
+    NumberMonth { fixed: bool },
+    /// "_2", a day that can have a space in front.
+    PaddedDay,
+    Day { fixed: bool },
+    ShortYear, Year, Hour,
+    Hour12 { fixed: bool },
+    Minute { fixed: bool },
+    Second { fixed: bool },
+    /// A point or comma and one digit.
+    Fraction,
+    UpperHalfDay, LowerHalfDay,
+    /// "MST"
+    Zone,
+    /// "-0700"
+    Offset,
+    /// "-07:00"
+    ColonOffset,
+    /// "Z07:00", which also matches a "Z".
+    IsoOffset,
+    /// "-07"
+    HourOffset,
+    /// "-07:00:00"
+    SecondOffset,
+}
+
+priv const ELEMENTS: [(str, Element); 27] = [
+    ("January", .LongMonth), ("Jan", .Month), ("Monday", .LongWeekday), ("Mon", .Weekday), ("MST", .Zone),
+    ("01", .NumberMonth { fixed: true }), ("02", .Day { fixed: true }), ("03", .Hour12 { fixed: true }),
+    ("04", .Minute { fixed: true }), ("05", .Second { fixed: true }), ("06", .ShortYear), ("15", .Hour),
+    ("1", .NumberMonth { fixed: false }), ("2006", .Year), ("2", .Day { fixed: false }), ("_2", .PaddedDay),
+    ("3", .Hour12 { fixed: false }), ("4", .Minute { fixed: false }), ("5", .Second { fixed: false }),
+    ("PM", .UpperHalfDay), ("pm", .LowerHalfDay), ("-07:00:00", .SecondOffset), ("-0700", .Offset),
+    ("-07:00", .ColonOffset), ("-07", .HourOffset), ("Z07:00", .IsoOffset), (".0", .Fraction),
+]
+
+/// Finds the next element of a layout. Returns where it starts and ends.
+priv fn next_element(layout: str, from: u64) -> Option<(u64, Element, u64)> {
+    for at in from..layout.len() {
+        for (text, element) in ELEMENTS {
+            let end = at + text.len()
+            // ".01" is a point and a month.
+            let is_number = element == .Fraction && end < layout.len() && is_digit(layout.byte(end))
+            if has_at(layout, at, text) && !is_number { return .Some((at, element, end)) }
+        }
+    }
+    .None
+}
+
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn has_at(text: str, at: u64, part: str) -> bool {
+    if at + part.len() > text.len() { return false }
+    for i in 0..part.len() { if text.byte(at + i) != part.byte(i) { return false } }
+    true
+}
+
+/// What a date says, before it is known whether such a day exists.
+priv struct Fields {
+    year: i64 = 0,
+    month: u64 = 1,
+    day: u64 = 1,
+    hour: u64 = 0,
+    minute: u64 = 0,
+    second: u64 = 0,
+    nanos: u32 = 0,
+    /// Whether the hour is before or after noon, if the date says it.
+    is_pm: Option<bool> = .None,
+    /// Seconds to the east of UTC.
+    offset: Option<i64> = .None,
+    /// Whether the date says "UTC" or "Z". That counts more than an offset.
+    is_utc: bool = false,
+    zone: str = "",
+}
+
+/// Where reading has come to in a date. Every read moves on, or returns `.None` if the date does not fit.
+priv struct Cursor { value: str, at: u64 }
+
+priv fn Cursor.byte(c: Cursor, offset: u64) -> u8 {
+    if c.at + offset < c.value.len() { c.value.byte(c.at + offset) } else { 0 }
+}
+
+priv fn Cursor.skip_spaces(mut c: Cursor) { while c.byte(0) == ' ' { c.at += 1 } }
+
+/// Reads the text between two elements. A space in the layout matches any number of them, and the end of the date.
+priv fn Cursor.literal(mut c: Cursor, text: str) -> Option<()> {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ' ' {
+            if c.at < c.value.len() && c.byte(0) != ' ' { return .None }
+            while i < text.len() && text.byte(i) == ' ' { i += 1 }
+            c.skip_spaces()
+            continue
+        }
+        if c.at >= c.value.len() || c.byte(0) != text.byte(i) { return .None }
+        c.at += 1
+        i += 1
+    }
+    .Some(())
+}
+
+priv fn Cursor.number(mut c: Cursor, fixed: bool, least: u64, most: u64) -> Option<u64> {
+    if !is_digit(c.byte(0)) { return .None }
+    let number = (c.byte(0) - '0').to_u64()
+    if is_digit(c.byte(1)) {
+        number = number * 10 + (c.byte(1) - '0').to_u64()
+        c.at += 1
+    } else if fixed { return .None }
+    c.at += 1
+    if number < least || number > most { .None } else { .Some(number) }
+}
+
+/// Reads one of the names and returns its position in the list. `length` cuts the names.
+priv fn Cursor.name(mut c: Cursor, names: [str], length: Option<u64>) -> Option<u64> {
+    for i in 0..names.len() {
+        let size = length ?? names[i].len()
+        let fits = true
+        for at in 0..size { if std.text.ascii_lower(c.byte(at)) != std.text.ascii_lower(names[i].byte(at)) { fits = false } }
+        if fits { c.at += size; return .Some(i) }
+    }
+    .None
+}
+
+/// Returns the number in the `size` bytes that start `from` bytes ahead. Go allows a sign in front of it, and takes a sign
+/// alone for 0.
+priv fn Cursor.signed(c: Cursor, from: u64, size: u64) -> Option<i64> {
+    let has_sign = c.byte(from) == '-' || c.byte(from) == '+'
+    let number: i64 = 0
+    let first: u64 = if has_sign { 1 } else { 0 }
+    for i in first..size {
+        if !is_digit(c.byte(from + i)) { return .None }
+        number = number * 10 + (c.byte(from + i) - '0').to_i64()
+    }
+    .Some(if c.byte(from) == '-' { -number } else { number })
+}
+
+/// Reads a point or comma and `digits` digits. Everything after the ninth digit has no effect.
+priv fn Cursor.fraction(mut c: Cursor, digits: u64) -> Option<u32> {
+    if c.byte(0) != '.' && c.byte(0) != ',' { return .None }
+    let nanos = c.signed(1, std.num.min(digits, 9))?
+    if nanos < 0 { return .None }
+    for _ in std.num.min(digits, 9)..9 { nanos *= 10 }
+    c.at += digits + 1
+    .Some(nanos.to_u32())
+}
+
+/// Reads a sign and the groups of two digits for hours, minutes and seconds.
+priv fn Cursor.offset(mut c: Cursor, groups: u64, has_colons: bool) -> Option<i64> {
+    let is_west = c.byte(0) == '-'
+    if !is_west && c.byte(0) != '+' { return .None }
+    c.at += 1
+    let seconds: i64 = 0
+    for group in 0..3u64 {
+        seconds *= 60
+        if group >= groups { continue }
+        if group > 0 && has_colons {
+            if c.byte(0) != ':' { return .None }
+            c.at += 1
+        }
+        seconds += c.number(true, 0, if group == 0 { 24 } else { 60 })?.to_i64()
+    }
+    .Some(if is_west { -seconds } else { seconds })
+}
+
+/// The size of the name of a time zone, as Go guesses it from the letters.
+priv fn Cursor.zone_size(c: Cursor) -> Option<u64> {
+    if c.at + 3 > c.value.len() { return .None }
+    if has_at(c.value, c.at, "ChST") || has_at(c.value, c.at, "MeST") { return .Some(4) }
+    if has_at(c.value, c.at, "GMT") { return .Some(3 + c.short_offset_size(3)) }
+    if c.byte(0) == '+' || c.byte(0) == '-' {
+        let size = c.short_offset_size(0)
+        return if size > 0 { .Some(size) } else { .None }
+    }
+    let letters: u64 = 0
+    while letters < 6 && c.byte(letters) >= 'A' && c.byte(letters) <= 'Z' { letters += 1 }
+    let fits = match letters {
+        3 => true,
+        4 => c.byte(3) == 'T' || has_at(c.value, c.at, "WITA"),
+        5 => c.byte(4) == 'T',
+        _ => false,
+    }
+    if fits { .Some(letters) } else { .None }
+}
+
+/// The size of an offset in hours, like "+3", or 0 if there is none.
+priv fn Cursor.short_offset_size(c: Cursor, start: u64) -> u64 {
+    if c.byte(start) != '+' && c.byte(start) != '-' { return 0 }
+    let hours: u64 = 0
+    let size: u64 = 1
+    while is_digit(c.byte(start + size)) {
+        hours = std.num.min(hours * 10 + (c.byte(start + size) - '0').to_u64(), 24)
+        size += 1
+    }
+    if size == 1 || hours > 23 { 0 } else { size }
+}
+
+/// Reads a date in the form of the layout, or returns `.None` if it has another one.
+priv fn parse_layout(layout: str, value: str) -> Option<Fields> {
+    let fields = Fields {}
+    let c = Cursor { value: value.clone(), at: 0 }
+    let from: u64 = 0
+    while next_element(layout, from) is .Some((start, element, end)) {
+        c.literal(layout[from..start])?
+        from = end
+        match element {
+            .Weekday => { let _ = c.name(WEEKDAYS, .Some(3))? },
+            .LongWeekday => { let _ = c.name(WEEKDAYS, .None)? },
+            .Month => { fields.month = c.name(MONTHS, .Some(3))? + 1 },
+            .LongMonth => { fields.month = c.name(MONTHS, .None)? + 1 },
+            .NumberMonth { fixed } => { fields.month = c.number(fixed, 1, 12)? },
+            .PaddedDay => {
+                if c.byte(0) == ' ' { c.at += 1 }
+                fields.day = c.number(false, 0, 99)?
+            },
+            .Day { fixed } => { fields.day = c.number(fixed, 0, 99)? },
+            .ShortYear => {
+                let year = c.signed(0, 2)?
+                c.at += 2
+                fields.year = if year >= 69 { 1900 + year } else { 2000 + year }
+            },
+            .Year => { fields.year = (c.number(true, 0, 99)? * 100 + c.number(true, 0, 99)?).to_i64() },
+            .Hour => { fields.hour = c.number(false, 0, 23)? },
+            .Hour12 { fixed } => { fields.hour = c.number(fixed, 0, 12)? },
+            .Minute { fixed } => { fields.minute = c.number(fixed, 0, 59)? },
+            .Second { fixed } => {
+                fields.second = c.number(fixed, 0, 59)?
+                let has_fraction = (c.byte(0) == '.' || c.byte(0) == ',') && is_digit(c.byte(1))
+                let is_expected = next_element(layout, from) is .Some((_, .Fraction, _))
+                if has_fraction && !is_expected {
+                    let digits: u64 = 1
+                    while is_digit(c.byte(digits + 1)) { digits += 1 }
+                    fields.nanos = c.fraction(digits)?
+                }
+            },
+            .Fraction => { fields.nanos = c.fraction(1)? },
+            .UpperHalfDay => { fields.is_pm = .Some(c.half_day("AM", "PM")?) },
+            .LowerHalfDay => { fields.is_pm = .Some(c.half_day("am", "pm")?) },
+            .Zone => if has_at(c.value, c.at, "UTC") { c.at += 3; fields.is_utc = true } else {
+                let size = c.zone_size()?
+                fields.zone = c.value[c.at..c.at + size].clone()
+                c.at += size
+            },
+            .Offset => { fields.offset = .Some(c.offset(2, false)?) },
+            .ColonOffset => { fields.offset = .Some(c.offset(2, true)?) },
+            .HourOffset => { fields.offset = .Some(c.offset(1, false)?) },
+            .SecondOffset => { fields.offset = .Some(c.offset(3, true)?) },
+            .IsoOffset => if c.byte(0) == 'Z' { c.at += 1; fields.is_utc = true } else { fields.offset = .Some(c.offset(2, true)?) },
+        }
+    }
+    c.literal(layout[from..layout.len()])?
+    if c.at < c.value.len() { .None } else { .Some(fields) }
+}
+
+priv fn Cursor.half_day(mut c: Cursor, before: str, after: str) -> Option<bool> {
+    let is_pm = has_at(c.value, c.at, after)
+    if !is_pm && !has_at(c.value, c.at, before) { return .None }
+    c.at += 2
+    .Some(is_pm)
+}
+
+priv const WEEKDAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+priv const MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+]

@@ -1,0 +1,8 @@
+namespace miniflux_blood
+
+test "a setting is on, off, or a mistake" {
+    assert yes_or_no(" On ") == Option.Some(true)
+    assert yes_or_no("0") == Option.Some(false)
+    assert yes_or_no("") == Option.Some(false)
+    assert yes_or_no("maybe") is .None
+}

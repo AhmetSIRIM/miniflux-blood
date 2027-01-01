@@ -1,0 +1,67 @@
+/// Text as Go handles it: with the spaces and the letters of Unicode, where the functions of `str` only know ASCII.
+namespace miniflux_blood.text
+
+/// Returns the text without the spaces around it.
+pub fn trim(text: str) -> str {
+    let from = first_not_space(text)
+    text[from..last_not_space(text, from)].clone()
+}
+
+pub fn starts_with_space(text: str) -> bool { first_not_space(text) > 0 }
+
+pub fn ends_with_space(text: str) -> bool { last_not_space(text, 0) < text.len() }
+
+/// Returns the pieces of the text between spaces.
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for char in text.chars() {
+        if !std.text.is_whitespace(char) { word.push_char(char) } else if word != "" { out.push(word.clone()); word = "" }
+    }
+    if word != "" { out.push(word) }
+    out
+}
+
+priv fn first_not_space(text: str) -> u64 {
+    let at: u64 = 0
+    for char in text.chars() {
+        if !std.text.is_whitespace(char) { return at }
+        at += std.text.scalar_len(text.byte(at))
+    }
+    at
+}
+
+priv fn last_not_space(text: str, from: u64) -> u64 {
+    let end = text.len()
+    while end > from {
+        let start = std.text.char_start_before(text, end)
+        for char in text[start..end].chars() { if !std.text.is_whitespace(char) { return end } }
+        end = start
+    }
+    end
+}
+
+/// Returns the text in lower case, character by character as Go does it.
+pub fn lower(text: str) -> str {
+    let out = ""
+    for char in text.chars() { if char == '\u{130}' { out.push("i") } else { out.push_char(std.text.lower_char(char)) } }
+    out
+}
+
+/// Returns the bytes as text, with one replacement character for each byte that is no UTF-8.
+pub fn from_bytes(bytes: [u8]) -> str {
+    if std.bytes.is_valid_utf8(bytes) { return std.text.from_utf8_lossy(bytes) }
+    let out = ""
+    let at: u64 = 0
+    while at < bytes.len() {
+        let size: u64 = if bytes[at] < 0x80 { 1 } else if bytes[at] < 0xe0 { 2 } else if bytes[at] < 0xf0 { 3 } else { 4 }
+        if at + size <= bytes.len() && std.bytes.is_valid_utf8(bytes[at..at + size]) {
+            out.push(std.text.from_utf8_lossy(bytes[at..at + size]))
+            at += size
+        } else {
+            out.push("\u{fffd}")
+            at += 1
+        }
+    }
+    out
+}
