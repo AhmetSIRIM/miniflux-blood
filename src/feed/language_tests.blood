@@ -1,0 +1,8 @@
+namespace miniflux_blood.feed
+
+test "language tags" {
+    assert language_tag("en_US") == "en-us"
+    assert language_tag(" tr ") == "tr"
+    assert language_tag("not a language") == ""
+    assert language_tag("") == ""
+}

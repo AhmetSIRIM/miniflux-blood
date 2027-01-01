@@ -1,0 +1,79 @@
+namespace miniflux_blood.rss
+
+/// Reads a channel with [inner] in it, fetched from https://x.example/dir/feed.
+priv fn channel(inner: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fails { miniflux_blood.xml.Error, time.TzError, std.sys.IoError } {
+    let setting = miniflux_blood.feed.Setting {
+        address: "https://x.example/dir/feed",
+        now: miniflux_blood.date.Moment { seconds: 1_136_214_245 },
+        zones: miniflux_blood.date.Zones.load()?,
+    }
+    let spaces = "xmlns:atom='http://www.w3.org/2005/Atom' xmlns:itunes='http://www.itunes.com/dtds/podcast-1.0.dtd' xmlns:media='http://search.yahoo.com/mrss/'"
+    parse(std.bytes.of_str("<rss $spaces><channel>$inner</channel></rss>"), setting)?
+}
+
+test "links are resolved against the address of the feed" {
+    provide { std.sys.Host } {
+        let feed = channel("<link>/home/</link><atom:link rel='alternate' href='other'/><atom:link rel='self' href='new'/><item><link>a b</link></item>")?
+        assert feed.site_url == "https://x.example/home/"
+        assert feed.feed_url == "https://x.example/dir/new"
+        assert feed.entries[0].url == "https://x.example/home/a%20b"
+    }
+}
+
+test "a feed without a title has its site address as the title" {
+    provide { std.sys.Host } { assert channel("<link>https://x.example</link>")?.title == "https://x.example" }
+}
+
+test "an entry without a title takes one from its content or its address" {
+    provide { std.sys.Host } {
+        let feed = channel("<item><description>&lt;p&gt;Some text&lt;/p&gt;</description></item><item><link>https://x.example/1</link></item>")?
+        assert feed.entries[0].title == "Some text"
+        assert feed.entries[1].title == "https://x.example/1"
+    }
+}
+
+test "items that share a GUID have different hashes" {
+    provide { std.sys.Host } {
+        let feed = channel("<item><guid>g</guid><link>/1</link></item><item><guid>g</guid><link>/2</link></item>")?
+        assert feed.entries[0].hash == sha256("g")
+        assert feed.entries[1].hash == sha256("g|https://x.example/2")
+    }
+}
+
+test "an entry without an author or tags takes those of the channel" {
+    provide { std.sys.Host } {
+        let feed = channel("<managingEditor>Ed</managingEditor><category>c</category><item><author>A</author></item><item><category>t</category></item>")?
+        assert feed.entries[0].author == "A"
+        assert feed.entries[0].tags == ["c"]
+        assert feed.entries[1].author == "Ed"
+        assert feed.entries[1].tags == ["t"]
+    }
+}
+
+test "an entry without a date is from now" {
+    provide { std.sys.Host } {
+        assert channel("<item/>")?.entries[0].published_at.seconds == 1_136_214_245
+        assert channel("<item><pubDate>soon</pubDate></item>")?.entries[0].published_at.seconds == 1_136_214_245
+    }
+}
+
+test "media files become enclosures, each address once" {
+    provide { std.sys.Host } {
+        let feed = channel("<item><media:thumbnail url='/a.png'/><media:content url='/a.png' type='image/png'/><enclosure url='/b.mp3' length='7' type='audio/mpeg'/></item>")?
+        assert feed.entries[0].enclosures.len() == 2
+        assert feed.entries[0].enclosures[0].mime_type == "image/*"
+        assert feed.entries[0].enclosures[1].size == 7
+    }
+}
+
+test "the length of a podcast gives the reading time in minutes" {
+    provide { std.sys.Host } { assert channel("<item><itunes:duration>1:02:03</itunes:duration></item>")?.entries[0].reading_time == 62 }
+}
+
+test "an item that is never closed ends with its channel, but a document must not end inside one" {
+    provide { std.sys.Host } {
+        assert channel("<item><title>T</title>")?.entries[0].title == "T"
+        let feed: Option<miniflux_blood.feed.Feed> = try channel("<item><!--")
+        assert feed is .None
+    }
+}
