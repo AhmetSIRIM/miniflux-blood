@@ -1,0 +1,42 @@
+/// Spaces as Unicode has them. The functions of `str` only know those of ASCII.
+namespace miniflux_blood.text
+
+/// Returns the text without the spaces around it.
+pub fn trim(text: str) -> str {
+    let from = first_not_space(text)
+    text[from..last_not_space(text, from)].clone()
+}
+
+pub fn starts_with_space(text: str) -> bool { first_not_space(text) > 0 }
+
+pub fn ends_with_space(text: str) -> bool { last_not_space(text, 0) < text.len() }
+
+/// Returns the pieces of the text between spaces.
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for char in text.chars() {
+        if !std.text.is_whitespace(char) { word.push_char(char) } else if word != "" { out.push(word.clone()); word = "" }
+    }
+    if word != "" { out.push(word) }
+    out
+}
+
+priv fn first_not_space(text: str) -> u64 {
+    let at: u64 = 0
+    for char in text.chars() {
+        if !std.text.is_whitespace(char) { return at }
+        at += std.text.scalar_len(text.byte(at))
+    }
+    at
+}
+
+priv fn last_not_space(text: str, from: u64) -> u64 {
+    let end = text.len()
+    while end > from {
+        let start = std.text.char_start_before(text, end)
+        for char in text[start..end].chars() { if !std.text.is_whitespace(char) { return end } }
+        end = start
+    }
+    end
+}

@@ -1,0 +1,41 @@
+namespace miniflux_blood.html
+
+test "tags and comments are left out" {
+    assert strip_tags(" <p class='a>b'>One<br/>two</p><!-- > --> three ") == "Onetwo three"
+    assert strip_tags("1 < 2 </> 3 </ x> 4 <") == "1 < 2  3  4 <"
+    assert strip_tags("one <b class=") == "one"
+}
+
+test "what looks like a tag in raw text is text" {
+    assert strip_tags("<title>a <b>&amp;</b></title>!") == "a <b>&</b>!"
+    assert strip_tags("<style>a<b>&amp;</style>!") == "a<b>&amp;!"
+    assert strip_tags("<script>'<!--<script></script>-->'</script>!") == "'<!--<script></script>-->'!"
+    assert strip_tags("<plaintext></plaintext>") == "</plaintext>"
+}
+
+test "a short text keeps its words with single spaces" {
+    assert truncate("<p>\n One\t two </p><p>three</p>", 100) == "One two three"
+    assert truncate("<b>o</b>ne", 100) == "one"
+    assert truncate("  ", 100) == ""
+}
+
+test "a long text ends within a word" {
+    assert truncate("one two", 7) == "one two"
+    assert truncate("one two", 6) == "one tw…"
+    assert truncate("one two", 4) == "one…"
+    assert truncate("één twee", 5) == "één t…"
+}
+
+test "damaged entities are read as Go reads them" {
+    assert unescape("&lt;&eacute&nbsp;&#65;&#x42;&#x80;") == "<é\u{a0}AB€"
+    assert unescape("&nope; &#; &#5 &#") == "&nope; &#; &#5 &#"
+    assert unescape("&#x; &#0; &#xd800;") == "\u{fffd} \u{fffd} \u{fffd}"
+}
+
+test "damaged HTML never stops the reader" (seed: u64, mut t: std.Tape) {
+    let pieces = ["<", ">", "</", "<!--", "-->", "--!", "<script>", "</script>", "<title>", "&#", "x", ";", "=", "\"", " ", "é", "\r"]
+    let input = ""
+    for _ in 0..t.pick(20) { input.push(pieces[t.pick(pieces.len())]) }
+    assert strip_tags(input).len() <= 3 * input.len()
+    assert truncate(input, 5).len() <= 5 * 4 + 3
+}
