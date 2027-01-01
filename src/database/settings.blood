@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// The settings of Miniflux for its database.
+namespace miniflux_blood.database
+
+priv const DEFAULT_ADDRESS: str = "user=postgres password=postgres dbname=miniflux2 sslmode=disable"
+
+/// What the environment says about the database. It can hold a password, so it has no `Show`.
+pub struct Settings {
+    priv address: str = DEFAULT_ADDRESS,
+    priv min_connections: u64 = 1,
+    priv max_connections: u64 = 20,
+    priv lifetime_minutes: u64 = 5,
+    /// Whether the address is the one that Miniflux takes if it is not told another.
+    priv has_default_address: bool = true,
+    /// All variables, because those of PostgreSQL fill in what the address leaves out.
+    priv variables: Vec<(str, str)>,
+}
+
+pub fn Settings.from_environment() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let variables: Vec<(str, str)> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let name = miniflux_blood.text.from_bytes(entry.key)
+        if (miniflux_blood.text.trim(name).starts_with("DATABASE_") || option_of(name) is .Some(_)) && !std.bytes.is_valid_utf8(entry.value) {
+            fail Failure { message: "the environment variable $name is no UTF-8 text" }
+        }
+        variables.push((name, miniflux_blood.text.from_bytes(entry.value)))
+    }
+    settings_of(variables)?
+}
+
+/// Reads the variables in the order that the environment has them, because Miniflux reports the first mistake and takes
+/// the last address.
+priv fn settings_of(variables: Vec<(str, str)>) -> Settings needs { std.sys.Fs } fails { Failure } {
+    let settings = Settings { variables: variables.clone() }
+    for (untrimmed_name, untrimmed) in variables {
+        let name = miniflux_blood.text.trim(untrimmed_name)
+        let value = miniflux_blood.text.trim(untrimmed)
+        match name {
+            "DATABASE_URL" => {
+                // An empty value leaves the address as it is, but then Miniflux does not call it the default one.
+                if value != "" { settings.address = value.clone() }
+                settings.has_default_address = value == DEFAULT_ADDRESS
+            },
+            "DATABASE_URL_FILE" => {
+                settings.address = secret_in(value)?
+                settings.has_default_address = settings.address == DEFAULT_ADDRESS
+            },
+            "DATABASE_MIN_CONNS" => settings.min_connections = number(name, value, 0, "greater or equal than 0")?,
+            "DATABASE_MAX_CONNS" => settings.max_connections = number(name, value, 1, "greater or equal than 1")?,
+            // The words of Miniflux, although it does not take 0.
+            "DATABASE_CONNECTION_LIFETIME" => settings.lifetime_minutes = number(name, value, 1, "at least 0")?,
+            _ => (),
+        }
+    }
+    if settings.min_connections > settings.max_connections {
+        fail Failure { message: "DATABASE_MIN_CONNS must be less than or equal to DATABASE_MAX_CONNS" }
+    }
+    settings
+}
+
+priv fn number(name: str, value: str, least: i64, limit: str) -> u64 fails { Failure } {
+    let number = std.num.parse_i64(value) catch { _ => fail Failure { message: "invalid value for key $name: value must be an integer" } }
+    if number < least { fail Failure { message: "invalid value for key $name: value must be $limit" } }
+    number.to_u64()
+}
+
+priv fn secret_in(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let source = "error reading secret file for key DATABASE_URL_FILE"
+    let content = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Failure { message: "$source: ${std.text.ascii_lower_str(std.text.show(kind))}" } }
+    if !std.bytes.is_valid_utf8(content) { fail Failure { message: "$source: secret file is no UTF-8 text" } }
+    let secret = miniflux_blood.text.trim(miniflux_blood.text.from_bytes(content))
+    if secret == "" { fail Failure { message: "$source: secret file is empty" } }
+    secret
+}

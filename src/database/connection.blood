@@ -1,0 +1,265 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2011-2013, 'pq' Contributors. Portions Copyright (c) 2011 Blake Mizerany
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Changed: translated from Go to Blood.
+
+/// Connects to the database that the settings name.
+namespace miniflux_blood.database
+
+/// A server, and the certificates to trust if they are not those of the system.
+priv struct Server {
+    priv config: pg.Config,
+    priv roots: Option<tls.TrustStore>,
+    /// The option target_session_attrs, which says what kind of server may be used.
+    priv wanted: str,
+}
+
+/// Returns connections to the database, after a first one has shown that it can be used.
+///
+/// Give them to `sql.pg.Pooled` to run queries. The caller closes them.
+pub fn connect(settings: Settings) -> sql.pg.Pool
+    needs { crypto.Crypto, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
+    fails { Failure }
+{
+    if settings.has_default_address { std.sys.Stdio.eprintln("level=INFO msg=\"The default value for DATABASE_URL is used\"") }
+    let server = server_of(server_options(settings.address, settings.variables)?, settings.variables)?
+    // The pool only says that a connection failed, and not why, so the first one is made without it.
+    try_out(server)?
+    let config = sql.pg.PoolConfig.from_pg(server.config)
+    config.max_size = settings.max_connections
+    config.min_idle = settings.min_connections
+    config.max_lifetime_ns = std.u64.saturating_mul(settings.lifetime_minutes, 60_000_000_000)
+    // Miniflux waits for a free connection without a limit.
+    config.acquire_timeout_ms = std.u64.MAX
+    let pool = match server.roots {
+        .Some(roots) => try sql.pg.Pool.open_with_roots(config, roots.clone()),
+        .None => try sql.pg.Pool.open(config),
+    }
+    match move pool {
+        .Ok(pool) => pool,
+        .Err(_) => fail Failure { message: "the settings of the database do not fit together" },
+    }
+}
+
+priv fn try_out(server: Server) needs { crypto.Crypto, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Failure } {
+    let connected = match server.roots {
+        .Some(roots) => try pg.connect_with_roots(server.config, roots.clone()),
+        .None => try pg.connect(server.config),
+    }
+    match move connected {
+        .Ok(connection) => {
+            let fault = unwanted(mut connection, server.wanted)
+            connection.close()
+            if fault is .Some(message) { fail Failure { message } }
+        },
+        .Err(e) => fail Failure { message: refusal(e) },
+    }
+}
+
+/// Says why the server is not of the kind that target_session_attrs asks for, in the words of lib/pq.
+priv fn unwanted(mut connection: pg.Conn, wanted: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    // With a single server, lib/pq takes a primary one if there is no standby.
+    if wanted is "any" | "prefer-standby" { return .None }
+    // Servers before PostgreSQL 14 do not tell this by themselves.
+    let is_read_only = on_or_off(connection.server_param("default_transaction_read_only") ?? "")
+    let is_standby = on_or_off(connection.server_param("in_hot_standby") ?? "")
+    if is_read_only is .None { is_read_only = answer(mut connection, "SHOW transaction_read_only") }
+    if is_standby is .None { is_standby = answer(mut connection, "SELECT pg_catalog.pg_is_in_recovery()") }
+    let (.Some(read_only), .Some(standby)) = (is_read_only, is_standby) else {
+        return .Some("the server does not say whether it is what target_session_attrs asks for")
+    }
+    match wanted {
+        "read-only" if !read_only => .Some("session is not read-only"),
+        "read-write" if read_only => .Some("session is read-only"),
+        "read-write" | "primary" if standby => .Some("server is in hot standby mode"),
+        "standby" if !standby => .Some("server is not in hot standby mode"),
+        _ => .None,
+    }
+}
+
+priv fn answer(mut connection: pg.Conn, query: str) -> Option<bool> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let .Ok(results) = (try connection.simple_query(query)) else { return .None }
+    if results.len() == 0 || results[0].rows.len() == 0 { return .None }
+    match results[0].rows[0][0] { .Some(bytes) => on_or_off(miniflux_blood.text.from_bytes(bytes)), .None => .None }
+}
+
+/// Says why the server cannot be used. Of what the address says, this only shows the names of the user and the database,
+/// if the server repeats them, and where the connection went.
+priv fn refusal(e: pg.Error) -> str {
+    match e {
+        .Server(error) if is_about_names(error) => "pq: ${error.message} (${error.code})",
+        // Other messages can repeat a setting, which can be a part of a password that lacks its quotes.
+        .Server(error) => "the server refuses the connection, maybe because of a setting in DATABASE_URL (${error.code})",
+        .Io(reason) if reason.starts_with("DnsError") => "cannot connect to the database: the host in DATABASE_URL is not found",
+        .Io(reason) | .Protocol(reason) | .Auth(reason) => "cannot connect to the database: $reason",
+        // Blood adds the host to this message.
+        .Tls(reason) if reason.starts_with("invalid TLS server name") => "cannot connect to the database with TLS: the host in DATABASE_URL is no valid name",
+        .Tls(reason) => "cannot connect to the database with TLS: $reason",
+        .Config(reason) | .Codec(reason) | .Unsupported(reason) => "cannot connect to the database: $reason",
+        .Closed => "cannot connect to the database: the server closed the connection",
+    }
+}
+
+/// Whether the server refuses the user or the database, or is too busy. Such a message has no settings.
+priv fn is_about_names(error: pg.ServerError) -> bool {
+    match error.code {
+        "3D000" | "55000" => true,
+        "42501" => error.message.starts_with("permission denied for database "),
+        code => code.starts_with("28") || code.starts_with("53") || code.starts_with("57"),
+    }
+}
+
+/// Turns the options of lib/pq into those of the PostgreSQL client of Blood. What it cannot do is refused.
+priv fn server_of(options: Map<str, str>, variables: Vec<(str, str)>) -> Server needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let named = options.get_cloned("host") ?? "localhost"
+    // lib/pq leaves an empty host to Go, for which it is this machine.
+    let host = if named == "" { "localhost" } else { named.clone() }
+    if options.get_cloned("hostaddr") is .Some(address) { host = address }
+    let port = options.get_cloned("port") ?? "5432"
+    if named.contains(",") || host.contains(",") || port.contains(",") { fail Failure { message: "DATABASE_URL names several servers, which is not supported" } }
+    if host.starts_with("/") || host.starts_with("@") { fail Failure { message: "Unix sockets are not supported; DATABASE_URL needs a host" } }
+    if (options.get_cloned("min_protocol_version") ?? "3.0") != "3.0" { fail unsupported("min_protocol_version") }
+    let user = options.get_cloned("user") ?? value_of(variables, "USER")
+    if user == "" { fail Failure { message: "DATABASE_URL names no user" } }
+    let database = options.get_cloned("dbname") ?? ""
+    let password = options.get_cloned("password") ?? ""
+    if password == "" {
+        let home = value_of(variables, "HOME")
+        let path = match options.get_cloned("passfile") { .Some(path) if path != "" => path, _ => if home == "" { "" } else { "$home/.pgpass" } }
+        password = password_in(path, [named, "${std.num.parse_u16(port) ?? 5432}", database.clone(), user.clone()])
+    }
+    let seconds: i64 = std.num.parse_i64(options.get_cloned("connect_timeout") ?? "0") ?? 0
+    let (sslmode, roots) = security(options, value_of(variables, "HOME"))?
+    let config = pg.Config {
+        host,
+        port: std.num.parse_u16(port) ?? 5432,
+        user, password, database, sslmode,
+        application_name: options.get_cloned("application_name") ?? options.get_cloned("fallback_application_name") ?? "",
+        options: session_options(options)?,
+        connect_timeout_ms: if seconds > 0 { std.u64.saturating_mul(seconds.to_u64(), 1000) } else { 0 },
+    }
+    Server { config, roots, wanted: options.get_cloned("target_session_attrs") ?? "any" }
+}
+
+priv fn unsupported(option: str) -> Failure { Failure { message: "the option $option of DATABASE_URL is not supported" } }
+
+priv fn value_of(variables: Vec<(str, str)>, name: str) -> str {
+    for (other, value) in variables { if other == name { return value.clone() } }
+    ""
+}
+
+/// Writes the settings for the session as PostgreSQL reads them from a command line. lib/pq sends them one by one, and
+/// the last of two values counts in both forms.
+priv fn session_options(options: Map<str, str>) -> str fails { Failure } {
+    let out = options.get_cloned("options") ?? ""
+    // A backslash at the end has no meaning, but it would join what follows.
+    if ends_with_escape(out) {
+        out = out[0..out.len() - 1].clone()
+        // Alone, it is an empty word, which the server refuses. A space can have a backslash of its own.
+        if out == "" || (out.ends_with(" ") && !ends_with_escape(out[0..out.len() - 1].clone())) { fail Failure { message: "the options of DATABASE_URL end with a backslash" } }
+    }
+    out.push(" -c datestyle=ISO,\\ MDY")
+    let names = options.keys()
+    names.sort()
+    for name in names {
+        if is_known(name) { continue }
+        // In options, PostgreSQL would read it as an underscore.
+        if name.contains("-") { fail Failure { message: "DATABASE_URL has a setting with a hyphen in its name" } }
+        let value = (options.get_cloned(name) ?? "").replace("\\", "\\\\")
+        out.push(" -c ${name.replace("\\", "\\\\")}=")
+        for char in value.chars() {
+            if std.text.is_whitespace(char) { out.push("\\") }
+            out.push_char(char)
+        }
+    }
+    out
+}
+
+/// Whether the last backslash belongs to what follows, and not to a backslash before it.
+priv fn ends_with_escape(text: str) -> bool {
+    let slashes: u64 = 0
+    while slashes < text.len() && text.byte(text.len() - 1 - slashes) == '\\' { slashes += 1 }
+    slashes % 2 == 1
+}
+
+/// Blood always checks the certificate and the name of the server, also where lib/pq does not.
+priv fn security(options: Map<str, str>, home: str) -> (pg.SslMode, Option<tls.TrustStore>) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let root = options.get_cloned("sslrootcert") ?? ""
+    let mode = options.get_cloned("sslmode") ?? (if root == "system" { "verify-full" } else { "require" })
+    let is_direct = options.get_cloned("sslnegotiation") == .Some("direct")
+    if root == "system" && mode != "verify-full" { fail Failure { message: "sslrootcert=system needs sslmode=verify-full" } }
+    if is_direct && mode is "disable" | "allow" | "prefer" { fail Failure { message: "sslnegotiation=direct needs sslmode=require, verify-ca or verify-full" } }
+    if mode == "disable" { return (.Disable, .None) }
+    if (options.get_cloned("host") ?? "") != "" && options.contains("hostaddr") { fail Failure { message: "hostaddr next to host is not supported with TLS" } }
+    if mode is "allow" | "verify-ca" { fail Failure { message: "sslmode=$mode is not supported; use verify-full" } }
+    // With only an address, lib/pq expects a certificate for localhost, and Blood one for the address.
+    if mode == "verify-full" && (options.get_cloned("host") == .Some("") || options.contains("hostaddr")) { fail Failure { message: "sslmode=verify-full needs a host, and no hostaddr" } }
+    if on_or_off(options.get_cloned("sslinline") ?? "off") == .Some(true) { fail unsupported("sslinline") }
+    if on_or_off(options.get_cloned("sslsni") ?? "on") == .Some(false) { fail unsupported("sslsni") }
+    if is_direct { fail unsupported("sslnegotiation") }
+    if (options.get_cloned("ssl_max_protocol_version") ?? "TLSv1.3") != "TLSv1.3" { fail unsupported("ssl_max_protocol_version") }
+    // As in lib/pq, a certificate that is not there does not count.
+    let certificate = options.get_cloned("sslcert") ?? ""
+    if certificate != "" && is_there(certificate) { fail unsupported("sslcert") }
+    if certificate == "" && home != "" && is_there("$home/.postgresql/postgresql.crt") {
+        std.sys.Stdio.eprintln("WARNING: client certificates are not supported, so the one in the folder .postgresql is not used")
+    }
+    // `Require` checks as much as `VerifyFull`, which would refuse a server that is named by its IP address.
+    let sslmode: pg.SslMode = if mode == "prefer" { .Prefer } else { .Require }
+    if root == "system" { return (sslmode, .None) }
+    if root == "" {
+        root = "$home/.postgresql/root.crt"
+        if home == "" || !is_there(root) { return (sslmode, .None) }
+    } else if mode != "verify-full" && !is_there(root) {
+        return (sslmode, .None)
+    }
+    let content = std.sys.Fs.read(root) catch { std.sys.IoError { kind, .. } => fail Failure { message: "cannot read the file with the authorities for TLS: $kind" } }
+    let store = tls.TrustStore.from_pem(content) catch { _ => fail Failure { message: "the file with the authorities for TLS is damaged, or has no certificate that can be used" } }
+    // Otherwise `Prefer` would go on without TLS.
+    if store.len() == 0 { fail Failure { message: "the file with the authorities for TLS is damaged, or has no certificate that can be used" } }
+    (sslmode, .Some(store))
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Finds the password in a file with lines such as "localhost:5432:miniflux:ada:secret", or "" if there is none.
+priv fn password_in(path: str, wanted: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let .Ok(stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return "" }
+    // The same bits as in lib/pq.
+    if stat.mode & 0x77 != 0 {
+        std.sys.Stdio.eprintln("WARNING: password file \"$path\" has group or world access; permissions should be u=rw (0600) or less")
+        return ""
+    }
+    let .Ok(content) = try std.sys.Fs.read(path) else { return "" }
+    password_for(miniflux_blood.text.from_bytes(content), wanted)
+}
+
+priv fn password_for(content: str, wanted: [str]) -> str {
+    for line in content.split("\n") {
+        if line.starts_with("#") { continue }
+        let fields = password_fields(line)
+        if fields.len() != 5 { continue }
+        let fits = true
+        for at in 0..wanted.len() {
+            let is_this_machine = at == 0 && wanted[0] == "" && fields[0] == "localhost"
+            fits = fits && (fields[at] == "*" || fields[at] == wanted[at] || is_this_machine)
+        }
+        if fits { return fields[4].clone() }
+    }
+    ""
+}
+
+/// Splits at the colons that have no backslash in front.
+priv fn password_fields(line: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let field = ""
+    let is_escaped = false
+    for char in (if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }).chars() {
+        if is_escaped { field.push_char(char); is_escaped = false } else if char == '\\' { is_escaped = true } else if char == ':' {
+            fields.push(field.clone())
+            field = ""
+        } else { field.push_char(char) }
+    }
+    fields.push(field)
+    fields
+}
