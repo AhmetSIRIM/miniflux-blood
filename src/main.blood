@@ -15,7 +15,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             return 1
         }
         provide {
-            std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
+            std.tasks.PoolTasks, http.DnsLookup, miniflux_blood.fetch.PublicLookup(allow_private_ips), tls.awslc.Sys, tls.awslc.Live,
             http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips, max_idle_per_host: 0 }),
         } {
             match try json_of(args[0]) {

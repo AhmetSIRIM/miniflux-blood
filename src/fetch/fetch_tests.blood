@@ -78,3 +78,118 @@ test "documents are unpacked up to the size limit" {
         }
     }
 }
+
+priv const INSIDE: [str; 18] = [
+    "http://127.0.0.1:1/", "http://localhost:1/", "http://127.1:1/", "http://2130706433:1/", "http://0x7f.1:1/", "http://0177.0.0.1:1/",
+    "http://0.0.0.0:1/", "http://10.0.0.1:1/", "http://169.254.169.254:1/", "http://[::1]:1/", "http://[::]:1/", "http://[::ffff:127.0.0.1]:1/",
+    "http://[::ffff:7f00:1]:1/", "http://[fd00::1]:1/", "http://feeds.example:1/",
+    "http://168.63.129.16:1/", "http://[3fff:fff::1]:1/", "http://[5f00::1]:1/",
+]
+
+/// Names lead to one public address and to this computer. Addresses stay what they are.
+priv layer InsideLookup: http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "localhost" { return ["127.0.0.1"] }
+        if host == "feeds.example" { return ["93.184.216.34", "127.0.0.1"] }
+        http.HostLookup.resolve(host)?
+    }
+}
+
+priv fn refusal(address: str) -> str needs { http.Client, std.sys.Clock } {
+    match try fetch(address) { .Err(e) => e.describe(), .Ok(_) => "no refusal" }
+}
+
+test "addresses in private networks are refused after their names are looked up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, InsideLookup, PublicLookup(false), tls.awslc.Sys, tls.awslc.Live } {
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true }) } {
+            for address in INSIDE {
+                let reason = refusal(address)
+                assert reason.contains("private address") || reason.contains("bad url")
+            }
+        }
+        // The same addresses are tried if they are allowed, so the refusal above comes from the check.
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+            assert refusal("http://127.0.0.1:1/").contains("connect")
+        }
+    }
+}
+
+test "a redirect goes through the same client as the first request, which checks its address as well" {
+    for address in INSIDE {
+        provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url("http://x.example/"), reply: redirect(address)? })
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 503 }))
+            assert refusal("http://x.example/") == "the server answered with status 503"
+            assert http.ClientStubCtrl.requests()[1].url == address
+        }
+    }
+}
+
+/// Lets through what the test may reach, `[::1]`, and refuses all else as the check of the client does.
+priv layer OnlyIpv6: http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let found = http.HostLookup.resolve(host)?
+        for address in found { if address != "::1" { fail http.FetchError.PrivateAddress { host: host.clone(), addr: address.clone() } } }
+        found
+    }
+}
+
+/// Answers one request with a redirect.
+priv fn redirect_once(listener: std.os.Fd, target: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let connection = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move connection)
+    let request = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(connection, mut request)?
+    std.sys.Net.send(connection, std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: $target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))?
+}
+
+/// Whether somebody connected to the listener.
+priv fn has_visitor(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    match move try std.sys.Net.accept_nonblocking(listener) {
+        .Ok(connection) => { std.sys.Net.close_quiet(move connection); true },
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => false,
+        .Err(e) => fail e,
+    }
+}
+
+test "a server that can be reached cannot redirect to one that cannot" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, OnlyIpv6, tls.awslc.Sys, tls.awslc.Live } {
+        let outside = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move outside)
+        let inside = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move inside)
+        let target = "http://127.0.0.1:${std.sys.Net.local_port(inside)?}/"
+        let address = "http://[::1]:${std.sys.Net.local_port(outside)?}/"
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+            scope {
+                let server = fork { redirect_once(outside, target)? }
+                let reason = refusal(address)
+                assert (std.tasks.Task.join(move server)) is .Ok(_)
+                assert reason.contains("private address 127.0.0.1")
+            }
+        }
+        assert !has_visitor(inside)?
+    }
+}
+
+test "the addresses around the reserved ones are public" {
+    for address in ["168.63.129.15", "168.63.129.17", "3ffe::1", "3fff:1000::1", "5eff::1", "5f01::1", "x"] { assert !is_reserved(address) }
+}
+
+test "the first and the last address of every network that Miniflux refuses are refused" {
+    for address in [
+        "0.0.0.0", "0.255.255.255", "168.63.129.16", "192.0.0.0", "192.0.0.255", "192.0.2.0", "192.0.2.255",
+        "198.18.0.0", "198.19.255.255", "198.51.100.0", "198.51.100.255", "203.0.113.0", "203.0.113.255", "240.0.0.0",
+        "255.255.255.255", "10.0.0.0", "10.255.255.255", "172.16.0.0", "172.31.255.255", "192.168.0.0",
+        "192.168.255.255", "127.0.0.0", "127.255.255.255", "169.254.0.0", "169.254.255.255", "100.64.0.0",
+        "100.127.255.255", "224.0.0.0", "239.255.255.255", "::", "::ffff:ffff", "::ffff:0:0:0", "::ffff:0:ffff:ffff",
+        "100::", "100::ffff:ffff:ffff:ffff", "2001::", "2001:0:ffff:ffff:ffff:ffff:ffff:ffff", "2001:2::",
+        "2001:2:0:ffff:ffff:ffff:ffff:ffff", "2001:db8::", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff", "3fff::",
+        "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff", "5f00::", "5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "fec0::",
+        "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "fc00::", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "fe80::",
+        "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ff00::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "::ffff:10.0.0.1", "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::7f00:1", "2002:7f00:1::1",
+        "2002:a00:1::1",
+    ] { assert http.is_private(address) || is_reserved(address) }
+}
