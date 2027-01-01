@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Answers with the headers and bodies of Miniflux.
+namespace miniflux_blood.server
+
+pub struct Reply { pub status: u16, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+
+/// The largest body that is sent as it is.
+priv const COMPRESSION_THRESHOLD: u64 = 1024
+
+/// Sets a header, in place of one that has the same name.
+pub fn Reply.set(mut reply: Reply, name: str, value: str) {
+    for at in 0..reply.headers.len() { if reply.headers[at].0 == name { reply.headers[at] = (name.clone(), value.clone()); return } }
+    reply.headers.push((name.clone(), value.clone()))
+}
+
+/// An answer without a body, which also has no type.
+pub fn empty(status: u16) -> Reply {
+    Reply { status, headers: [("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer")], body: [] }
+}
+
+pub fn json(request: Request, status: u16, text: str) -> Reply {
+    let reply = empty(status)
+    reply.set("Content-Type", "application/json")
+    reply.set("Vary", "Accept-Encoding")
+    reply.body = std.bytes.of_str(text)
+    if reply.body.len() <= COMPRESSION_THRESHOLD { return reply }
+    let encoding = preferred_encoding(request.text("Accept-Encoding"))
+    let smaller = match encoding {
+        "br" => brotli.compress(reply.body),
+        "gzip" => std.compress.gzip.compress(reply.body),
+        "deflate" => std.compress.deflate.deflate(reply.body),
+        _ => return reply,
+    }
+    reply.body = smaller
+    reply.set("Content-Encoding", encoding)
+    reply
+}
+
+pub fn json_error(request: Request, status: u16, message: str) -> Reply {
+    json(request, status, "{\"error_message\":${miniflux_blood.json_output.encode(message)}}")
+}
+
+/// Refuses the request, and leaves a line about it in the log.
+pub fn unauthorized(request: Request) -> Reply needs { std.Log } { refused(request, 401, "Unauthorized", "access unauthorized") }
+
+pub fn forbidden(request: Request) -> Reply needs { std.Log } { refused(request, 403, "Forbidden", "access forbidden") }
+
+pub fn not_found(request: Request) -> Reply needs { std.Log } { refused(request, 404, "Not Found", "resource not found") }
+
+/// Writes the reason to the log only.
+pub fn server_error(request: Request, reason: str) -> Reply needs { std.Log } {
+    let agent = request.text("User-Agent")
+    std.Log.error("Internal Server Error", [
+        .Str("error", reason), .Str("client_ip", CLIENT_IP), .Str("request.method", request.method),
+        .Str("request.uri", request.path), .Str("request.user_agent", agent), .Int("response.status_code", 500),
+    ])
+    // MINIFLUX-BLOOD-PATCH-7
+    json_error(request, 500, "internal server error")
+}
+
+priv fn refused(request: Request, status: u16, name: str, message: str) -> Reply needs { std.Log } {
+    let agent = request.text("User-Agent")
+    std.Log.warn(name, [
+        .Str("client_ip", CLIENT_IP), .Str("request.method", request.method),
+        .Str("request.uri", request.path), .Str("request.user_agent", agent), .Int("response.status_code", status.to_i64()),
+    ])
+    json_error(request, status, message)
+}
+
+/// A short message as the HTTP server of Go sends it itself, for example about a page that does not exist.
+pub fn plain(status: u16, message: str) -> Reply {
+    Reply {
+        status, headers: [("Content-Type", "text/plain; charset=utf-8"), ("X-Content-Type-Options", "nosniff")],
+        body: std.bytes.of_str("$message\n"),
+    }
+}
+
+/// An answer that does not say what it is, so that its content decides.
+pub fn sniffed(content: str) -> Reply {
+    let found = std.mime.sniff_with(std.bytes.of_str(content), std.mime.SniffOptions { scriptable: true })
+    let kind = if found.starts_with("text/") { "$found; charset=utf-8" } else { found.clone() }
+    Reply { status: 200, headers: [("Content-Type", kind)], body: std.bytes.of_str(content) }
+}
+
+pub fn redirect(request: Request, target: str) -> Reply {
+    let reply = Reply { status: 307, headers: [("Location", target.clone())], body: [] }
+    // The HTTP server leaves the body out for HEAD, and needs it to say how long it is.
+    if request.method == "GET" || request.method == "HEAD" {
+        reply.set("Content-Type", "text/html; charset=utf-8")
+        let link = target.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;").replace("'", "&#39;")
+        reply.body = std.bytes.of_str("<a href=\"$link\">Temporary Redirect</a>.\n\n")
+    }
+    reply
+}
+
+/// Returns the way to compress that the server likes best of those that the client takes, or "identity".
+///
+/// The weights that a client gives do not count, only that 0 means no.
+priv fn preferred_encoding(accepted: str) -> str {
+    let known: Vec<str> = ["br", "gzip", "deflate"]
+    let best = known.len()
+    for piece in accepted.split(",") {
+        let name = miniflux_blood.text.trim(piece)
+        if miniflux_blood.text.cut(name, ";") is .Some((before, after)) {
+            let weight = miniflux_blood.text.trim(after)
+            if weight.starts_with("q=") { weight = weight[2..weight.len()].clone() }
+            let .Ok(number) = try std.num.parse_f64(weight) else { continue }
+            if number == 0.0 { continue }
+            name = miniflux_blood.text.trim(before)
+        }
+        for at in 0..best { if known[at] == name { best = at; break } }
+    }
+    if best == known.len() { "identity" } else { known[best].clone() }
+}

@@ -1,0 +1,122 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Finds what answers a request, in the order of Miniflux.
+namespace miniflux_blood.server
+
+/// How long a check of the database may take, from when the request came. This is the limit of Miniflux.
+priv const CHECK_NANOSECONDS: u64 = 5_000_000_000
+
+/// What the answers depend on besides the request and the database.
+pub struct Site { pub config: miniflux_blood.config.Config, pub arch: Option<std.os.CpuArch> }
+
+/// What has to happen for an answer.
+pub enum Need {
+    /// Nothing, because this is the answer.
+    Nothing(Reply),
+    /// Ask the database whether it is there.
+    Check,
+    /// Ask the database for what the page needs.
+    Page,
+    /// The same after the check of a password, which takes long.
+    Password,
+}
+
+/// Returns the path without its escapes, to compare it with the one of a page. An escaped slash never counts as one.
+pub fn route_of(escaped_path: str) -> str {
+    std.text.join([miniflux_blood.text.from_bytes(miniflux_blood.url.plain_path(segment) ?? []).replace("/", "%2F") for segment in escaped_path.split("/")], "/")
+}
+
+/// Answers a request if that needs no database, and says what else there is to do if not.
+///
+/// This never waits if the log does not, so the thread that reads from all clients can call it.
+pub fn begin(mut request: Request, site: Site) -> Need needs { std.Log, std.sys.Clock } {
+    if early_answer(mut request, site.config.base_path) is .Some(reply) { return .Nothing(reply) }
+    match route_of(request.escaped_path) {
+        "/liveness" | "/healthz" => return .Nothing(sniffed("OK")),
+        "/readiness" | "/readyz" => return .Check,
+        _ => (),
+    }
+    if !enter(mut request, site.config.base_path) { return .Nothing(missing()) }
+    let start = std.sys.Clock.now()
+    let reply = if site.config.is_in_maintenance { sniffed(site.config.maintenance_message) } else {
+        let route = route_of(request.escaped_path)
+        if route == "/healthcheck" && (request.method == "GET" || request.method == "HEAD") { return .Check }
+        if site.config.disables_api { missing() }
+        else if route == "/v1" { redirect(request, if request.query == "" { "${request.escaped_path}/" } else { "${request.escaped_path}/?${request.query}" }) }
+        else if route.starts_with("/v1/") { match miniflux_blood.api.early_answer(request, site) { .Some(reply) => reply, .None => return if miniflux_blood.api.has_password(request) { .Password } else { .Page } } }
+        else { missing() }
+    }
+    .Nothing(finished(request, site, start, move reply))
+}
+
+/// Takes the path of BASE_URL away, or returns false if the request is for a page outside of it.
+priv fn enter(mut request: Request, base_path: str) -> bool {
+    if base_path == "" { return true }
+    let .Ok(.Some(escaped)) = try miniflux_blood.url.without_base(request.escaped_path, base_path) else { return false }
+    request.path = request.path[base_path.len()..request.path.len()].clone()
+    request.escaped_path = escaped
+    true
+}
+
+/// Adds what every page has, and a line about it to the log.
+priv fn finished(request: Request, site: Site, start: u64, move reply: Reply) -> Reply needs { std.Log, std.sys.Clock } {
+    if site.config.is_https && !site.config.disables_hsts { reply.set("Strict-Transport-Security", "max-age=31536000") }
+    let protocol = "HTTP/1.${request.minor_version}"
+    std.Log.debug("Incoming request", [
+        .Str("client_ip", CLIENT_IP), .Str("request.method", request.method), .Str("request.uri", request.path), .Str("request.protocol", protocol),
+        .Str("request.execution_time", miniflux_blood.log.duration(std.sys.Clock.now() - start)),
+    ])
+    reply
+}
+
+/// Answers a request that came at this time of the clock. It waits for the database if it has to, and before that for one
+/// of its connections, of which `free` counts those that nobody uses.
+///
+/// The pool could also wait for one, but nothing can end that.
+pub fn answer(move request: Request, site: Site, came_at: u64, free: std.sync.Semaphore) -> Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    let start = std.sys.Clock.now()
+    match begin(mut request, site) {
+        .Nothing(reply) => reply,
+        .Page | .Password => finished(request, site, start, miniflux_blood.api.answer(request, site, free)),
+        .Check => {
+            let reply = readiness(came_at, free)
+            if route_of(request.escaped_path) == "/healthcheck" { finished(request, site, start, move reply) } else { reply }
+        },
+    }
+}
+
+/// Answers what needs nothing but the path: a path that has to be written in another way, or none for the others.
+pub fn early_answer(mut request: Request, base_path: str) -> Option<Reply> {
+    let bytes = miniflux_blood.url.plain_path(request.path) catch { miniflux_blood.url.Malformed { .. } => return .Some(plain(400, "400 Bad Request")) }
+    let escaped = miniflux_blood.url.escaped_path(request.path) catch { miniflux_blood.url.Malformed { .. } => return .Some(plain(400, "400 Bad Request")) }
+    request.path = miniflux_blood.text.from_bytes(bytes)
+    request.escaped_path = escaped.clone()
+    let clean = miniflux_blood.url.clean_path(escaped)
+    let target = if base_path != "" && route_of(clean) == base_path { "$clean/" } else { clean }
+    if target == escaped { return .None }
+    .Some(redirect(request, if request.query == "" { target } else { "$target?${request.query}" }))
+}
+
+/// What the server of Go says about a page that does not exist.
+pub fn missing() -> Reply { plain(404, "404 page not found") }
+
+/// Says whether the database answers. The reason why it does not is only for the log.
+priv fn readiness(came_at: u64, free: std.sync.Semaphore) -> Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    let reason = mistake_of_database(std.u64.saturating_add(came_at, CHECK_NANOSECONDS), free)
+    if reason == "" { return sniffed("OK") }
+    std.Log.error("Readiness probe failed: unable to reach the database", [.Str("error", reason)])
+    plain(503, "Database Connection Error")
+}
+
+/// Returns why the database gave no answer until this time of the clock, or "" if it did.
+priv fn mistake_of_database(end: u64, free: std.sync.Semaphore) -> str needs { sql.Db, sql.pg.Pg, std.sys.Clock, std.tasks.Tasks } {
+    let too_late = "context deadline exceeded"
+    if !free.acquire_timeout(1, std.time.nanos(std.u64.saturating_sub(end, std.sys.Clock.now()))) { return too_late }
+    defer free.release(1)
+    let query = "SELECT 1::int8"
+    let answer = with_timeout(std.time.nanos(std.u64.saturating_sub(end, std.sys.Clock.now()))) { try sql.scalar<i64>(query, []) } catch { std.tasks.Timeout { .. } => return too_late }
+    match answer { .Ok(_) => "", .Err(e) => miniflux_blood.database.reason(e, query) }
+}

@@ -69,7 +69,7 @@ priv fn number(name: str, value: str, least: i64, limit: str) -> u64 fails { Fai
 
 priv fn secret_in(path: str) -> str needs { std.sys.Fs } fails { Failure } {
     let source = "error reading secret file for key DATABASE_URL_FILE"
-    let content = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Failure { message: "$source: ${std.text.ascii_lower_str(std.text.show(kind))}" } }
+    let content = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Failure { message: "$source: ${miniflux_blood.text.reason_of(kind)}" } }
     if !std.bytes.is_valid_utf8(content) { fail Failure { message: "$source: secret file is no UTF-8 text" } }
     let secret = miniflux_blood.text.trim(miniflux_blood.text.from_bytes(content))
     if secret == "" { fail Failure { message: "$source: secret file is empty" } }

@@ -1,0 +1,139 @@
+namespace miniflux_blood.log
+
+test "a line cannot be mistaken for two, or a value for a field" {
+    for (text, expected) in [
+        ("plain", "plain"), ("", "\"\""), ("a b", "\"a b\""), ("a=b", "\"a=b\""), ("say \"hi\"", r#""say \"hi\"""#), ("a\nlevel=ERROR", r#""a\nlevel=ERROR""#), ("\u{e9}", "\u{e9}"),
+        ("\u{1b}[31m", r#""\x1b[31m""#), ("\u{7f}", "\u{7f}"), (" \u{7f}", r#"" \x7f""#), ("\u{2028}", r#""\u2028""#), ("a\\b", r"a\b"), ("/v1/me", "/v1/me"),
+    ] { assert word(text) == expected }
+}
+
+test "characters that do not show are escaped" {
+    for (text, expected) in [
+        ("a\u{200b}b", r#""a\u200bb""#), ("\u{ad}", r#""\u00ad""#), ("\u{feff}", r#""\ufeff""#), ("\u{2060}", r#""\u2060""#), ("\u{180e}", r#""\u180e""#), ("\u{600}", r#""\u0600""#),
+        ("\u{e000}", r#""\ue000""#), ("\u{378}", r#""\u0378""#), ("\u{fdd0}", r#""\ufdd0""#), ("\u{e0001}", r#""\U000e0001""#), ("\u{f0000}", r#""\U000f0000""#), ("\u{10ffff}", r#""\U0010ffff""#),
+        ("\u{a0}", r#""\u00a0""#), ("\u{fffd}", "\"\u{fffd}\""), ("\u{1f44b}", "\u{1f44b}"), ("\u{301}", "\u{301}"),
+    ] { assert word(text) == expected }
+}
+
+test "fields follow the message" {
+    let fields: Vec<std.log.Field> = [.Str("client_ip", "127.0.0.1"), .Bool("authentication_failed", true), .Int("user_id", -1)]
+    assert line_of(.Warn, "No user", fields) == "level=WARN msg=\"No user\" client_ip=127.0.0.1 authentication_failed=true user_id=-1"
+}
+
+/// Keeps what is written, and takes at most this many bytes at once. After each time, it is full for the next two, and says
+/// so without waiting, if `is_full_between`.
+priv layer Kept(written: std.sync.Mutex<str>, most: u64, is_full_between: bool, calls: std.sync.Atomic<u64>): Output {
+    fn write(bytes: [u8]) -> u64 fails { std.os.Errno } {
+        if calls.fetch_add(1, .Relaxed) % 3 != 0 && is_full_between { fail std.os.Errno { code: std.os.EAGAIN } }
+        let count = std.num.min(most, bytes.len())
+        written.with() { mut text => text.push(miniflux_blood.text.from_bytes(bytes[0..count])) }
+        count
+    }
+}
+
+/// Writes the lines of the queue to an output as `Kept` describes it.
+priv fn write_to(written: std.sync.Mutex<str>, most: u64, is_full_between: bool, queue: std.sync.Channel<str>, size: std.sync.Mutex<Waiting>, more: std.sync.Atomic<u64>) needs { std.sys.Clock } {
+    provide { Kept(written, most, is_full_between, std.sync.Atomic.new(0)) } { provide { Busy(queue, size, more) } { write(queue, size) } }
+}
+
+/// Returns what `write` writes of these lines, which came before it started.
+priv fn written_late(added: [str], most: u64, is_full_between: bool) -> str {
+    let queue = lines()
+    defer queue.release()
+    let size = waiting()
+    defer { let _ = size.into_inner() }
+    for line in added { add(queue, size, line.clone()) }
+    queue.close()
+    let written = std.sync.Mutex.new("")
+    provide { std.sys.Clock.Test } { write_to(written, most, is_full_between, queue, size, std.sync.Atomic.new(0)) }
+    written.into_inner()
+}
+
+priv fn lost(count: u64) -> str { "level=WARN msg=\"Lines of the log are lost because they could not be written in time\" count=$count\n" }
+
+test "the log says how many lines had no room, as soon as it can" {
+    let added = ["line" for _ in 0..MOST_LINES + 3]
+    assert written_late(added, 1000, false) == "line\n${lost(3)}${"line\n".repeat(MOST_LINES - 1)}"
+}
+
+test "long lines have no more room than short ones, but one always has" {
+    let long = "a".repeat(MOST_BYTES / 2)
+    let longer = "b".repeat(MOST_BYTES * 2)
+    assert written_late([long.clone(), long.clone(), "c"], std.u64.MAX, false) == "$long\n${lost(1)}$long\n"
+    assert written_late([longer.clone(), "c"], std.u64.MAX, false) == "$longer\n${lost(1)}"
+}
+
+test "an output that takes a part of a line gets the rest later, and nothing twice" {
+    for is_full_between in [false, true] { assert written_late(["first line", "second"], 4, is_full_between) == "first line\nsecond\n" }
+}
+
+/// Lets two lines come whenever one is written, as long as some are left.
+priv layer Busy(queue: std.sync.Channel<str>, size: std.sync.Mutex<Waiting>, left: std.sync.Atomic<u64>): Output needs { Output } {
+    fn write(bytes: [u8]) -> u64 fails { std.os.Errno } {
+        for _ in 0..2 {
+            if left.load(.Relaxed) > 0 {
+                add(queue, size, "line")
+                if left.fetch_sub(1, .Relaxed) == 1 { queue.close() }
+            }
+        }
+        Output.write(bytes)?
+    }
+}
+
+test "new losses are told only after the lines that waited" {
+    let queue = lines()
+    defer queue.release()
+    let size = waiting()
+    defer { let _ = size.into_inner() }
+    for _ in 0..MOST_LINES + 1 { add(queue, size, "line") }
+    let kept = std.sync.Mutex.new("")
+    provide { std.sys.Clock.Test } { write_to(kept, std.u64.MAX, false, queue, size, std.sync.Atomic.new(300)) }
+    let (written, told, missing): (u64, u64, u64) = (0, 0, 0)
+    for line in kept.into_inner().split("\n") {
+        if line == "line" { written += 1 } else if line != "" {
+            told += 1
+            missing += std.num.parse_u64(line.split("count=")[1])?
+        }
+    }
+    assert told == 2
+    assert written + missing == MOST_LINES + 301
+}
+
+test "the end waits for a reader that goes on, but not without an end" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // How many parts are written, one each second, and how long the end waits then.
+        for (parts, expected, seconds) in [(0u64, false, 2u64), (5, true, 5), (100, false, 30)] {
+            let size = waiting()
+            defer { let _ = size.into_inner() }
+            size.with() { mut now => now.bytes = 1 }
+            let start = std.sys.Clock.now()
+            scope {
+                let writing = fork {
+                    for part in 1..=parts {
+                        std.tasks.sleep(std.time.seconds(1)) catch { std.tasks.Cancelled { .. } => break }
+                        size.with() { mut now =>
+                            now.writes = part
+                            if part == parts && expected { now.bytes = 0 }
+                        }
+                    }
+                }
+                assert finish(size) == expected
+                writing.cancel()
+            }
+            assert (std.sys.Clock.now() - start) / 1_000_000_000 == seconds
+        }
+    }
+}
+
+test "a long value is cut between two characters, and says so" {
+    let most = "a".repeat(LONGEST_VALUE)
+    assert line_of(.Info, "x", [.Str("user_agent", most)]) == "level=INFO msg=x user_agent=$most"
+    let more = "${most}a"
+    assert line_of(.Info, "x", [.Str("user_agent", more)]) == "level=INFO msg=x user_agent=$most...[cut]"
+    for (before, fits) in [(1u64, false), (3, false), (4, true)] {
+        // The last character starts this many bytes before the limit, and has four.
+        let start = "a".repeat(LONGEST_VALUE - before)
+        assert shortened("$start\u{1f44b}a") == (if fits { "$start\u{1f44b}...[cut]" } else { "$start...[cut]" })
+    }
+    assert shortened("${"a".repeat(LONGEST_VALUE - 2)}\u{e9}") == "${"a".repeat(LONGEST_VALUE - 2)}\u{e9}"
+}

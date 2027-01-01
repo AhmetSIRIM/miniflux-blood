@@ -1,0 +1,35 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.server
+
+/// A request with these headers.
+priv fn request(method: str, path: str, headers: Vec<(str, str)>) -> Request {
+    Request {
+        method: method.clone(), escaped_path: path.clone(), path: path.clone(), query: "",
+        headers: [Header { name: header.0.clone(), value: std.bytes.of_str(header.1) } for header in headers],
+    }
+}
+
+test "the login with a password follows Go" {
+    for (value, expected) in [
+        ("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==", "Aladdin/open sesame"), ("BASIC QWxhZGRpbjpvcGVuIHNlc2FtZQ==", "Aladdin/open sesame"),
+        ("Basic QWxhZGRpbjpvcGVuIHNlc2FtZR==", "Aladdin/open sesame"), ("Basic YTpiOmM=", "a/b:c"), ("Basic Og==", "/"),
+        ("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ", "none"), ("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=", "none"), ("Basic YTpi====", "none"), ("Basic YTo=YTpi", "none"),
+        ("Basic  YTpi", "none"), ("Basic YWRtaW4=", "none"), ("BasicYTpi", "none"), ("Basic ", "none"), ("Bas", "none"), ("Bearer YTpi", "none"), ("", "none"),
+    ] {
+        let found = match request("GET", "/", [("authorization", value.clone())]).credentials() {
+            .Some(sent) => "${miniflux_blood.text.from_bytes(sent.username)}/${miniflux_blood.text.from_bytes(sent.password)}",
+            .None => "none",
+        }
+        assert found == expected
+    }
+}
+
+test "header lines are read as they came" {
+    let received = std.bytes.of_str("A: 1\r\nX-Many:\t two \r\nx-many:\r\nX-Many: \u{e9}:\r\n")
+    let headers = headers_in(received, std.bytes.Span { off: 0, len: 42 })
+    assert [header.name.clone() for header in headers] == ["A", "X-Many", "x-many", "X-Many"]
+    assert [miniflux_blood.text.from_bytes(header.value) for header in headers] == ["1", "two", "", "\u{e9}:"]
+}

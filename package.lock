@@ -65,6 +65,7 @@ Lock {
       name: "pool"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.30"
       commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
       hash: "blake3:8c04eb64354f2fe03f2dd55626daf3c5b47b79387dcb5b050960ee4e327e999c"
       path: "pkg/pool"

@@ -1,0 +1,5 @@
+namespace miniflux_blood.server
+
+test "more clients can be connected than a server of Blood takes by itself" {
+    assert settings(300).max_conns > http.ServerConfig {}.max_conns
+}

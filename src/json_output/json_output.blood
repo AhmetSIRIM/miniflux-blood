@@ -1,0 +1,31 @@
+// SPDX-FileCopyrightText: Copyright 2010 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// JSON as encoding/json of Go writes it, where `std.json` writes the same values in another way.
+namespace miniflux_blood.json_output
+
+/// Returns the value as JSON that can also stand inside of a web page.
+pub fn encode<T: std.Json>(value: T) -> str {
+    // These characters only occur in strings, never between them.
+    std.json.encode(value).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+/// Returns the number with an exponent only if it is very large or very small, or none if JSON cannot have it.
+pub fn number(value: f64) -> Option<str> {
+    if value != value || value == std.f64.INFINITY || value == -std.f64.INFINITY { return .None }
+    let text = std.json.encode(value)
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    let (digits, exponent): (str, i64) = match miniflux_blood.text.cut(text[sign.len()..text.len()], "e") {
+        .Some((before, after)) => (before.clone(), std.num.parse_i64(after) ?? 0),
+        .None => (text[sign.len()..text.len()].clone(), 0),
+    }
+    if digits.ends_with(".0") { digits = digits[0..digits.len() - 2].clone() }
+    if exponent == 0 { return .Some("$sign$digits") }
+    if exponent < -6 || exponent >= 21 { return .Some("$sign${digits}e${if exponent > 0 { "+" } else { "" }}$exponent") }
+    let (whole, part) = match miniflux_blood.text.cut(digits, ".") { .Some((whole, part)) => (whole.clone(), part.clone()), .None => (digits.clone(), "") }
+    if exponent < 0 { return .Some("${sign}0.${"0".repeat((-exponent - 1).to_u64())}$whole$part") }
+    let count = exponent.to_u64()
+    if part.len() <= count { return .Some("$sign$whole$part${"0".repeat(count - part.len())}") }
+    .Some("$sign$whole${part[0..count]}.${part[count..part.len()]}")
+}

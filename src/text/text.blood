@@ -13,6 +13,12 @@ pub fn trim_bytes(text: [u8]) -> Vec<u8> {
     text[from..last_not_space(text, from)].to_vec()
 }
 
+/// Returns what stands before and after the first mark, or none if the text does not have it.
+pub fn cut(text: str, mark: str) -> Option<(str, str)> {
+    let .Ok(pair) = try text.split_once(mark) else { return .None }
+    .Some((pair.before, pair.after))
+}
+
 /// Whether the bytes are a single character that is a space.
 pub fn is_space(character: [u8]) -> bool {
     let decoded = std.bytes.decode_utf8_at(character, 0) catch { std.Malformed { .. } => return false }
@@ -72,4 +78,22 @@ pub fn from_bytes(bytes: [u8]) -> str {
         at += size
     }
     out
+}
+
+/// Whether Go prints the character as it is. Of the spaces, this is only the one of ASCII.
+pub fn is_printable(char: std.text.Char) -> bool { is_in(char, PRINTABLE) }
+
+/// Whether the character is in one of the groups Letter and Number of Unicode. `std.text.is_alphanumeric` also takes
+/// marks that only stand on a letter.
+pub fn is_letter_or_number(char: std.text.Char) -> bool { is_in(char, LETTERS_AND_NUMBERS) }
+
+priv fn is_in(char: u32, ranges: [(u32, u32)]) -> bool {
+    let at = ranges.partition_point(|range| range.1 < char)
+    at < ranges.len() && ranges[at].0 <= char
+}
+
+/// Says in the words of Go why the system refused something.
+pub fn reason_of(kind: std.sys.IoKind) -> str {
+    let text = kind.message()
+    "${text[0..1].lower()}${text[1..text.len()]}"
 }

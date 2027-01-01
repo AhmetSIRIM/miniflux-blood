@@ -1,0 +1,196 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// The settings of Miniflux for its server. Those for the database are in `miniflux_blood.database`.
+namespace miniflux_blood.config
+
+pub struct Failure { pub message: str }
+
+/// What the environment says. It can hold a password, so it has no `Show`.
+pub struct Config {
+    pub admin_username: str = "",
+    pub admin_password: str = "",
+    /// What comes before the path of every page, without escapes, or "".
+    pub base_path: str = "",
+    pub creates_admin: bool = false,
+    pub disables_api: bool = false,
+    pub disables_hsts: bool = false,
+    pub disables_local_auth: bool = false,
+    pub is_https: bool = false,
+    pub listen_addresses: Vec<str>,
+    pub log_level: std.log.Level = .Info,
+    /// Whether the log goes to the standard output, and not to the errors.
+    pub logs_to_output: bool = false,
+    pub maintenance_message: str = "Miniflux is currently under maintenance",
+    pub is_in_maintenance: bool = false,
+    pub runs_migrations: bool = false,
+    pub timeout_seconds: u64 = 300,
+}
+
+/// The settings that matter only for the checks at the end.
+priv struct Rest {
+    priv base_url: str = "http://localhost",
+    priv port: str = "",
+    priv oauth2_provider: str = "",
+    priv oidc_endpoint: str = "",
+    priv has_webauthn: bool = false,
+}
+
+pub fn Config.from_environment() -> Config needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let variables: Vec<(str, str)> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let name = miniflux_blood.text.trim(miniflux_blood.text.from_bytes(entry.key))
+        if is_text(name) && !std.bytes.is_valid_utf8(entry.value) { fail Failure { message: "the environment variable $name is no UTF-8 text" } }
+        variables.push((miniflux_blood.text.from_bytes(entry.key), miniflux_blood.text.from_bytes(entry.value)))
+    }
+    config_of(variables)?
+}
+
+/// Whether the program would use this setting with other characters in it if it were no UTF-8.
+priv fn is_text(name: str) -> bool {
+    name is "ADMIN_PASSWORD" | "ADMIN_PASSWORD_FILE" | "ADMIN_USERNAME" | "ADMIN_USERNAME_FILE" | "BASE_URL" | "MAINTENANCE_MESSAGE"
+}
+
+/// Reads the variables in the order that the environment has them, because Miniflux reports the first mistake.
+pub fn config_of(variables: Vec<(str, str)>) -> Config needs { std.sys.Fs } fails { Failure } {
+    let config = Config { listen_addresses: ["127.0.0.1:8080"] }
+    let rest = Rest {}
+    for (name, value) in variables { read(mut config, mut rest, miniflux_blood.text.trim(name), miniflux_blood.text.trim(value))? }
+    config.base_path = base_path_of(rest.base_url)?
+    if rest.port != "" { config.listen_addresses = [":${rest.port}"] }
+    check(config, rest)?
+    config
+}
+
+priv fn read(mut config: Config, mut rest: Rest, name: str, value: str) needs { std.sys.Fs } fails { Failure } {
+    match name {
+        "ADMIN_USERNAME" => config.admin_username = text(value, config.admin_username),
+        "ADMIN_USERNAME_FILE" => config.admin_username = secret_in(name, value)?,
+        "ADMIN_PASSWORD" => config.admin_password = text(value, config.admin_password),
+        "ADMIN_PASSWORD_FILE" => config.admin_password = secret_in(name, value)?,
+        "BASE_URL" => rest.base_url = text(value, rest.base_url),
+        "CREATE_ADMIN" => config.creates_admin = is_on(name, value, config.creates_admin)?,
+        "DISABLE_API" => config.disables_api = is_on(name, value, config.disables_api)?,
+        "DISABLE_HSTS" => config.disables_hsts = is_on(name, value, config.disables_hsts)?,
+        "DISABLE_LOCAL_AUTH" => config.disables_local_auth = is_on(name, value, config.disables_local_auth)?,
+        "HTTPS" => config.is_https = is_on(name, value, config.is_https)?,
+        // No page reads a body, so there is nothing else to do with it.
+        "HTTP_SERVER_MAX_BODY_SIZE" => { let _ = at_least_one(name, value)? },
+        "HTTP_SERVER_TIMEOUT" => config.timeout_seconds = at_least_one(name, value)?,
+        "LISTEN_ADDR" => config.listen_addresses = if value == "" { config.listen_addresses.clone() } else { list(value) },
+        "LOG_LEVEL" => config.log_level = level(choice(name, value, ["debug", "info", "warning", "error"])?),
+        "MAINTENANCE_MESSAGE" => config.maintenance_message = text(value, config.maintenance_message),
+        "MAINTENANCE_MODE" => config.is_in_maintenance = is_on(name, value, config.is_in_maintenance)?,
+        "OAUTH2_PROVIDER" => rest.oauth2_provider = choice(name, value, ["oidc", "google"])?,
+        "OAUTH2_OIDC_DISCOVERY_ENDPOINT" => rest.oidc_endpoint = text(value, rest.oidc_endpoint),
+        "PORT" => {
+            let port = number(name, value)?
+            if port < 1 || port > 65535 { fail invalid(name, "value must be between 1 and 65535") }
+            // As it was written, because Miniflux prints it like this.
+            rest.port = value.clone()
+        },
+        "RUN_MIGRATIONS" => config.runs_migrations = is_on(name, value, config.runs_migrations)?,
+        "WEBAUTHN" => rest.has_webauthn = is_on(name, value, rest.has_webauthn)?,
+        // MINIFLUX-BLOOD-PATCH-6
+        //
+        // What this patch does: It refuses the settings that trust a client because of its address, because the HTTP
+        // server of Blood does not tell this address.
+        //
+        // What this patch affects, side effects included: The server does not start with these settings. Without them, it
+        // trusts nobody: `X-Forwarded-For`, `X-Real-Ip` and `X-Forwarded-Proto` are ignored, and `client_ip` is empty in
+        // the log.
+        //
+        // Remove this patch when Blood fixes: https://github.com/anomalyco/blood/issues/315
+        "AUTH_PROXY_HEADER" | "TRUSTED_REVERSE_PROXY_NETWORKS" => if value != "" || name == "TRUSTED_REVERSE_PROXY_NETWORKS" { fail Failure { message: "$name is not supported: this server does not know the address of a client" } },
+        // Without these, the server would do something else than what it was told to do.
+        "CERT_DOMAIN" | "CERT_FILE" | "KEY_FILE" => if value != "" { fail Failure { message: "$name is not supported: this server has no TLS, so put it behind a proxy that has" } },
+        "DISABLE_HTTP_SERVICE" => if is_on(name, value, false)? { fail Failure { message: "$name is not supported: this program has no other service" } },
+        "LOG_DATE_TIME" => if is_on(name, value, false)? { fail Failure { message: "$name is not supported: the log has no times" } },
+        "LOG_FORMAT" => if choice(name, value, ["text", "json"])? == "json" { fail Failure { message: "$name=json is not supported" } },
+        "LOG_FILE" => match value {
+            "stdout" => config.logs_to_output = true,
+            "stderr" => config.logs_to_output = false,
+            "" => (),
+            _ => fail Failure { message: "$name is not supported with the name of a file, only with stdout and stderr" },
+        },
+        _ => (),
+    }
+}
+
+priv fn check(config: Config, rest: Rest) fails { Failure } {
+    if rest.oauth2_provider == "oidc" && rest.oidc_endpoint == "" { fail Failure { message: "OAUTH2_OIDC_DISCOVERY_ENDPOINT must be configured when using the OIDC provider" } }
+    if config.disables_local_auth && rest.oauth2_provider == "" && !rest.has_webauthn {
+        fail Failure { message: "DISABLE_LOCAL_AUTH is enabled but none of OAUTH2_PROVIDER, AUTH_PROXY_HEADER, or WEBAUTHN is set. Please enable at least one authentication source" }
+    }
+}
+
+priv fn base_path_of(text: str) -> str fails { Failure } {
+    let address = if text.ends_with("/") { text[0..text.len() - 1].clone() } else { text.clone() }
+    let parsed = miniflux_blood.url.Url.parse(address) catch { miniflux_blood.url.Malformed { reason } => fail Failure { message: "invalid BASE_URL: $reason" } }
+    if parsed.scheme != "http" && parsed.scheme != "https" { fail Failure { message: "BASE_URL scheme must be http or https" } }
+    let plain = miniflux_blood.url.plain_path(parsed.path) catch { miniflux_blood.url.Malformed { reason } => fail Failure { message: "invalid BASE_URL: $reason" } }
+    let path = miniflux_blood.text.from_bytes(plain)
+    if !std.bytes.is_valid_utf8(plain) || !miniflux_blood.url.can_be_base(path) || !is_routed(path) {
+        fail Failure { message: "BASE_URL has a path that is not supported: ${parsed.path}" }
+    }
+    path
+}
+
+/// Whether the router of Blood takes requests for pages below this path.
+priv fn is_routed(path: str) -> bool {
+    for byte in std.bytes.of_str(path) { if byte < ' ' || byte == 0x7f || byte == '\\' { return false } }
+    for segment in path.split("/") { if segment.ends_with(".") { return false } }
+    true
+}
+
+priv fn invalid(name: str, reason: str) -> Failure { Failure { message: "invalid value for key $name: $reason" } }
+
+priv fn text(value: str, default: str) -> str { if value == "" { default.clone() } else { value.clone() } }
+
+priv fn is_on(name: str, value: str, default: bool) -> bool fails { Failure } {
+    match miniflux_blood.text.lower(value) {
+        "" => default,
+        "1" | "yes" | "true" | "on" => true,
+        "0" | "no" | "false" | "off" => false,
+        lowered => fail Failure { message: "invalid boolean value for key $name: invalid boolean value: ${miniflux_blood.log.quoted(lowered)}" },
+    }
+}
+
+priv fn number(name: str, value: str) -> i64 fails { Failure } {
+    std.num.parse_i64(value) catch { _ => fail invalid(name, "value must be an integer") }
+}
+
+priv fn at_least_one(name: str, value: str) -> u64 fails { Failure } {
+    let number = number(name, value)?
+    if number < 1 { fail invalid(name, "value must be greater or equal than 1") }
+    number.to_u64()
+}
+
+priv fn choice(name: str, value: str, choices: Vec<str>) -> str fails { Failure } {
+    for choice in choices { if value == choice { return value.clone() } }
+    fail invalid(name, "value must be one of: ${std.text.join(choices, ", ")}")
+}
+
+priv fn level(name: str) -> std.log.Level {
+    match name { "debug" => .Debug, "warning" => .Warn, "error" => .Error, _ => .Info }
+}
+
+/// Returns what stands between the commas, without repetitions.
+priv fn list(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in value.split(",") {
+        let item = miniflux_blood.text.trim(piece)
+        if item != "" && !out.contains(item) { out.push(item) }
+    }
+    out
+}
+
+priv fn secret_in(name: str, path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let source = "error reading secret file for key $name"
+    let content = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Failure { message: "$source: open $path: ${miniflux_blood.text.reason_of(kind)}" } }
+    if !std.bytes.is_valid_utf8(content) { fail Failure { message: "$source: secret file is no UTF-8 text" } }
+    let secret = miniflux_blood.text.trim(miniflux_blood.text.from_bytes(content))
+    if secret == "" { fail Failure { message: "$source: secret file is empty" } }
+    secret
+}

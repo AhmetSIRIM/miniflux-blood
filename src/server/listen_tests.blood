@@ -1,0 +1,28 @@
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.server
+
+test "a port is read as by Go" {
+    for (address, expected) in [
+        ("127.0.0.1:8080", "127.0.0.1 8080"), (":+8080", " 8080"), ("[::1]:http", "::1 80"), ("localhost:", "localhost 0"), (":00080", " 80"),
+        (":-5", "listen tcp: address -5: invalid port"), (":+70000", "listen tcp: address +70000: invalid port"), (":+", "listen tcp: lookup tcp/+: unknown port"), (":a", "listen tcp: lookup tcp/a: unknown port"),
+        ("nowhere", "listen tcp: address nowhere: missing port in address"), ("[::1]1", "listen tcp: address [::1]1: missing port in address"),
+    ] {
+        let found = match try split_host_port(address) { .Ok((host, port)) => "$host $port", .Err(failure) => failure.message }
+        assert found == expected
+    }
+}
+
+test "a bracket in the wrong place is named as by Go" {
+    for (address, expected) in [
+        ("127.0.0.1]:80", "unexpected ']' in address"), ("x:1]", "unexpected ']' in address"), ("[::1]:1]", "unexpected ']' in address"), ("a[b:1", "unexpected '[' in address"),
+        ("[[::1]:1", "unexpected '[' in address"), ("[::1]:1[", "unexpected '[' in address"), ("[127.0.0.1:1", "missing ']' in address"), ("[::1", "missing ']' in address"),
+        ("[::1]", "missing port in address"), ("[::1]]:1", "missing port in address"), ("[::1]x:1", "missing port in address"), ("[a]b]:1", "missing port in address"),
+        ("a]", "missing port in address"), ("[a]:b:1", "too many colons in address"), ("a:b:1", "too many colons in address"),
+    ] {
+        let found = match try split_host_port(address) { .Ok((host, port)) => "$host $port", .Err(failure) => failure.message }
+        assert found == "listen tcp: address $address: $expected"
+    }
+}

@@ -1,0 +1,253 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Reads and writes the users. The queries that read a whole user are those of Miniflux byte for byte, because PostgreSQL
+/// names the place of a mistake, and the log repeats it.
+namespace miniflux_blood.storage
+
+pub struct Failure { pub message: str }
+
+/// A user as the API shows it.
+@derive(sql.Row, std.Json)
+pub struct User {
+    pub id: i64,
+    pub username: str,
+    pub theme: str,
+    pub language: str,
+    pub timezone: str,
+    @std.Json(rename: "entry_sorting_direction") pub entry_direction: str,
+    @std.Json(rename: "entry_sorting_order") pub entry_order: str,
+    pub stylesheet: str,
+    pub custom_js: str,
+    pub external_font_hosts: str,
+    pub google_id: str,
+    pub openid_connect_id: str,
+    pub entries_per_page: i64,
+    pub gesture_nav: str,
+    pub last_login_at: Option<str>,
+    pub display_mode: str,
+    pub default_reading_speed: i64,
+    pub cjk_reading_speed: i64,
+    pub default_home_page: str,
+    pub categories_sorting_order: str,
+    @std.Json(raw) pub media_playback_rate: str,
+    pub block_filter_entry_rules: str,
+    pub keep_filter_entry_rules: str,
+    pub mark_read_on_view: bool,
+    pub mark_read_on_media_player_completion: bool,
+    pub always_open_external_links: bool,
+    pub open_external_links_in_new_tab: bool,
+    pub keyboard_shortcuts: bool,
+    pub show_reading_time: bool,
+    pub entry_swipe: bool,
+    pub is_admin: bool,
+}
+
+/// The hash of a password that nobody has. Comparing with it takes as long as with the one of a user.
+priv const DUMMY_HASH: str = "$$2a$$10$$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+
+pub fn user_by_id(id: i64) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    fetch_user(r"
+		SELECT
+			id,
+			username,
+			is_admin,
+			theme,
+			language,
+			timezone,
+			entry_direction,
+			entries_per_page,
+			keyboard_shortcuts,
+			show_reading_time,
+			entry_swipe,
+			gesture_nav,
+			last_login_at,
+			stylesheet,
+			custom_js,
+			external_font_hosts,
+			google_id,
+			openid_connect_id,
+			display_mode,
+			entry_order,
+			default_reading_speed,
+			cjk_reading_speed,
+			default_home_page,
+			categories_sorting_order,
+			mark_read_on_view,
+			mark_read_on_media_player_completion,
+			media_playback_rate,
+			block_filter_entry_rules,
+			keep_filter_entry_rules,
+			always_open_external_links,
+			open_external_links_in_new_tab
+		FROM
+			users
+		WHERE
+			id = $1
+	", sql.int(id))?
+}
+
+pub fn user_by_name(username: str) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    fetch_user(r"
+		SELECT
+			id,
+			username,
+			is_admin,
+			theme,
+			language,
+			timezone,
+			entry_direction,
+			entries_per_page,
+			keyboard_shortcuts,
+			show_reading_time,
+			entry_swipe,
+			gesture_nav,
+			last_login_at,
+			stylesheet,
+			custom_js,
+			external_font_hosts,
+			google_id,
+			openid_connect_id,
+			display_mode,
+			entry_order,
+			default_reading_speed,
+			cjk_reading_speed,
+			default_home_page,
+			categories_sorting_order,
+			mark_read_on_view,
+			mark_read_on_media_player_completion,
+			media_playback_rate,
+			block_filter_entry_rules,
+			keep_filter_entry_rules,
+			always_open_external_links,
+			open_external_links_in_new_tab
+		FROM
+			users
+		WHERE
+			username=LOWER($1)
+	", sql.text(username))?
+}
+
+pub fn user_by_api_key(token: [u8]) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    fetch_user(r"
+		SELECT
+			u.id,
+			u.username,
+			u.is_admin,
+			u.theme,
+			u.language,
+			u.timezone,
+			u.entry_direction,
+			u.entries_per_page,
+			u.keyboard_shortcuts,
+			u.show_reading_time,
+			u.entry_swipe,
+			u.gesture_nav,
+			u.last_login_at,
+			u.stylesheet,
+			u.custom_js,
+			u.external_font_hosts,
+			u.google_id,
+			u.openid_connect_id,
+			u.display_mode,
+			u.entry_order,
+			u.default_reading_speed,
+			u.cjk_reading_speed,
+			u.default_home_page,
+			u.categories_sorting_order,
+			u.mark_read_on_view,
+			u.mark_read_on_media_player_completion,
+			media_playback_rate,
+			u.block_filter_entry_rules,
+			u.keep_filter_entry_rules,
+			u.always_open_external_links,
+			u.open_external_links_in_new_tab
+		FROM
+			users u
+		INNER JOIN
+			api_keys ON api_keys.user_id=u.id
+		WHERE
+			api_keys.token_hash = $1
+	", sql.bytes(std.crypto.sha256(token)))?
+}
+
+priv fn fetch_user(query: str, move wanted: sql.Val) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let found = sql.query_opt<User>(query, [wanted]) catch { e => fail Failure { message: "store: unable to fetch user: ${miniflux_blood.database.reason(e, query)}" } }
+    let .Some(user) = found else { return .None }
+    let rate = std.num.parse_f64(user.media_playback_rate) catch { _ => fail Failure { message: "store: unable to fetch user: the playback rate is no number" } }
+    let .Some(number) = miniflux_blood.json_output.number(rate) else { fail Failure { message: "json: unsupported value: ${user.media_playback_rate}" } }
+    user.media_playback_rate = number
+    if user.last_login_at is .Some(at) { user.last_login_at = .Some(time_of(at)?) }
+    .Some(user)
+}
+
+/// Writes a time of PostgreSQL, such as "2025-01-31 10:20:30.5+02", as Go does it in JSON.
+priv fn time_of(text: str) -> str fails { Failure } {
+    let is_usual = text.len() > 19 && text.byte(4) == '-' && text.byte(10) == ' ' && !text.contains("BC")
+    if !is_usual { fail Failure { message: "json: the time $text is outside of the years 0 to 9999" } }
+    let rest = text[19..text.len()].clone()
+    let at: u64 = 0
+    while at < rest.len() && rest.byte(at) != '+' && rest.byte(at) != '-' { at += 1 }
+    let zone = rest[at..rest.len()].clone()
+    // Go leaves out the seconds that the time zones of old times have.
+    if zone.len() > 6 { zone = zone[0..6].clone() }
+    if zone.len() == 3 { zone.push(":00") }
+    if zone == "+00:00" { zone = "Z" }
+    "${text[0..10]}T${text[11..19]}${rest[0..at]}$zone"
+}
+
+/// Returns the hash of the password of a user, or none if there is no such user.
+pub fn password_hash(username: str) -> Option<str> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "SELECT password FROM users WHERE username=$$1"
+    sql.scalar_opt<str>(query, [sql.text(miniflux_blood.text.lower(username))]) catch {
+        e => fail Failure { message: "store: unable to fetch user: ${miniflux_blood.database.reason(e, query)}" },
+    }
+}
+
+/// Whether the password has this hash. It takes the same time without one. No password has a hash that is not of bcrypt.
+pub fn is_password(password: [u8], hash: Option<str>) -> bool {
+    let fits = try miniflux_blood.bcrypt.matches(hash ?? DUMMY_HASH, password)
+    fits is .Ok(true) && hash is .Some(_)
+}
+
+pub fn set_last_login(user_id: i64) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "UPDATE users SET last_login_at=now() WHERE id=$$1"
+    let _ = sql.exec(query, [sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to update last login date: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
+pub fn set_key_used(user_id: i64, token: [u8]) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "UPDATE api_keys SET last_used_at=now() WHERE user_id=$$1 and token_hash=$$2"
+    let _ = sql.exec(query, [sql.int(user_id), sql.bytes(std.crypto.sha256(token))]) catch {
+        e => fail Failure { message: "store: unable to update last used date for API key: ${miniflux_blood.database.reason(e, query)}" },
+    }
+}
+
+pub fn user_exists(username: str) -> bool needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "SELECT true FROM users WHERE username=LOWER($$1) LIMIT 1"
+    let found = sql.scalar_opt<bool>(query, [sql.text(username)]) catch { e => fail Failure { message: "store: unable to find the user: ${miniflux_blood.database.reason(e, query)}" } }
+    found is .Some(_)
+}
+
+@derive(sql.Row)
+pub struct NewUser { pub id: i64, pub username: str }
+
+/// Creates a user with its first category and its settings for other services.
+pub fn create_admin(username: str, password: str) -> NewUser needs { sql.Db, sql.pg.Pg, std.sys.Random } fails { Failure } {
+    let hash = miniflux_blood.bcrypt.hash(password) catch {
+        miniflux_blood.bcrypt.TooLong => fail Failure { message: "bcrypt: password length exceeds 72 bytes" },
+        std.os.Errno { .. } => fail Failure { message: "the system gives no random numbers" },
+    }
+    // One query, so that a failure leaves nothing behind.
+    let query = r"
+		WITH new_user AS (
+			INSERT INTO users (username, password, is_admin, google_id, openid_connect_id) VALUES (LOWER($1), $2, true, '', '') RETURNING id, username
+		), new_category AS (
+			INSERT INTO categories (user_id, title) SELECT id, 'All' FROM new_user
+		), new_integration AS (
+			INSERT INTO integrations (user_id) SELECT id FROM new_user
+		)
+		SELECT id, username FROM new_user
+	"
+    sql.query_one<NewUser>(query, [sql.text(username), sql.text(hash)]) catch { e => fail Failure { message: "store: unable to create user: ${miniflux_blood.database.reason(e, query)}" } }
+}

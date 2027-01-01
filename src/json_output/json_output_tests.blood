@@ -1,0 +1,14 @@
+namespace miniflux_blood.json_output
+
+test "a string cannot end the script that it stands in" {
+    assert encode("</script>&\u{2028}\u{2029}") == r#""\u003c/script\u003e\u0026\u2028\u2029""#
+    assert encode("\"\\\n\r\t\u{8}\u{c}\u{1}\u{7f}\u{e9}") == "\"\\\"\\\\\\n\\r\\t\\b\\f\\u0001\u{7f}\u{e9}\""
+}
+
+test "numbers have the form of Go" {
+    for (value, expected) in [
+        (1.0f64, "1"), (1.25f64, "1.25"), (-0.5f64, "-0.5"), (0.0f64, "0"), (-0.0f64, "-0"), (100000000000000000000.0f64, "100000000000000000000"), (1e21f64, "1e+21"), (1.5e300f64, "1.5e+300"),
+        (0.000001f64, "0.000001"), (0.00000123f64, "0.00000123"), (1e-7f64, "1e-7"), (123456789.5f64, "123456789.5"), (1.2345e20f64, "123450000000000000000"),
+    ] { assert number(value) == .Some(expected.clone()) }
+    assert number(std.f64.INFINITY) is .None
+}

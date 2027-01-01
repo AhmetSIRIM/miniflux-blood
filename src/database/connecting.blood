@@ -1,0 +1,27 @@
+/// Writes to the log why a connection to the database failed.
+///
+/// The pool only says that it failed. These layers stand between it and the network, and see the reason.
+namespace miniflux_blood.database
+
+pub layer LoggedDns: std.sys.Dns needs { std.Log, std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        try { std.sys.Dns.resolve(host)? } catch { e => { tell("$e"); fail e } }
+    }
+    ..
+}
+
+pub layer LoggedNet: std.sys.Net needs { std.Log, std.sys.Net } {
+    fn connect(address: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        try { std.sys.Net.connect(address, timeout)? } catch { e => { tell("$e"); fail e } }
+    }
+    ..
+}
+
+pub layer LoggedTls: tls.Tls needs { std.Log, tls.Tls } {
+    fn step(connection: tls.Conn, mut read: Vec<u8>, mut written: Vec<u8>) -> tls.Step fails { tls.Error } {
+        try { tls.Tls.step(connection, mut read, mut written)? } catch { e => { tell("$e"); fail e } }
+    }
+    ..
+}
+
+priv fn tell(reason: str) needs { std.Log } { std.Log.warn("Unable to connect to the database", [.Str("error", reason)]) }

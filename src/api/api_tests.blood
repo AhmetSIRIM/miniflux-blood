@@ -1,0 +1,122 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.api
+
+/// Knows no mistake of the database server.
+priv layer StubPg: sql.pg.Pg {
+    fn begin_with(_options: pg.TxOptions) -> u64 fails { sql.Error } { fail .Internal }
+    fn notify(_channel: str, _payload: str) fails { sql.Error } { fail .Internal }
+    fn stats() -> pool.Stats { pool.Stats { idle: 0, in_use: 0, max_size: 0, hits: 0, misses: 0, evicted_idle: 0, evicted_lifetime: 0, invalidated: 0, rejected_full: 0 } }
+    fn last_server_error() -> Option<pg.ServerError> { .None }
+    fn clear_stmt_caches() {}
+}
+
+priv fn site(variables: Vec<(str, str)>) -> miniflux_blood.server.Site {
+    provide { std.sys.Fs.Empty } {
+        miniflux_blood.server.Site {
+            config: miniflux_blood.config.config_of(variables) ?? miniflux_blood.config.Config { listen_addresses: [], disables_api: true },
+            arch: .Some(.Aarch64),
+        }
+    }
+}
+
+/// A request with these headers.
+priv fn request(method: str, path: str, headers: Vec<(str, str)>) -> miniflux_blood.server.Request {
+    miniflux_blood.server.Request {
+        method: method.clone(), escaped_path: path.clone(), path: path.clone(), query: "",
+        headers: [miniflux_blood.server.Header { name: header.0.clone(), value: std.bytes.of_str(header.1) } for header in headers],
+    }
+}
+
+/// The name "admin" and the password "password".
+priv const LOGIN: (str, str) = ("Authorization", "Basic YWRtaW46cGFzc3dvcmQ=")
+
+priv fn outcome(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    early_answer(request, site) ?? answer(request, site, std.sync.Semaphore.new(1))
+}
+
+test "a browser may ask from every website" {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null } {
+        let reply = outcome(request("OPTIONS", "/v1/users", []), site([]))
+        assert reply.status == 204
+        for header in [
+            ("Access-Control-Allow-Origin", "*"), ("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"),
+            ("Access-Control-Allow-Headers", "X-Auth-Token, Authorization, Content-Type, Accept"), ("Access-Control-Max-Age", "3600"),
+        ] { assert reply.headers.contains(header) }
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+test "no password is checked if that way to log in is off" {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null } {
+        let reply = outcome(request("GET", "/v1/me", [LOGIN]), site([("DISABLE_LOCAL_AUTH", "1"), ("WEBAUTHN", "1")]))
+        assert reply.status == 401
+        assert reply.headers.contains(("WWW-Authenticate", "Basic realm=\"Restricted\""))
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+test "what the login needs is known before the database is asked" {
+    for (header, expected) in [
+        (LOGIN, "asks"), (("X-Auth-Token", "key"), "asks"), (("Authorization", "Basic YWRtaW46/w=="), "asks"), (("Authorization", "Basic YWRtaW46"), "401"), (("Authorization", "Basic OnBhc3N3b3Jk"), "401"),
+        (("Authorization", "Basic /zpwYXNzd29yZA=="), "401"), (("Authorization", "Bearer key"), "401"), (("X-Auth-Token", ""), "401"),
+    ] {
+        provide { std.Log.Sim } {
+            let found = match early_answer(request("GET", "/v1/me", [header.clone()]), site([])) { .Some(reply) => "${reply.status}", .None => "asks" }
+            assert found == expected
+            // Whoever answers in the end writes the lines.
+            assert (std.sim.Log.len() == 0) == (found == "asks")
+        }
+    }
+}
+
+test "another website cannot use the password that a browser knows" {
+    for (method, path) in [("POST", "/v1/users"), ("PUT", "/v1/users/1"), ("DELETE", "/v1/users/1")] {
+        for origin in ["https://attacker.example", "null"] {
+            provide { sql.Recorder(.Postgres), StubPg, std.Log.Null } {
+                assert outcome(request(method, path, [LOGIN, ("Origin", origin.clone())]), site([])).status == 403
+                assert sql.RecorderCtrl.call_count() == 0
+            }
+        }
+    }
+}
+
+test "a database that fails lets nobody in" {
+    for (header, status) in [(LOGIN, 401u16), (("X-Auth-Token", "key"), 500u16)] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Sim } {
+            sql.RecorderCtrl.push_rows_err(.Connection)
+            let reply = outcome(request("GET", "/v1/me", [header.clone()]), site([]))
+            assert reply.status == status
+            assert !reply.headers.contains(("WWW-Authenticate", "Basic realm=\"Restricted\"")) == (status == 500)
+            let found = false
+            for record in std.sim.Log.records() { if "$record".contains("driver: bad connection") { found = true } }
+            assert found
+        }
+    }
+}
+
+test "a user who does not exist is refused like a wrong password" {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Sim } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["password"], items: [] })
+        let reply = outcome(request("GET", "/v1/me", [LOGIN]), site([]))
+        assert reply.status == 401
+        assert miniflux_blood.text.from_bytes(reply.body) == r#"{"error_message":"access unauthorized"}"#
+        // The second query would look for the user.
+        assert sql.RecorderCtrl.call_count() == 1
+    }
+}
+
+test "the version has the fields of Miniflux in their order" {
+    let reply = version(request("GET", "/v1/version", []), site([]))
+    let text = miniflux_blood.text.from_bytes(reply.body)
+    assert reply.headers.contains(("Content-Type", "application/json"))
+    let at: u64 = 0
+    text = " $text"
+    for name in ["version", "commit", "build_date", "go_version", "compiler", "arch", "os"] {
+        let (before, _) = miniflux_blood.text.cut(text, "\"$name\":\"") ?? ("", "")
+        assert before.len() > at
+        at = before.len()
+    }
+}

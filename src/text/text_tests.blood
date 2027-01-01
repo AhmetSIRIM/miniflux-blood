@@ -18,3 +18,20 @@ test "each broken byte gives one replacement character" {
 }
 
 test "a zero width space is no space" { assert trim("\u{200b}a") == "\u{200b}a" }
+
+/// Returns how many characters fit, and a sum that depends on which ones.
+priv fn sum_of(fits: std.text.Char -> bool) -> (u32, u32) {
+    let sum: u32 = 0
+    let count: u32 = 0
+    for code in 0u32..0x110000 {
+        let .Some(char) = std.text.Char.check(code) else { continue }
+        sum = sum * 31 % 1_000_003
+        if fits(char) { sum += 1; count += 1 }
+    }
+    (sum, count)
+}
+
+test "the groups of characters are those of Go" {
+    assert sum_of(is_printable) == (968_374, 159_613)
+    assert sum_of(is_letter_or_number) == (21_752, 147_596)
+}

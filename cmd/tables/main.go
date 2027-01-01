@@ -2,7 +2,8 @@
 //
 // The encodings are those of the WHATWG Encoding Standard, as golang.org/x/net and golang.org/x/text have them. The
 // characters in names are those of appendix B of XML 1.0, fourth edition, and the entities those of HTML 4, as
-// encoding/xml has them. Miniflux uses the same packages.
+// encoding/xml has them. Which characters can be printed, and which are letters or numbers, is what the packages strconv
+// and unicode say. Miniflux uses the same packages.
 package main
 
 import (
@@ -21,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/net/html/charset"
@@ -35,6 +37,7 @@ func main() {
 		"src/charset/tables.blood":      charsetTables(),
 		"src/charset/wide_tables.blood": wideTables(),
 		"src/charset/sums_tests.blood":  wideSums(),
+		"src/text/tables.blood":         textTables(),
 		"src/xml/tables.blood":          xmlTables(),
 	} {
 		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
@@ -139,6 +142,41 @@ priv const NAME_REST: [(u32, u32); %d] = [
 priv const HTML_ENTITIES: [str; %d] = [
 %s]
 `, len(start), lines(start), len(rest), lines(rest), len(entities), lines(entities))
+}
+
+func textTables() string {
+	printable := rangesOf(strconv.IsPrint)
+	letters := rangesOf(func(char rune) bool { return unicode.IsLetter(char) || unicode.IsNumber(char) })
+	return fmt.Sprintf(`// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Written by cmd/tables from the tables of Go.
+namespace miniflux_blood.text
+
+/// Characters that Go prints as they are.
+priv const PRINTABLE: [(u32, u32); %d] = [
+%s]
+
+/// Letters and numbers.
+priv const LETTERS_AND_NUMBERS: [(u32, u32); %d] = [
+%s]
+`, len(printable), lines(printable), len(letters), lines(letters))
+}
+
+// rangesOf returns the characters that have a property.
+func rangesOf(has func(rune) bool) []string {
+	var texts []string
+	for from := rune(0); from <= unicode.MaxRune; from++ {
+		if !has(from) {
+			continue
+		}
+		to := from
+		for to < unicode.MaxRune && has(to+1) {
+			to++
+		}
+		texts = append(texts, fmt.Sprintf("(%#x, %#x)", from, to))
+		from = to
+	}
+	return texts
 }
 
 // nameRanges reads an unexported range table of encoding/xml, and joins ranges that touch.

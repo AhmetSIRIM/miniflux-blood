@@ -10,13 +10,13 @@ namespace miniflux_blood.database
 ///
 /// `sql.migrate` is not used, because it keeps its own table, and Miniflux could not go on with such a database.
 pub fn migrate(pool: sql.pg.Pool)
-    needs { crypto.Crypto, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
+    needs { crypto.Crypto, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Failure }
 {
     let migrations = migrations()
     let latest = migrations.len().to_i64()
     let current = current_version(pool)?
-    std.sys.Stdio.eprintln("level=INFO msg=\"Running database migrations\" current_version=$current latest_version=$latest")
+    std.Log.info("Running database migrations", [.Int("current_version", current), .Int("latest_version", latest)])
     if current < 0 { fail Failure { message: "the database has the version $current, which does not exist" } }
     for version in current..latest {
         migrate_to(pool, version + 1, migrations[version.to_u64()]) catch {
