@@ -3,6 +3,8 @@
 // Written by cmd/tables from the tables of Go.
 namespace miniflux_blood.charset
 
+// MINIFLUX-BLOOD-PATCH-5
+
 /// Where the characters of a run of four-byte sequences in GB18030 start: the number of the sequence, and the character.
 priv const GB18030_RUNS: [(u32, u32); 206] = [
     (0, 0x80), (36, 0xa5), (38, 0xa9), (45, 0xb2), (50, 0xb8), (81, 0xd8), (89, 0xe2), (95, 0xeb), (96, 0xee),

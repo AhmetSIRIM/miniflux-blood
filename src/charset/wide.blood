@@ -9,6 +9,8 @@
 /// does not check second bytes at all. So markup in the encoded text is not always markup in the result.
 namespace miniflux_blood.charset
 
+// MINIFLUX-BLOOD-PATCH-5
+
 priv const UNKNOWN: u32 = 0xfffd
 
 /// Reads `data` with `read`, which gives the character at a position outside of ASCII and how many bytes it takes.
