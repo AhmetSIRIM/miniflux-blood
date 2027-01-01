@@ -1,0 +1,249 @@
+/// Addresses as RFC 3986 has them. `std.url` follows browsers instead, and repairs what Miniflux keeps or refuses.
+namespace miniflux_blood.url
+
+@derive(Eq, Show)
+pub struct Malformed { pub reason: str }
+
+/// An address in its parts. They keep the escapes they came with, unless a character must not stand there as it is.
+pub struct Url {
+    /// In lower case, or empty for a relative address.
+    pub scheme: str,
+    /// What follows the scheme if that is no "/", as in "mailto:a@b.example".
+    pub opaque: str,
+    pub user: Option<str>,
+    /// With the port, if there is one.
+    pub host: str,
+    pub path: str,
+    /// `.Some("")` for an address that ends with "?".
+    pub query: Option<str>,
+    pub fragment: str,
+    /// Whether the address has a scheme and a path, but no "//" between them.
+    priv without_host: bool,
+}
+
+/// Returns the absolute address of `link` in a document at `base`.
+pub fn resolve_link(base: str, link: str) -> str fails { Malformed } {
+    if link.starts_with("//") { return "https:$link" }
+    if link.starts_with("https://") || link.starts_with("http://") { return link.clone() }
+    let parsed = Url.parse(link)?
+    if parsed.scheme != "" { return link.clone() }
+    Url.parse(base)?.resolve(parsed).text()
+}
+
+/// Whether `link` is a complete address of a web page.
+pub fn is_absolute(link: str) -> bool {
+    (link.starts_with("https://") || link.starts_with("http://")) && (try Url.parse(link)) is .Ok(_)
+}
+
+pub fn Url.parse(text: str) -> Url fails { Malformed } {
+    let (address, fragment, _) = cut(text, "#")
+    for byte in std.bytes.of_str(address) { if byte < ' ' || byte == 0x7f { fail Malformed { reason: "control character in $text" } } }
+    let (scheme, rest) = split_scheme(address)?
+    let (hierarchy, query_text, has_query) = cut(rest, "?")
+    let url = Url {
+        scheme, opaque: "", user: .None, host: "", path: "",
+        query: if has_query { .Some(query_text) } else { .None },
+        fragment: escaped(fragment, .Fragment)?,
+        without_host: false,
+    }
+    if !hierarchy.starts_with("/") {
+        if url.scheme != "" { url.opaque = hierarchy; return url }
+        let (segment, _, _) = cut(hierarchy, "/")
+        if segment.contains(":") { fail Malformed { reason: "colon in the first segment of $text" } }
+    }
+    if hierarchy.starts_with("//") && (url.scheme != "" || !hierarchy.starts_with("///")) {
+        let (authority, path, has_path) = cut(hierarchy[2..hierarchy.len()].clone(), "/")
+        if has_path { hierarchy = "/$path" } else { hierarchy = "" }
+        let host_from: u64 = 0
+        if (try authority.rfind("@")) is .Ok(at) {
+            url.user = .Some(escaped_user(authority[0..at].clone())?)
+            host_from = at + 1
+        }
+        url.host = escaped_host(url.scheme, authority[host_from..authority.len()].clone())?
+    } else if url.scheme != "" { url.without_host = true }
+    url.path = escaped(hierarchy, .Path)?
+    url
+}
+
+/// Returns the address that `link` has in a document at `base`.
+pub fn Url.resolve(base: Url, link: Url) -> Url {
+    let url = link.clone()
+    if link.scheme == "" { url.scheme = base.scheme.clone() }
+    if link.scheme != "" || link.host != "" || link.user is .Some(_) {
+        url.path = without_dots(link.path)
+        return url
+    }
+    if link.path == "" && link.query is .None {
+        // A lone "?" at the end of the base is lost here.
+        url.query = match base.query { .Some(query) if query != "" => .Some(query.clone()), _ => .None }
+        if link.fragment == "" { url.fragment = base.fragment.clone() }
+    }
+    if link.path == "" && base.opaque != "" { url.opaque = base.opaque.clone(); return url }
+    url.host = base.host.clone()
+    url.user = base.user.clone()
+    url.path = without_dots(if link.path == "" {
+        base.path.clone()
+    } else if link.path.starts_with("/") {
+        link.path.clone()
+    } else {
+        let folder = match try base.path.rfind("/") { .Ok(at) => base.path[0..at + 1].clone(), .Err(_) => "" }
+        "$folder${link.path}"
+    })
+    url
+}
+
+pub fn Url.text(url: Url) -> str {
+    let out = ""
+    if url.scheme != "" { out.push("${url.scheme}:") }
+    if url.opaque != "" {
+        out.push(url.opaque)
+    } else {
+        let path = url.path.clone()
+        let has_authority = url.host != "" || url.user is .Some(_)
+        if has_authority || (url.scheme != "" && !url.without_host && path != "") { out.push("//") }
+        if url.user is .Some(user) { out.push("$user@") }
+        out.push(url.host)
+        // Two slashes without a host in front would read as the start of a host.
+        if url.without_host && !has_authority && path.starts_with("//") { path = "%2F${path[1..path.len()]}" }
+        if path != "" && !path.starts_with("/") && url.host != "" { out.push("/") }
+        if out == "" {
+            let (segment, _, _) = cut(path, "/")
+            if segment.contains(":") { out.push("./") }
+        }
+        out.push(path)
+    }
+    if url.query is .Some(query) { out.push("?$query") }
+    if url.fragment != "" { out.push("#${url.fragment}") }
+    out
+}
+
+/// What is before and after the first `mark`, and whether there is one.
+priv fn cut(text: str, mark: str) -> (str, str, bool) {
+    match try text.find(mark) {
+        .Ok(at) => (text[0..at].clone(), text[at + mark.len()..text.len()].clone(), true),
+        .Err(_) => (text.clone(), "", false),
+    }
+}
+
+priv fn split_scheme(text: str) -> (str, str) fails { Malformed } {
+    for at in 0..text.len() {
+        let byte = text.byte(at)
+        if byte == ':' {
+            if at == 0 { fail Malformed { reason: "no scheme before the colon in $text" } }
+            return (std.text.ascii_lower_str(text[0..at].clone()), text[at + 1..text.len()].clone())
+        }
+        let is_letter = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+        let can_follow = (byte >= '0' && byte <= '9') || byte == '+' || byte == '-' || byte == '.'
+        if !is_letter && (at == 0 || !can_follow) { break }
+    }
+    ("", text.clone())
+}
+
+/// Resolves the "." and ".." segments of an absolute path. A relative path becomes absolute.
+priv fn without_dots(path: str) -> str {
+    if path == "" { return "" }
+    let kept: Vec<str> = []
+    let segments = path.split("/")
+    for segment in segments {
+        if segment == "." {
+            if kept.len() == 0 { kept.push("") }
+        } else if segment == ".." {
+            if kept.len() > 0 { kept.truncate(kept.len() - 1) }
+            // Only the slash at the start is left, and the next segment comes right behind it.
+            if kept.len() == 1 && kept[0] == "" { kept.clear() }
+        } else { kept.push(segment.clone()) }
+    }
+    let last = segments[segments.len() - 1]
+    let out = std.text.join(kept, "/")
+    if last == "." || last == ".." { out.push("/") }
+    if out.starts_with("/") { out } else { "/$out" }
+}
+
+@derive(Copy)
+priv enum Part { User, Host, Path, Fragment }
+
+/// Whether a character can stand in the part as it is, without an escape.
+priv fn is_plain(byte: u8, part: Part) -> bool {
+    if (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') { return true }
+    let others = match part {
+        .User => "-._~$&+,;=",
+        .Host => "-._~$&+,;=!'()*:[]<>\"",
+        .Path => "-._~$&+,;=/:@",
+        .Fragment => "-._~$&+,;=/:@!()*?",
+    }
+    byte < 128 && std.text.find_byte_in(others, 0, others.len(), byte) < others.len()
+}
+
+/// Returns a path or fragment as it is, if it has no characters that need an escape. Otherwise all of it is escaped anew.
+priv fn escaped(text: str, part: Part) -> str fails { Malformed } {
+    let plain = unescaped(text)?
+    for byte in std.bytes.of_str(text) {
+        let is_fine = is_plain(byte, part) || std.text.find_byte_in("!'()*[]%@", 0, 9, byte) < 9
+        if !is_fine { return escape(plain, part) }
+    }
+    text.clone()
+}
+
+priv fn escape(data: [u8], part: Part) -> str {
+    let out = ""
+    for byte in data {
+        if byte < 128 && is_plain(byte, part) { out.push_byte(byte) } else { out.push("%${std.enc.hex_str_in([byte], .Upper)}") }
+    }
+    out
+}
+
+priv fn unescaped(text: str) -> Vec<u8> fails { Malformed } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) != '%' { out.push(text.byte(at)); at += 1; continue }
+        if at + 2 < text.len() && std.enc.hex_nibble(text.byte(at + 1)) is .Some(high) && std.enc.hex_nibble(text.byte(at + 2)) is .Some(low) {
+            out.push(high * 16 + low)
+            at += 3
+        } else { fail Malformed { reason: "incomplete escape in $text" } }
+    }
+    out
+}
+
+priv fn escaped_user(text: str) -> str fails { Malformed } {
+    for byte in std.bytes.of_str(text) {
+        if !is_plain(byte, .User) && std.text.find_byte_in(":!'()*%@", 0, 8, byte) == 8 { fail Malformed { reason: "user name $text" } }
+    }
+    let (name, password, has_password) = cut(text, ":")
+    let out = escape(unescaped(name)?, .User)
+    if has_password { out.push(":${escape(unescaped(password)?, .User)}") }
+    out
+}
+
+priv fn escaped_host(scheme: str, text: str) -> str fails { Malformed } {
+    if (try text.rfind("[")) is .Ok(open) {
+        let close = text.rfind("]") catch { NotFound { .. } => fail Malformed { reason: "host $text" } }
+        if open > 0 { fail Malformed { reason: "host $text" } }
+        // An address with a zone, as in "[fe80::1%25en0]", only has a meaning on one machine, so it is refused too.
+        let _ = std.sys.Ipv6Addr.parse(text[1..close]) catch { std.Malformed { .. } => fail Malformed { reason: "host $text" } }
+        check_port(text[close + 1..text.len()], text)?
+        return text.clone()
+    }
+    if (try text.find(":")) is .Ok(first) {
+        let last = text.rfind(":") catch { NotFound { .. } => first }
+        let is_web = scheme == "http" || scheme == "https"
+        check_port(text[(if is_web { first } else { last })..text.len()], text)?
+    }
+    let plain = unescaped(text)?
+    for at in 0..text.len() {
+        let byte = text.byte(at)
+        // Only characters outside of ASCII, and the percent sign itself, can have an escape in a host.
+        let is_fine = if byte == '%' {
+            text.byte(at + 1) >= '8' || text[at + 1..at + 3] == "25"
+        } else { byte >= 128 || is_plain(byte, .Host) }
+        if !is_fine { fail Malformed { reason: "host $text" } }
+    }
+    escape(plain, .Host)
+}
+
+priv fn check_port(port: str, host: str) fails { Malformed } {
+    for at in 0..port.len() {
+        let byte = port.byte(at)
+        if at == 0 && byte != ':' || at > 0 && (byte < '0' || byte > '9') { fail Malformed { reason: "port in $host" } }
+    }
+}

@@ -1,0 +1,53 @@
+namespace miniflux_blood.url
+
+priv fn link(base: str, link: str) -> str {
+    match try resolve_link(base, link) { .Ok(text) => text, .Err(e) => "refused: ${e.reason}" }
+}
+
+test "relative links belong to their document" {
+    let base = "https://feeds.example/blog/posts?page=2#top"
+    assert link(base, "first") == "https://feeds.example/blog/first"
+    assert link(base, "/first") == "https://feeds.example/first"
+    assert link(base, "../../first/./second/..") == "https://feeds.example/first/"
+    assert link(base, "/a/../..//b") == "https://feeds.example/b"
+    assert link(base, "?page=3") == "https://feeds.example/blog/posts?page=3"
+    assert link(base, "#end") == "https://feeds.example/blog/posts?page=2#end"
+    assert link(base, "") == base
+}
+
+test "links with a scheme or a host stay as they are" {
+    for address in ["http://Feeds.example/a b", "mailto:a@b.example", "ftp://files.example/x"] {
+        assert link("https://feeds.example/", address) == address
+    }
+    assert link("http://feeds.example/", "//other.example/a") == "https://other.example/a"
+}
+
+test "only characters that must not stand there get an escape" {
+    let base = "https://feeds.example/"
+    assert link(base, "a b") == "https://feeds.example/a%20b"
+    assert link(base, "é") == "https://feeds.example/%C3%A9"
+    assert link(base, "%c3%a9%2F[1]!") == "https://feeds.example/%c3%a9%2F[1]!"
+    assert link(base, "a\\b|c") == "https://feeds.example/a%5Cb%7Cc"
+    assert link(base, "a?b c=é") == "https://feeds.example/a?b c=é"
+}
+
+test "a base that is no folder or has an account" {
+    assert link("https://feeds.example", "a") == "https://feeds.example/a"
+    assert link("https://me:pass@feeds.example:8080/x", "a") == "https://me:pass@feeds.example:8080/a"
+    assert link("HTTPS://Feeds.example/", "a") == "https://Feeds.example/a"
+}
+
+test "malformed links are refused" {
+    let base = "https://feeds.example/"
+    assert link(base, "%zz") == "refused: incomplete escape in %zz"
+    assert link(base, "1:a") == "refused: colon in the first segment of 1:a"
+    assert link(base, ":a") == "refused: no scheme before the colon in :a"
+    assert link(base, "a\nb") == "refused: control character in a\nb"
+    assert link("https://feeds.example:x/", "a") == "refused: port in feeds.example:x"
+    assert link("https://[1.2.3.4]/", "a") == "refused: host [1.2.3.4]"
+}
+
+test "only complete web addresses are absolute" {
+    assert is_absolute("https://feeds.example/a")
+    assert !is_absolute("/a") && !is_absolute("mailto:a@b.example") && !is_absolute("HTTP://feeds.example/") && !is_absolute("http://a b/")
+}
