@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -27,6 +28,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -58,6 +60,18 @@ func main() {
 		log.Fatal("compare: ", err)
 	}
 }
+
+// privateRequests counts the requests that no program should make.
+var privateRequests atomic.Int64
+
+// brotliFeed is a short feed that github.com/andybalholm/brotli packed, which Miniflux unpacks it with.
+var brotliFeed = func() []byte {
+	packed, err := base64.StdEncoding.DecodeString("G3gAAETnliqhffbvm4ZiSQSmEkCd3HY6OPTkYM2DtsTjPMaWZUPGsVjdYkpSPa0cx9aDYNzIIxSaYDO+v9yz0905nAEI06iqbgE=")
+	if err != nil {
+		panic(err)
+	}
+	return packed
+}()
 
 func run(ours, theirs string, damaged int, seed uint64, update bool, extra []string) error {
 	sampleFiles, err := filepath.Glob(filepath.Join(samples, "*.xml"))
@@ -98,6 +112,9 @@ func run(ours, theirs string, damaged int, seed uint64, update bool, extra []str
 		paths = append(paths, "/feeds/"+name)
 	}
 	slices.Sort(paths)
+	if err := checkPrivateNetworks(ours, theirs); err != nil {
+		return err
+	}
 	differences, refused, err := compareAll(ours, theirs, "http://"+address, paths)
 	if err != nil {
 		return err
@@ -119,8 +136,8 @@ func compareAll(ours, theirs, base string, paths []string) (differences, refused
 	for range max(1, runtime.NumCPU()/2) {
 		group.Go(func() {
 			for path := range queue {
-				expected, expectedErr := read(theirs, base+path)
-				actual, actualErr := read(ours, base+path)
+				expected, expectedErr := read(theirs, base+path, true)
+				actual, actualErr := read(ours, base+path, true)
 				lock.Lock()
 				if failure := errors.Join(expectedErr, actualErr); failure != nil {
 					err = errors.Join(err, failure)
@@ -145,14 +162,28 @@ func compareAll(ours, theirs, base string, paths []string) (differences, refused
 	return differences, refused, err
 }
 
+// checkPrivateNetworks makes sure that both programs leave this computer alone if they are not told otherwise.
+func checkPrivateNetworks(programs ...string) error {
+	for _, program := range programs {
+		got, err := read(program, "http://"+address+"/private", false)
+		if err != nil {
+			return err
+		}
+		if got.feed != nil || privateRequests.Load() > 0 {
+			return fmt.Errorf("%s connects to private networks without permission", program)
+		}
+	}
+	return nil
+}
+
 // read runs a program for one address. Exit code 1 means that it refused the feed;
 // anything else that is not a success is a broken program.
-func read(program, address string) (result, error) {
+func read(program, address string, allowPrivate bool) (result, error) {
 	var output, messages bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), patience)
 	defer cancel()
 	command := exec.CommandContext(ctx, program, address)
-	command.Env = append(os.Environ(), "FETCHER_ALLOW_PRIVATE_NETWORKS=1")
+	command.Env = append(os.Environ(), fmt.Sprintf("FETCHER_ALLOW_PRIVATE_NETWORKS=%t", allowPrivate))
 	command.Stdout, command.Stderr = &output, &messages
 	start := time.Now()
 	err := command.Run()
@@ -287,7 +318,7 @@ func addDamaged(feeds map[string][]byte, copies int, seed uint64) {
 // store writes what Miniflux reads from each sample next to it.
 func store(theirs, base string, files []string) error {
 	for _, file := range files {
-		read, err := read(theirs, base+"/feeds/"+filepath.Base(file))
+		read, err := read(theirs, base+"/feeds/"+filepath.Base(file), true)
 		if err != nil {
 			return err
 		}
@@ -315,7 +346,8 @@ const shortFeed = `<rss><channel><title>A &amp;amp; B</title><link>/home</link><
 
 // answers are the addresses that routes serves besides the feeds.
 var answers = []string{
-	"/redirect", "/redirect#part", "/redirect-cut-off", "/redirect-too-large", "/redirect-not-gzip", "/redirect-twice", "/redirect-signed-in",
+	"/redirect", "/redirect#part", "/redirect-cut-off", "/redirect-too-large", "/redirect-not-gzip", "/redirect-twice", "/redirect-signed-in", "/redirect-cut-off#part", "/redirect-cut-off?a=b#p%20q",
+	"/brotli", "/brotli-broken", "/brotli-tail",
 	"/redirect-to/0", "/redirect-to/1", "/redirect-to/2", "/redirect-to/3", "/redirect-to/4", "/redirect-to/5", "/redirect-to/6",
 	"/request", "/request?a=b&c=%20d", "/request/a%2fb;c", "/gzip-name", "/gzip-list", "/gzip-tail", "/plain-as-gzip", "/redirects/9", "/redirects/10", "/redirect-loop", "/redirect-nowhere", "/redirect-empty",
 	"/short-feed#part", "/gzip", "/gzip-broken", "/gzip-bomb", "/empty", "/cut-off", "/too-large", "/largest",
@@ -414,6 +446,13 @@ func routes(feeds map[string][]byte) http.Handler {
 	}
 	page("/request", request)
 	page("/request/{rest...}", request)
+	page("/private", func(w http.ResponseWriter, _ *http.Request) {
+		privateRequests.Add(1)
+		w.Write([]byte(shortFeed))
+	})
+	page("/brotli", encoded("br", brotliFeed))
+	page("/brotli-broken", encoded("br", brotliFeed[:40]))
+	page("/brotli-tail", encoded("BR", append(slices.Clone(brotliFeed), "tail"...)))
 	page("/gzip-name", encoded("x-gzip", compressed([]byte(shortFeed))))
 	page("/gzip-list", encoded("gzip, identity", compressed([]byte(shortFeed))))
 	page("/gzip-tail", encoded("GZIP", append(compressed([]byte(shortFeed)), "tail"...)))
