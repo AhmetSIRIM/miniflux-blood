@@ -58,3 +58,11 @@ test "years at both ends" {
     assert Moment { seconds: -62167219200 }.text() == "0000-01-01T00:00:00Z"
     assert Moment { seconds: 253402300799, nanos: 1 }.text() == "9999-12-31T23:59:59.000000001Z"
 }
+
+test "years outside of four digits" {
+    provide { std.sys.Host } {
+        assert read("1136214245000")? == "37975-03-13T20:03:20Z"
+        assert read("-62167219201")? == "-0001-12-31T23:59:59Z"
+        assert read("9223372036854775807")? == "292277026596-12-04T15:30:07Z"
+    }
+}

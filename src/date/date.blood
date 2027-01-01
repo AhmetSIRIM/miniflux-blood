@@ -110,11 +110,19 @@ priv fn with_long_offset(value: str) -> str {
     "${value[0..start + 1]}0${value[start + 1..value.len()]}"
 }
 
-/// The date in the form of RFC 3339, in UTC.
+/// The days in the 400 years after which the calendar repeats itself.
+priv const CYCLE_DAYS: i64 = 146_097
+
+/// The date in the form of RFC 3339, in UTC. Years outside of 0 to 9999 have a sign or more digits, which that form
+/// does not have.
 pub fn Moment.text(m: Moment) -> str {
-    let date = std.time.civil_from_days(m.seconds.div_floor(86400))
-    let second = m.seconds - m.seconds.div_floor(86400) * 86400
-    let out = "${padded(date.year.to_i64(), 4)}-${padded(date.month.to_i64(), 2)}-${padded(date.day.to_i64(), 2)}T"
+    let days = m.seconds.div_floor(86400)
+    let second = m.seconds.rem_floor(86400)
+    let cycle = days.div_floor(CYCLE_DAYS)
+    let date = std.time.civil_from_days(days.rem_floor(CYCLE_DAYS))
+    let year = date.year.to_i64() + cycle * 400
+    let out = if year < 0 { "-" } else { "" }
+    out.push("${padded(year.abs(), 4)}-${padded(date.month.to_i64(), 2)}-${padded(date.day.to_i64(), 2)}T")
     out.push("${padded(second / 3600, 2)}:${padded(second / 60 % 60, 2)}:${padded(second % 60, 2)}")
     if m.nanos > 0 { out.push(".${without_zeros(padded(m.nanos.to_i64(), 9))}") }
     out.push("Z")
