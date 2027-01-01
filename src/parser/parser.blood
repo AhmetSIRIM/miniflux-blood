@@ -19,7 +19,11 @@ pub fn parse(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> minifl
     match format {
         .Rdf => miniflux_blood.rdf.parse(move data, setting)?,
         .Rss => miniflux_blood.rss.parse(move data, setting)?,
-        .Atom | .Json | .Unknown => fail Unsupported { format },
+        .Atom => {
+            if !miniflux_blood.atom.is_version_03(data) { fail Unsupported { format } }
+            miniflux_blood.atom.parse_03(move data, setting)?
+        },
+        .Json | .Unknown => fail Unsupported { format },
     }
 }
 

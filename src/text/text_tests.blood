@@ -6,6 +6,12 @@ test "spaces outside of ASCII count as spaces" {
     assert is_space("\u{a0}") && is_space(" ") && !is_space("a") && !is_space("") && !is_space("  ")
 }
 
+test "broken bytes are no spaces" {
+    assert trim_bytes(b" \xc2\xa0\xa0a\xe2 \n") == b"\xa0a\xe2".to_vec()
+    assert trim_bytes(b"a\xc2\xa0\xa0\x80") == b"a\xc2\xa0\xa0\x80".to_vec()
+    assert trim_bytes(b"\xc2\xa0\xe2\x80\x83").len() == 0
+}
+
 test "each broken byte gives one replacement character" {
     assert from_bytes(b"\xffa\xe2\x82\xf4\x8f\xbf\xbf") == "\u{fffd}a\u{fffd}\u{fffd}\u{10ffff}"
 }

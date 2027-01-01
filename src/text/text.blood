@@ -7,6 +7,12 @@ pub fn trim(text: str) -> str {
     text[from..last_not_space(text, from)].clone()
 }
 
+/// Returns the bytes of a text without the spaces around it. Bytes that are no UTF-8 are no spaces.
+pub fn trim_bytes(text: [u8]) -> Vec<u8> {
+    let from = first_not_space(text)
+    text[from..last_not_space(text, from)].to_vec()
+}
+
 /// Whether the bytes are a single character that is a space.
 pub fn is_space(character: [u8]) -> bool {
     let decoded = std.bytes.decode_utf8_at(character, 0) catch { std.Malformed { .. } => return false }

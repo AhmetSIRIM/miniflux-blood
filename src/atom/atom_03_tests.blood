@@ -1,0 +1,137 @@
+namespace miniflux_blood.atom
+
+/// Reads an Atom 0.3 feed with [inner] in it, fetched from https://x.example/dir/feed.
+priv fn feed_03(inner: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fails { miniflux_blood.xml.Error, time.TzError, std.sys.IoError } {
+    let setting = miniflux_blood.feed.Setting {
+        address: "https://x.example/dir/feed",
+        now: miniflux_blood.date.Moment { seconds: 1_136_214_245 },
+        zones: miniflux_blood.date.Zones.load()?,
+    }
+    parse_03(std.bytes.of_str(document_03(inner)), setting)?
+}
+
+priv fn document_03(inner: str) -> str { "<feed version='0.3' xmlns='$ATOM_03' xmlns:o='urn:o' xml:lang='en'>$inner</feed>" }
+
+test "the version is an attribute of the first feed element" {
+    assert is_version_03("<feed version='0.3'/>")
+    assert is_version_03("<html><feed o:version='0.3'/></html>")
+    assert !is_version_03("<html version='0.3'><feed/><feed version='0.3'/></html>")
+    assert !is_version_03("<feed version='0.30'/>")
+    assert !is_version_03("<a><")
+}
+
+test "the mode tells how a text is written" {
+    provide { std.sys.Host } {
+        let feed = feed_03("""
+            <entry><content type="text/html" mode="xml"><b>a</b>&amp;</content></entry>
+            <entry><content type="text/html" mode="escaped">a &lt;<b>c</b></content></entry>
+            <entry><content type="text/html" mode="base64">PGI+YTwv&#10;Yj4=</content></entry>
+            <entry><content type="text/html">&lt;i></content></entry>
+            <entry><content mode="xml"><b>a</b></content></entry>
+        """)?
+        assert feed.entries[0].content == "<b>a</b>&amp;"
+        assert feed.entries[1].content == "a <"
+        assert feed.entries[2].content == "<b>a</b>"
+        assert feed.entries[3].content == "<i>"
+        assert feed.entries[4].content == "&lt;b&gt;a&lt;/b&gt;"
+    }
+}
+
+test "base64 needs its padding, but not zeros behind the last byte" {
+    assert decoded("YQ==") == b"a".to_vec()
+    assert decoded("YR\n=\r=") == b"a".to_vec()
+    assert decoded("YQ==\n\r") == b"a".to_vec()
+    assert decoded("YWI=") == b"ab".to_vec()
+    for broken in ["YQ", "YQ=", "Y===", "YQ==YQ==", "Y Q=", "YQ=a", "====", "YWJj====", "YQ======", "YWI=====", "YWJjYQ======", "YQ==\n===="] { assert decoded(broken).len() == 0 }
+    assert decoded("gP8=") == b"\x80\xff".to_vec()
+}
+
+test "broken bytes in base64 count as one character when a title is cut" {
+    provide { std.sys.Host } {
+        let digits = ""
+        for _ in 0..50 { digits.push("////") }
+        let entry = feed_03("<entry><content mode='base64'>$digits</content></entry>")?.entries[0]
+        assert entry.title == "${"\u{fffd}".repeat(100)}…"
+        assert entry.content == "\u{fffd}".repeat(150)
+    }
+}
+
+test "the last characters of Unicode and real replacement characters stay what they are" {
+    provide { std.sys.Host } {
+        // A broken byte, 40 replacement characters and " tail".
+        let digits = "/++/${"ve+/".repeat(39)}vSB0YWls"
+        let feed = feed_03("""
+            <title>x&#x10ffff;y</title>
+            <entry><title>x&#x10ffff;y</title><content type="text/html">&amp;#x10ffff; \u{10ffff}</content></entry>
+            <entry><content type="text/html">&amp;#x10ffff;</content></entry>
+            <entry><content mode="base64">9I+/vw==</content></entry>
+            <entry><content mode="base64">$digits</content></entry>
+        """)?
+        assert feed.title == "x\u{10ffff}y" && feed.entries[0].title == feed.title
+        assert feed.entries[0].content == "&#x10ffff; \u{10ffff}"
+        assert feed.entries[1].title == "\u{10ffff}"
+        assert feed.entries[2].content == "\u{10ffff}"
+        assert feed.entries[3].title == "${"\u{fffd}".repeat(34)}…"
+    }
+}
+
+test "bytes around a tag can become one character in a title" {
+    provide { std.sys.Host } {
+        let entry = feed_03("<entry><content type='text/html' mode='base64'>4oI8Yj6sPC9iPg==</content></entry>")?.entries[0]
+        assert entry.title == "€"
+        assert entry.content == "\u{fffd}\u{fffd}<b>\u{fffd}</b>"
+    }
+}
+
+test "a broken byte in a comment of the markup counts as one character" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        // The name of an encoding outside of a declaration keeps the reader from leaving broken bytes out.
+        let document = std.bytes.of_str(document_03("<!-- encoding='x' --><entry><content type='text/html' mode='xml'><!--> ${"~".repeat(60)} --></content></entry>"))
+        for at in 0..document.len() { if document[at] == '~' { document[at] = 0xff } }
+        assert parse_03(move document, setting)?.entries[0].title == "${"\u{fffd}".repeat(60)} -->"
+    }
+}
+
+test "an entry takes its author and language from the feed" {
+    provide { std.sys.Host } {
+        let feed = feed_03("<author><name> </name><email>a@x.example</email></author><entry/><entry xml:lang='tr' o:lang='de'><author><name>Bo</name></author></entry>")?
+        assert feed.entries[0].author == "a@x.example" && feed.entries[0].language == "en"
+        assert feed.entries[1].author == "Bo" && feed.entries[1].language == "tr"
+    }
+}
+
+test "the page is the alternate link, or one without a relation that is HTML" {
+    provide { std.sys.Host } {
+        let feed = feed_03("""
+            <link href="/plain" type="text/plain"/><link rel="ALTERNATE" href="/home/"/><link rel="\u{17f}elf" href="self"/>
+            <entry><link href="1" type="text/html"/><link rel="alternate" href="2"/></entry>
+            <entry><link rel="alternate" href="%zz"/></entry>
+            <entry><id>i</id></entry>
+        """)?
+        assert feed.site_url == "https://x.example/home/"
+        assert feed.feed_url == "https://x.example/dir/self"
+        assert feed.entries[0].url == "https://x.example/home/1" && feed.entries[0].hash == miniflux_blood.feed.sha256("1")
+        assert feed.entries[1].url == "%zz"
+        assert feed.entries[2].url == "" && feed.entries[2].hash == miniflux_blood.feed.sha256("i")
+    }
+}
+
+test "the date is the first one that can be read, and year 1 is none" {
+    provide { std.sys.Host } {
+        let feed = feed_03("""
+            <entry><created>1970-01-01T00:00:03Z</created><modified>1970-01-01T00:00:02Z</modified><issued>soon</issued></entry>
+            <entry><issued>0001-01-01T00:00:00Z</issued><modified>1970-01-01T00:00:02Z</modified></entry>
+        """)?
+        assert feed.entries[0].published_at.seconds == 2
+        assert feed.entries[1].published_at.seconds == 1_136_214_245
+    }
+}
+
+test "the elements of a feed need the namespace, and those of an entry do not" {
+    provide { std.sys.Host } {
+        let feed = feed_03("<title>A</title><o:title>B</o:title><entry><title>C</title><o:title>D</o:title></entry><o:entry/>")?
+        assert feed.title == "A"
+        assert feed.entries.len() == 1 && feed.entries[0].title == "D"
+    }
+}
