@@ -1,0 +1,112 @@
+SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+Changed: the tests of Miniflux start the program in TEST_PROGRAM instead of the server of Miniflux.
+
+diff --git a/internal/http/server/servertest/server.go b/internal/http/server/servertest/server.go
+index 52e2c32..446b577 100644
+--- a/internal/http/server/servertest/server.go
++++ b/internal/http/server/servertest/server.go
+@@ -9,14 +9,16 @@ import (
+ 	"fmt"
+ 	"log/slog"
+ 	"math/rand/v2"
+-	"net/http/httptest"
++	"net"
++	"net/http"
+ 	"os"
++	"os/exec"
+ 	"testing"
++	"time"
+ 
+ 	"miniflux.app/v2/internal/cli"
+ 	"miniflux.app/v2/internal/config"
+ 	"miniflux.app/v2/internal/database"
+-	"miniflux.app/v2/internal/http/server"
+ 	"miniflux.app/v2/internal/model"
+ 	"miniflux.app/v2/internal/storage"
+ 	"miniflux.app/v2/internal/worker"
+@@ -35,9 +37,11 @@ type Server struct {
+ 	// Store gives the tests direct access to the database, for setup that no API offers.
+ 	Store *storage.Storage
+ 
+-	db         *sql.DB
+-	pool       *worker.Pool
+-	httpServer *httptest.Server
++	db      *sql.DB
++	pool    *worker.Pool
++	program *exec.Cmd
++	// exited gets the result of the program when it ends.
++	exited chan error
+ }
+ 
+ // Main runs the tests of a package and exits. When TEST_DATABASE_URL is set, it first starts
+@@ -130,20 +134,62 @@ func newServer(databaseURL string) (*Server, error) {
+ 
+ 	store := storage.NewStorage(db)
+ 	pool := worker.NewPool(store, opts.WorkerPoolSize())
+-	httpServer := httptest.NewServer(server.NewRouter(store, pool))
++	address, program, exited, err := startProgram(databaseURL)
++	if err != nil {
++		pool.Shutdown()
++		db.Close()
++		return nil, err
++	}
+ 
+ 	return &Server{
+-		URL:        httpServer.URL,
+-		Store:      store,
+-		db:         db,
+-		pool:       pool,
+-		httpServer: httpServer,
++		URL:     "http://" + address,
++		Store:   store,
++		db:      db,
++		pool:    pool,
++		program: program,
++		exited:  exited,
+ 	}, nil
+ }
+ 
++// startProgram starts the server in TEST_PROGRAM and waits until it answers.
++func startProgram(databaseURL string) (string, *exec.Cmd, chan error, error) {
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		return "", nil, nil, err
++	}
++	address := listener.Addr().String()
++	listener.Close()
++
++	program := exec.Command(os.Getenv("TEST_PROGRAM"))
++	program.Env = append(os.Environ(), "DATABASE_URL="+databaseURL, "LISTEN_ADDR="+address)
++	if os.Getenv("LOG_LEVEL") != "" {
++		program.Stderr = os.Stderr
++	}
++	if err := program.Start(); err != nil {
++		return "", nil, nil, err
++	}
++	exited := make(chan error, 1)
++	go func() { exited <- program.Wait() }()
++	for start := time.Now(); time.Since(start) < time.Minute; time.Sleep(20 * time.Millisecond) {
++		if response, err := http.Get("http://" + address + "/readiness"); err == nil {
++			response.Body.Close()
++			return address, program, exited, nil
++		}
++		select {
++		case err := <-exited:
++			return "", nil, nil, fmt.Errorf("%s has ended: %v", program.Path, err)
++		default:
++		}
++	}
++	program.Process.Kill()
++	<-exited
++	return "", nil, nil, fmt.Errorf("%s does not answer at %s", program.Path, address)
++}
++
+ // stop stops the server and closes the database.
+ func (s *Server) stop() {
+-	s.httpServer.Close()
++	s.program.Process.Signal(os.Interrupt)
++	<-s.exited
+ 	s.pool.Shutdown()
+ 	s.db.Close()
+ }
