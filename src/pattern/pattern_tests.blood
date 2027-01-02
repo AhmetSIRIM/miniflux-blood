@@ -52,6 +52,13 @@ test "patterns find what they find in Go" {
     ] { assert places(pattern, text) == expected }
 }
 
+test "a part with groups that nobody needs can be repeated twice" {
+    for (pattern, text, expected) in [
+        ("((a)(b))+(?i)+", "ababAB", "<abab>AB"), ("(((a)))*(?i)*b", "aab", "<aab>"), ("x(?:(?:(?:a)))*(?i)*", "xaaa", "<xaaa>"), ("(?:(?:a)(?:b))*(?i)+?c", "ababc", "<ababc>"),
+        ("((a)(b)){2}(?i){2}", "abababab", "<abababab>"), ("(?:(((a)))*(?i)*)+(?i)?", "aaa", "<aaa>"),
+    ] { assert places(pattern, text) == expected }
+}
+
 test "no match splits a character" {
     for pattern in [
         r"\B", r"\B\B", "x*", r"\B|é", r"(\B)(.?)", r"(?i)\B[^a]?", "[^a]", r"\W", r"\b|\B", r"(?:\B)*", r"\B.\B", r"\B$", r"^\B",

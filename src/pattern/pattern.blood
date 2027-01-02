@@ -215,8 +215,9 @@ priv fn Parser.write_repetition(mut p: Parser, operator: str, is_lazy: bool) fai
     if p.needs_brackets {
         if p.out.byte(start) != 0 {
             let part = p.out.to_str_range(start, p.out.len()) catch { std.Malformed { .. } => fail Invalid {} }
+            // The room that is empty in the part is still counted, so the size is right again when the part is back.
             p.out.truncate(start)
-            p.write(OPENING)?
+            p.out.push_str(OPENING)
             p.out.push_str(part)
         }
         p.write_brackets(start)?

@@ -376,7 +376,12 @@ func (r ruleRandom) pattern(depth int) string {
 		if r.IntN(3) == 0 || utf8.RuneCountInString(part) > 1 && part[0] != '(' && part[0] != '[' {
 			part = r.pick("(", "(?:", "(?i:") + part + ")"
 		}
-		return part + r.pick(repetitions...)
+		part += r.pick(repetitions...)
+		for r.IntN(6) == 0 {
+			// Go refuses two operators in a row, but takes them with flags between them.
+			part += r.pick("(?i)", "(?-i)", "(?U)", "(?s)(?m)") + r.pick(repetitions...)
+		}
+		return part
 	}
 }
 
