@@ -15,6 +15,7 @@ What this program does differently from Miniflux in the parts that it covers, an
 | An address with a port and no name, such as `http://:8080/`, is refused. In Miniflux it leads to the same computer. | The HTTP client of Blood needs a name. | |
 | A connection can take the whole time of `HTTP_CLIENT_TIMEOUT`. Miniflux gives up after 10 if the server does not answer at all. | The HTTP client of Blood has one limit for the connection and the TLS handshake together, and Miniflux has none for the handshake. | |
 | Some answers that break the rules of HTTP are refused, such as header lines without a carriage return. | The HTTP client of Blood is stricter than that of Go. | |
+| An answer with the status 205 that has a content is refused. | The HTTP client of Blood is stricter than that of Go. | |
 | Answers with very many or very large headers are refused, for example with 1500 header lines. | The HTTP client of Blood has lower limits. | |
 | A gzip document can be followed by bytes with the value zero, but must not have a reserved flag in its header. | The gzip reader of Blood is more tolerant than that of Go in one case, and stricter in the other. | |
 | A packed document can have at most 64 KiB more than `HTTP_CLIENT_MAX_BODY_SIZE`. Miniflux only limits the size after it is unpacked, for which both programs have that limit. | No useful document gets that much larger by packing, and the limit saves memory. | |

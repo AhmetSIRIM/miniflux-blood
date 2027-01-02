@@ -23,6 +23,7 @@ const (
 	longTitle    = "the reason of an error in the server is only in the log, which has the start of a long value"
 	oddBytes     = "a str of Blood only holds UTF-8, so the log has another character"
 	oddName      = "the reason of an error in the server is only in the log, which has another character for a byte that is no UTF-8"
+	resetContent = "the HTTP client of Blood takes no content with the status 205"
 	cutAnswer    = "the HTTP client of Blood does not say whether an answer had begun"
 	lostFailure  = "a failure that cannot be stored with its feed is in the log"
 	cutBody      = "the HTTP server of Blood closes the connection when a body ends early"

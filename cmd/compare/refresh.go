@@ -111,6 +111,10 @@ func (f *feedServer) refreshes() []setting {
 		{name: "time of the next refresh in New York", variables: environment("TZ=America/New_York", "SCHEDULER_ROUND_ROBIN_MIN_INTERVAL=1", "SCHEDULER_ROUND_ROBIN_MAX_INTERVAL=9999"), prepared: prepared, exchanges: f.refreshesWithTimeZones()},
 		{name: "time of the next refresh in Istanbul", variables: environment("TZ=Europe/Istanbul", "SCHEDULER_ROUND_ROBIN_MIN_INTERVAL=1", "SCHEDULER_ROUND_ROBIN_MAX_INTERVAL=9999"), prepared: prepared, exchanges: f.refreshesWithTimeZones()},
 		{name: "refreshes of feeds in parts", variables: environment("HTTP_CLIENT_MAX_BODY_SIZE=15"), prepared: prepared, exchanges: f.feedsInParts()},
+		// Only Miniflux has the new entry after this.
+		{name: "refresh with the status 205", variables: environment(), prepared: prepared, exchanges: []exchange{
+			{name: "a feed", request: refresh(8301, ""), before: func() { f.told.Store(&told{status: http.StatusResetContent, body: shortFeed}) }, differs: resetContent},
+		}},
 		{name: "refreshes without private networks", variables: environment("FETCHER_ALLOW_PRIVATE_NETWORKS=0"), prepared: prepared, exchanges: []exchange{
 			{name: "this computer", request: refresh(8301, ""), allows: deadServer},
 		}},
