@@ -121,9 +121,7 @@ func (c *comparison) stop(program, name, lock, way string) (outcome, error) {
 			return outcome{}, err
 		}
 	}
-	// The end of a stopped program is always an error, and its code says which one.
-	err = migrating.Wait()
-	if _, isExit := errors.AsType[*exec.ExitError](err); err != nil && !isExit {
+	if err := ending(migrating.Wait()); err != nil {
 		return outcome{}, err
 	}
 	fmt.Fprintln(input, "ROLLBACK;")
@@ -140,6 +138,15 @@ func (c *comparison) stop(program, name, lock, way string) (outcome, error) {
 		return outcome{}, err
 	}
 	return outcome{code: migration.ProcessState.ExitCode(), messages: strings.TrimSpace(messages.String()), content: content}, nil
+}
+
+// ending returns the result of a program that this command stops on purpose. That it fails is right, but not that it had to
+// be stopped for its time or its memory.
+func ending(result error) error {
+	if _, isExit := errors.AsType[*exec.ExitError](result); isExit {
+		return nil
+	}
+	return result
 }
 
 func (c *comparison) waitFor(query, answer string) error {
@@ -185,7 +192,9 @@ func (c *comparison) compareRandomCuts(rounds int, seed uint64) error {
 			}
 			time.Sleep(random.N(whole))
 			migrating.Kill()
-			migrating.Wait()
+			if err := ending(migrating.Wait()); err != nil {
+				return err
+			}
 			if err := c.waitFor("SELECT count(*) FROM pg_stat_activity WHERE datname = '"+c.prefix+"cut'", "0"); err != nil {
 				return err
 			}
