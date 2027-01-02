@@ -36,27 +36,36 @@ pub fn resolved(base: str, link: str, otherwise: str) -> str {
     resolve_link(base, link) catch { Malformed { .. } => otherwise.clone() }
 }
 
-/// The address of a document with many links. It can be long, so it is only parsed once.
-pub struct Base { priv url: Option<Url> }
+/// The address of a document with many links. It can be long, so it is only read once.
+pub struct Base {
+    /// Its path is without dots.
+    priv url: Option<Url>,
+    priv folder: Walk,
+}
 
 pub fn Base.of(address: str) -> Base {
-    let url: Option<Url> = try Url.parse(address)
-    Base { url }
+    let .Ok(url) = try Url.parse(address) else { return Base { url: .None, folder: Walk {} } }
+    let folder = folder_of(url.path)
+    url.path = without_dots(url.path)
+    Base { url: .Some(url), folder }
 }
+
+/// Returns nothing if the address cannot be read.
+pub fn Base.readable(address: str) -> Option<Base> {
+    let base = Base.of(address)
+    if base.url is .Some(_) { .Some(base) } else { .None }
+}
+
+pub fn Base.host_name(base: Base) -> Vec<u8> { match base.url { .Some(url) => url.host_name(), .None => [] } }
 
 /// Returns the absolute address of a link, or what `otherwise` is if the link is malformed, or the base of a relative one.
 pub fn Base.resolved(base: Base, link: str, otherwise: str) -> str { base.resolve(link) catch { Malformed { .. } => otherwise.clone() } }
 
 pub fn Base.resolve(base: Base, link: str) -> str fails { Malformed } {
     match base.url {
-        .Some(url) => url.resolve_link(link)?,
+        .Some(url) => if relative_link(link)? is .Some(parsed) { url.joined(base.folder, parsed).text() } else { absolute_link(link) },
         .None => if relative_link(link)? is .Some(_) { fail Malformed { reason: "the base is malformed" } } else { absolute_link(link) },
     }
-}
-
-/// Returns the absolute address of `link` in a document at an address that is parsed already.
-pub fn Url.resolve_link(base: Url, link: str) -> str fails { Malformed } {
-    if relative_link(link)? is .Some(parsed) { base.resolve(parsed).text() } else { absolute_link(link) }
 }
 
 /// The link in its parts, unless it says by itself which site it belongs to.
@@ -123,12 +132,21 @@ pub fn Url.parse(text: str) -> Url fails { Malformed } {
 
 /// Returns the address that `link` has in a document at `base`.
 pub fn Url.resolve(base: Url, link: Url) -> Url {
-    let url = link.clone()
-    if link.scheme == "" { url.scheme = base.scheme.clone() }
     if link.scheme != "" || link.host != "" || link.user is .Some(_) {
+        let url = link.clone()
+        if link.scheme == "" { url.scheme = base.scheme.clone() }
         url.path = without_dots(link.path)
         return url
     }
+    let site = base.clone()
+    site.path = without_dots(base.path)
+    site.joined(folder_of(base.path), link)
+}
+
+/// Returns the address that a link without a server has in `folder`, which is that of `base`.
+priv fn Url.joined(base: Url, folder: Walk, link: Url) -> Url {
+    let url = link.clone()
+    url.scheme = base.scheme.clone()
     if link.path == "" && link.query is .None {
         // A lone "?" at the end of the base is lost here.
         url.query = match base.query { .Some(query) if query != "" => .Some(query.clone()), _ => .None }
@@ -137,14 +155,15 @@ pub fn Url.resolve(base: Url, link: Url) -> Url {
     if link.path == "" && base.opaque != "" { url.opaque = base.opaque.clone(); return url }
     url.host = base.host.clone()
     url.user = base.user.clone()
-    url.path = without_dots(if link.path == "" {
+    url.path = if link.path == "" {
         base.path.clone()
     } else if link.path.starts_with("/") {
-        link.path.clone()
+        without_dots(link.path)
     } else {
-        let folder = match try base.path.rfind("/") { .Ok(at) => base.path[0..at + 1].clone(), .Err(_) => "" }
-        "$folder${link.path}"
-    })
+        let walk = folder.clone()
+        walk.follow(link.path)
+        walk.path()
+    }
     url
 }
 
@@ -247,24 +266,58 @@ priv fn split_scheme(text: str) -> (str, str) fails { Malformed } {
     ("", text.clone())
 }
 
+/// A path that is followed from the start, without its "." and "..".
+priv struct Walk {
+    /// It has one slash more at the start than the path, unless that is relative.
+    text: Vec<u8> = ['/'],
+    /// Whether the next segment comes right behind the slash at the start.
+    is_first: bool = true,
+    ends_with_dots: bool = false,
+}
+
+priv fn Walk.follow(mut w: Walk, path: str) {
+    let from: u64 = 0
+    while from <= path.len() {
+        let end = std.bytes.find_byte(path, from, path.len(), '/')
+        let segment = path[from..end]
+        w.ends_with_dots = segment == "." || segment == ".."
+        if segment == ".." {
+            let size = w.text.len()
+            while size > 1 { size -= 1; if w.text[size] == '/' { break } }
+            w.text.truncate(size)
+            w.is_first = size == 1
+        } else {
+            if segment != "." {
+                if !w.is_first { w.text.push('/') }
+                w.text.append_copy(std.bytes.of_str(segment))
+            }
+            w.is_first = false
+        }
+        from = end + 1
+    }
+}
+
+/// Returns the path so far. It is absolute, even if the one that was followed is not.
+priv fn Walk.path(w: Walk) -> str {
+    let text = w.text.clone()
+    if w.ends_with_dots { text.push('/') }
+    let from: u64 = if text.len() > 1 && text[1] == '/' { 1 } else { 0 }
+    miniflux_blood.text.from_bytes(text.view_of()[from..text.len()])
+}
+
+/// Goes through the path up to its last slash.
+priv fn folder_of(path: str) -> Walk {
+    let walk = Walk {}
+    if (try path.rfind("/")) is .Ok(at) { walk.follow(path[0..at]) }
+    walk
+}
+
 /// Resolves the "." and ".." segments of an absolute path. A relative path becomes absolute.
 priv fn without_dots(path: str) -> str {
     if path == "" { return "" }
-    let kept: Vec<str> = []
-    let segments = path.split("/")
-    for segment in segments {
-        if segment == "." {
-            if kept.len() == 0 { kept.push("") }
-        } else if segment == ".." {
-            if kept.len() > 0 { kept.truncate(kept.len() - 1) }
-            // Only the slash at the start is left, and the next segment comes right behind it.
-            if kept.len() == 1 && kept[0] == "" { kept.clear() }
-        } else { kept.push(segment.clone()) }
-    }
-    let last = segments[segments.len() - 1]
-    let out = std.text.join(kept, "/")
-    if last == "." || last == ".." { out.push("/") }
-    if out.starts_with("/") { out } else { "/$out" }
+    let walk = Walk {}
+    walk.follow(path)
+    walk.path()
 }
 
 @derive(Copy)

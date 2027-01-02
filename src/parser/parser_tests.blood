@@ -256,3 +256,18 @@ test "an address of the feed counts for each entry that has it in its own" {
         ] { assert outcome_of(document, setting) == "refused" }
     }
 }
+
+priv fn dotted(link: str, count: u64) -> str {
+    "<rss><channel><link>https://x.example/${"./".repeat(100 * count)}</link>${"<item><link>$link</link></item>".repeat(count)}</channel></rss>"
+}
+
+test "a site with many dots in its address is not read for each link to it" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        for link in ["a", "?a", "#a", "/a"] {
+            let (short, long) = (dotted(link, 100), dotted(link, 400))
+            let (bytes, four_times) = (bytes_to_read(short, setting)?, bytes_to_read(long, setting)?)
+            assert "$link: ${four_times < 6 * bytes}" == "$link: true"
+        }
+    }
+}

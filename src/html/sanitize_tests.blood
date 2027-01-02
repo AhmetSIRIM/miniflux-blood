@@ -408,6 +408,19 @@ test "the base can be missing or broken" {
         == "1<a href=\"http://x.example/?utm_a=1\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">2</a>"
 }
 
+/// How much memory is asked for to clean this many links, on a page whose address has this many dots.
+priv fn bytes_to_clean(links: u64, dots: u64) -> u64 fails { Unreadable } {
+    let (base, text) = ("https://x.example/${"./".repeat(dots)}", "<a href=\"a\">1</a>".repeat(links))
+    let before = std.perf.heap_bytes()
+    let room = Room {}
+    let _ = sanitize(base, text, mut room)?
+    std.perf.heap_bytes() - before
+}
+
+test "the address of a page is not read again for each link" {
+    assert bytes_to_clean(200, 4000)? < 2 * bytes_to_clean(200, 0)?
+}
+
 test "only what is written counts towards the limit on the content" {
     let text = "<a href=\"http://x.example/\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">1</a>"
     let room = Room { left: text.len() }
