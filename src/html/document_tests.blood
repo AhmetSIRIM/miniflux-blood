@@ -102,6 +102,15 @@ test "attributes that come again and again are not copied each time" {
     assert copies <= 10_000
 }
 
+test "a comment behind the end of the document cannot stand inside of a head" {
+    let tree = document_of("<p>a</p>")?
+    let head = (tree.nodes().find(|node| tree.is_named(node, "head"))) ?? 0
+    let room = Room {}
+    assert (try tree.parse_inside("</html><!--a-->", head, mut room)) is .Err(_)
+    assert tree.inner_html(DOCUMENT, 1000) == .Some("<html><head></head><body><p>a</p></body></html>")
+    assert (try tree.parse_inside("</html><!--a-->", tree.body() ?? 0, mut room)) is .Ok(_)
+}
+
 test "damaged HTML never crashes the reader or the writer" (seed: u64, mut t: std.Tape) {
     let pieces: [str; 24] = [
         "<p>", "</p>", "<table>", "<tr>", "<td>", "</table>", "<b class=a>", "</b>", "<a href=b>", "<svg>", "<title>", "</svg>", "<math><mi>", "<select>", "<template>", "</template>", "<noscript>", "<head>", "<frameset>", "</html>",
@@ -113,6 +122,9 @@ test "damaged HTML never crashes the reader or the writer" (seed: u64, mut t: st
     let tree = Tree.parse(html, mut room, t.pick(2) == 0)?
     let nodes = tree.nodes()
     let context = nodes[t.pick(nodes.len())]
-    if tree.is_element(context) { for node in tree.parse_inside(html, context, mut room)? { tree.insert(context, node, 0) } }
+    if tree.is_element(context) {
+        // Some content cannot stand inside of some elements. It is refused then, and the tree stays as it is.
+        match try tree.parse_inside(html, context, mut room) { .Ok(inside) => for node in inside { tree.insert(context, node, 0) }, .Err(_) => assert tree.nodes() == nodes }
+    }
     assert tree.inner_html(DOCUMENT, 1_000_000) is .Some(_)
 }
