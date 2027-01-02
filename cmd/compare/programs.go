@@ -259,12 +259,15 @@ type lineCounter struct {
 	sync.Mutex
 	text  bytes.Buffer
 	lines int
+	// isFull says that the program has written more. It gets a closed pipe then, and ends with an error of its own.
+	isFull bool
 }
 
 func (c *lineCounter) Write(data []byte) (int, error) {
 	c.Lock()
 	defer c.Unlock()
 	if c.text.Len()+len(data) > maxOutput {
+		c.isFull = true
 		return 0, fmt.Errorf("the program writes more than %d MiB", maxOutput>>20)
 	}
 	c.lines += bytes.Count(data, []byte("\n"))

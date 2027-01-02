@@ -202,6 +202,9 @@ func answersOf[Result, Case any](program, kind string, cases []Case, limit time.
 	place := func() string { return fmt.Sprintf("seed %d, case %d of the %s", caseSeed, output.count()+1, kind) }
 	if err := runProgram(command, limit, place); err != nil {
 		text := messages.text.String()
+		if output.isFull || messages.isFull {
+			err = fmt.Errorf("%s: it writes more than %d MiB: %w", place(), maxOutput>>20, err)
+		}
 		return nil, fmt.Errorf("%s %s: %w: %s", program, kind, err, text[max(0, len(text)-2000):])
 	}
 	decoder := json.NewDecoder(&output.text)

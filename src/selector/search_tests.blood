@@ -178,6 +178,13 @@ test "the work for a pattern grows with the places that it can be at, and not wi
     }
 }
 
+test "a pattern takes work for each text without characters too" {
+    let html = "<p title></p>a".repeat(100)
+    for selector in [":matches((x?){900}z)", ":matchesOwn((x?){900}z)", "[title#=(x?){900}z]"] {
+        assert work_for(html, selector)? - work_for("", selector)? > 100 * 900
+    }
+}
+
 test "a search stops when it has no work left" {
     let room = miniflux_blood.html.Room {}
     let .Ok(tree) = try miniflux_blood.html.Tree.parse("<p>abc", mut room) else { fail Broken {} }

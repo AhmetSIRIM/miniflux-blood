@@ -15,7 +15,7 @@ pub struct ContentSettings {
 /// Our own limits on the work for the rules of one feed, and on how much longer they can make its content, in bytes. One unit of
 /// work is about one byte that is looked at.
 priv const MAX_WORK: u64 = 16_000_000_000
-/// How long the rules with a pattern or a selector of a user can take in all for one feed, and the work that one search can
+/// How long the rules with a pattern or a selector can take in all for one feed, and the work that one search can
 /// take. Nothing can stop a search that has started, so the time is only looked at after it.
 priv const MAX_SEARCH_NANOS: u64 = 20_000_000_000
 priv const MAX_SEARCH_WORK: u64 = 5_000_000_000
@@ -64,11 +64,16 @@ pub fn rewrite_entries(mut entries: Vec<miniflux_blood.feed.Entry>, settings: Co
             try { shop.apply(rule, mut entries, places)? } catch {
                 Stopped { reason } => {
                     std.sys.Stdio.eprintln("the rules for content stop at ${std.json.encode(rule.name)}: $reason")
+                    warn_about_unread(shop)
                     return
                 },
             }
         }
     }
+    warn_about_unread(shop)
+}
+
+priv fn warn_about_unread(shop: Workshop) needs { std.sys.Stdio } {
     if shop.unread is .Some(reason) { std.sys.Stdio.eprintln("some rules for content do not change an entry: $reason") }
 }
 
