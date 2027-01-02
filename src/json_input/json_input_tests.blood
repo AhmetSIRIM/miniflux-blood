@@ -82,7 +82,7 @@ test "brackets can be 10000 deep" {
 test "the header for JSON" {
     for header in [
         "application/json", " Application/JSON ; charset=utf-8", "application/json;", "application/json; charset", "application/json; a=b c; a=d", "application/json;a=\"\\\"\";A=\"\\\"\"",
-        "application/json;a=\"b", "application/json;a=b;a", "\u{a0}application/json\u{2003}",
+        "appl\u{130}cation/json", "application/json;a=\"b", "application/json;a=b;a", "\u{a0}application/json\u{2003}",
     ] { assert is_json(header) }
-    for header in ["", "text/json", "application/json text", "application/json/a", "application/json, text/html", "application/json;a=b;A=c", "application/json;a*=b;a*=c", ";application/json"] { assert !is_json(header) }
+    for header in ["", "text/json", "application/j\u{17f}on", "application/json text", "application/json/a", "application/json, text/html", "application/json;a=b;A=c", "application/json;a*=b;a*=c", ";application/json"] { assert !is_json(header) }
 }

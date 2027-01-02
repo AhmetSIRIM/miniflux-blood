@@ -9,7 +9,7 @@ namespace miniflux_blood.json_input
 /// comes twice with different values.
 pub fn is_json(header: [u8]) -> bool {
     let end = std.bytes.find_byte(header, 0, header.len, ';')
-    if miniflux_blood.text.trim(miniflux_blood.text.from_bytes(header[0..end])).ascii_lower_str() != "application/json" { return false }
+    if miniflux_blood.text.lower(miniflux_blood.text.trim(miniflux_blood.text.from_bytes(header[0..end]))) != "application/json" { return false }
     let values: Map<str, Vec<u8>> = std.Map.new()
     let at = end
     while true {
