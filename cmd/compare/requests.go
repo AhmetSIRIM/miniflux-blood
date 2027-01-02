@@ -39,6 +39,11 @@ const (
 	oldProtocol  = "the HTTP server of Blood always answers with HTTP/1.1, and says that it closes the connection"
 	unreadable   = "the client of PostgreSQL does not say which column has a value that it cannot read"
 	patternWords = "a pattern with a mistake is shown, but not what kind of mistake it is"
+	deadServer   = "the HTTP client of Blood has other words for a server that does not answer"
+	brokenFeed   = "a document with a mistake is refused with other words"
+	brokenBody   = "a document that is broken or comes too late is refused with other words"
+	needsProxy   = "the HTTP client of Blood has no proxies, so nothing is sent"
+	ownAuthority = "the HTTP client of Blood takes no certificate that the system does not know"
 	tooLong      = "a body that says that it is too long is refused before it is read, and before the login"
 )
 
@@ -66,12 +71,25 @@ var limits = map[string]limit{
 		before, _, _ := strings.Cut(expected, mark)
 		return strings.HasPrefix(actual, before+mark+"invalid pattern: ")
 	}},
-	earlyBody:   {parts: []string{"Continue"}},
-	oldProtocol: {parts: []string{"Connection", "Protocol"}},
-	oddBytes:    {line: isLineWithBytes},
-	oddName:     {parts: []string{"body"}, line: isLineWithBytes},
-	longValue:   {line: isCutLine},
-	longTitle:   {parts: []string{"body"}, line: isCutLine},
+	earlyBody:    {parts: []string{"Continue"}},
+	oldProtocol:  {parts: []string{"Connection", "Protocol"}},
+	deadServer:   {parts: []string{"body"}, line: sameUntil(`\": `)},
+	needsProxy:   {parts: []string{"body"}, line: sameUntil("error=")},
+	ownAuthority: {parts: []string{"body"}, line: sameUntil("error=")},
+	brokenBody:   {parts: []string{"body"}, line: sameUntil("unable to read response body: ")},
+	brokenFeed:   {parts: []string{"body"}, line: sameUntil(" feed: ")},
+	oddBytes:     {line: isLineWithBytes},
+	oddName:      {parts: []string{"body"}, line: isLineWithBytes},
+	longValue:    {line: isCutLine},
+	longTitle:    {parts: []string{"body"}, line: isCutLine},
+}
+
+// sameUntil returns whether two lines are the same up to the first of these marks, which both must have.
+func sameUntil(mark string) func(expected, actual string) bool {
+	return func(expected, actual string) bool {
+		before, _, isMarked := strings.Cut(expected, mark)
+		return isMarked && strings.HasPrefix(actual, before+mark)
+	}
 }
 
 func isCutLine(expected, actual string) bool {
@@ -155,7 +173,7 @@ var refusals = []refusedStart{
 	{variables: []string{"CERT_FILE=/none", "KEY_FILE=/none"}, differs: "TLS is refused before its files are read"},
 }
 
-func settings() []setting {
+func settings(server *feedServer) []setting {
 	key, password := "X-Auth-Token: "+apiKey, "Authorization: "+basic(adminName, adminPassword)
 	agent := "User-Agent: compare \"1\" = é"
 	var defaults []exchange
@@ -353,7 +371,7 @@ func settings() []setting {
 		return out
 	}
 
-	return []setting{
+	all := []setting{
 		{name: "defaults", exchanges: append(defaults, forwarded()...)},
 		{name: "HTTPS", variables: []string{"HTTPS=1"}, exchanges: forwarded()},
 		{name: "HTTPS without HSTS", variables: []string{"HTTPS=1", "DISABLE_HSTS=1"}, exchanges: forwarded()},
@@ -464,4 +482,5 @@ func settings() []setting {
 			{name: "wrong", request: get("/v1/me", "Authorization: "+basic("a b\"", "x"), agent)}, {name: "liveness", request: get("/liveness")},
 		}},
 	}
+	return append(all, server.settings()...)
 }

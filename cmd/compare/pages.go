@@ -19,7 +19,8 @@ var tables = []string{
 	`SELECT to_jsonb(c) FROM categories c ORDER BY id`,
 	`SELECT to_jsonb(i) FROM integrations i ORDER BY user_id`,
 	`SELECT to_jsonb(s) FROM web_sessions s WHERE user_id IS NOT NULL ORDER BY id`,
-	`SELECT to_jsonb(e) || jsonb_build_object('published_at', CASE WHEN published_at BETWEEN now() - interval '1 day' AND now() + interval '1 day' THEN 'near' ELSE published_at::text END, 'changed_at', CASE WHEN changed_at >= '{started}' THEN 'now' WHEN changed_at >= '{created}' THEN 'earlier' ELSE changed_at::text END) FROM entries e ORDER BY id`,
+	`SELECT to_jsonb(e) || jsonb_build_object('published_at', CASE WHEN published_at BETWEEN now() - interval '1 day' AND now() + interval '1 day' THEN 'near' ELSE published_at::text END, 'changed_at', CASE WHEN changed_at >= '{started}' THEN 'now' WHEN changed_at >= '{created}' THEN 'earlier' ELSE changed_at::text END, 'created_at', CASE WHEN created_at >= '{started}' THEN 'now' WHEN created_at >= '{created}' THEN 'earlier' ELSE created_at::text END) FROM entries e ORDER BY id`,
+	`SELECT to_jsonb(e) FROM enclosures e ORDER BY id`,
 	`SELECT to_jsonb(f) || jsonb_build_object('checked_at', CASE WHEN checked_at BETWEEN '{created}' AND now() THEN 'recent' ELSE checked_at::text END, 'next_check_at', CASE WHEN next_check_at BETWEEN '{created}' AND now() THEN 'recent' ELSE next_check_at::text END) FROM feeds f ORDER BY id`,
 	`SELECT to_jsonb(i) || jsonb_build_object('content', CASE WHEN length(content) < 100 THEN md5(content) ELSE length(content) || ' bytes' END) FROM icons i ORDER BY id`,
 	`SELECT to_jsonb(fi) FROM feed_icons fi ORDER BY feed_id, icon_id`,
@@ -214,7 +215,7 @@ func longSettings() []exchange {
 	const limit = 1 << 20
 	admin := "X-Auth-Token: " + apiKey
 	out := []exchange{}
-	for _, page := range []struct{ method, path string }{{"PUT", "/v1/users/1"}, {"POST", "/v1/users"}, {"POST", "/v1/api-keys"}, {"POST", "/v1/categories"}, {"PUT", "/v1/categories/1"}, {"PUT", "/v1/feeds/8003"}} {
+	for _, page := range []struct{ method, path string }{{"PUT", "/v1/users/1"}, {"POST", "/v1/users"}, {"POST", "/v1/api-keys"}, {"POST", "/v1/categories"}, {"PUT", "/v1/categories/1"}, {"POST", "/v1/feeds"}, {"PUT", "/v1/feeds/8003"}} {
 		name := page.method + " " + page.path
 		out = append(out,
 			exchange{name: name + " slightly below the limit", request: send(page.method, page.path, padded(limit-1), admin)},
