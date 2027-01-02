@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/AhmetSIRIM/miniflux-blood/cmd/internal/programs"
 	"github.com/andybalholm/brotli"
 	_ "github.com/lib/pq"
 )
@@ -62,7 +63,7 @@ type side struct {
 	store    *sql.DB
 
 	command *exec.Cmd
-	running *program
+	running *programs.Program
 	// exited gets the result of the program when it ends.
 	exited chan error
 	log    *os.File
@@ -88,7 +89,7 @@ func compareServers(ours, theirs, database string, port int) error {
 		{name: "miniflux", program: theirs, address: fmt.Sprintf("127.0.0.1:%d", port)},
 		{name: "ours", program: ours, address: fmt.Sprintf("127.0.0.1:%d", port+1)},
 	}
-	admin, err := sql.Open("postgres", database)
+	admin, err := openStore(database)
 	if err != nil {
 		return err
 	}
@@ -113,6 +114,9 @@ func compareServers(ours, theirs, database string, port int) error {
 		return err
 	}
 
+	if err := checkParts(); err != nil {
+		return err
+	}
 	feeds, err := serveFeeds(port+2, port+3)
 	if err != nil {
 		return err
@@ -243,6 +247,19 @@ func compareServers(ours, theirs, database string, port int) error {
 	return nil
 }
 
+// openStore connects to a database for queries of this command. None of them waits for a lock without an end.
+func openStore(database string) (*sql.DB, error) {
+	address, err := url.Parse(database)
+	if err != nil {
+		return nil, err
+	}
+	query := address.Query()
+	query.Set("statement_timeout", strconv.FormatInt(patience.Milliseconds(), 10))
+	query.Set("connect_timeout", strconv.Itoa(int(patience.Seconds())))
+	address.RawQuery = query.Encode()
+	return sql.Open("postgres", address.String())
+}
+
 func (s *side) createDatabase(admin *sql.DB, database, name string) error {
 	if _, err := admin.Exec("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)"); err != nil {
 		return err
@@ -256,7 +273,7 @@ func (s *side) createDatabase(admin *sql.DB, database, name string) error {
 	}
 	address.Path = "/" + name
 	s.database = address.String()
-	if s.store, err = sql.Open("postgres", s.database); err != nil {
+	if s.store, err = openStore(s.database); err != nil {
 		return err
 	}
 	if err := s.timeOfDatabase(&s.created); err != nil {
@@ -331,14 +348,14 @@ func (s *side) run(extra []string, log *os.File) error {
 	if !slices.Contains(extra, "LOG_FILE=stdout") {
 		s.command.Stderr = log
 	}
-	running, err := startProgram(s.command, func() string { return s.name })
+	running, err := programs.Start(s.command, programs.NoLimit, func() string { return s.name })
 	if err != nil {
 		s.command = nil
 		return err
 	}
 	s.running = running
 	s.exited = make(chan error, 1)
-	go func() { s.exited <- running.wait() }()
+	go func() { s.exited <- running.Wait() }()
 	for start := time.Now(); time.Since(start) < patience; time.Sleep(20 * time.Millisecond) {
 		answer, err := s.ask("GET", "GET /liveness HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
 		if err == nil && answer.status == http.StatusOK {
@@ -360,7 +377,7 @@ func (s *side) stop() error {
 	if err := s.command.Process.Signal(syscall.SIGTERM); err != nil {
 		return err
 	}
-	timer := time.AfterFunc(patience, s.running.kill)
+	timer := time.AfterFunc(patience, s.running.Kill)
 	err := <-s.exited
 	timer.Stop()
 	s.command = nil
@@ -372,7 +389,7 @@ func (s *side) stop() error {
 
 func (s *side) kill() {
 	if s.command != nil {
-		s.running.kill()
+		s.running.Kill()
 		<-s.exited
 		s.command = nil
 	}
@@ -589,7 +606,7 @@ func compareRefusals(sides []*side, refusal refusedStart) ([]string, error) {
 		command := exec.Command(s.program)
 		command.Env = s.variables(refusal.variables)
 		command.Stdout, command.Stderr = &written, &written
-		err := runProgram(command, patience, func() string { return s.name })
+		err := programs.Run(command, patience, func() string { return s.name })
 		output := written.String()
 		exit, isExit := errors.AsType[*exec.ExitError](err)
 		if !isExit || exit.ExitCode() != 1 {

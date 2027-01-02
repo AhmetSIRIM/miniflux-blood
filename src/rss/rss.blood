@@ -5,8 +5,77 @@
 
 namespace miniflux_blood.rss
 
-pub fn parse(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
-    read_channel(move data)?.feed(setting)
+pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting) -> Source fails { miniflux_blood.xml.Error } {
+    let items = Items {}
+    let channel = read_channel(data, mut items)?
+    let feed = channel.feed(setting)
+    Source {
+        site: miniflux_blood.url.Base.of(feed.site_url), feed, author: channel.author(),
+        tags: tags_of([channel.categories.clone(), channel.itunes_categories.clone(), [channel.google_play_category.clone()]]),
+        taken: items.taken, pile: items.pile,
+    }
+}
+
+/// A channel that was read, and what it says about its items.
+pub struct Source {
+    priv feed: miniflux_blood.feed.Feed,
+    priv site: miniflux_blood.url.Base,
+    /// For items that have none.
+    priv author: str,
+    priv tags: Vec<str>,
+    priv taken: miniflux_blood.feed.Taken,
+    priv pile: miniflux_blood.feed.Pile,
+}
+
+impl miniflux_blood.feed.Supply for Source {
+    fn feed(x: Self) -> miniflux_blood.feed.Feed { x.feed.clone() }
+    fn taken_bytes(x: Self) -> u64 { x.taken.bytes(x.author.len(), miniflux_blood.feed.bytes_of(x.tags), x.feed, x.site) }
+    fn is_done(x: Self) -> bool { x.pile.len() == 0 }
+    fn next(mut x: Self, setting: miniflux_blood.feed.Setting) -> Option<miniflux_blood.feed.Entry> fails { miniflux_blood.feed.Unreadable } {
+        let draft: Option<Draft> = x.pile.pop()?
+        let .Some(draft) = draft else { return .None }
+        let entry = draft.entry(x.feed, x.site, setting)
+        if entry.author == "" { entry.author = x.author.clone() }
+        if entry.tags.len() == 0 { entry.tags = x.tags.clone() }
+        .Some(move entry)
+    }
+}
+
+/// The items of a channel so far.
+priv struct Items {
+    pile: miniflux_blood.feed.Pile = miniflux_blood.feed.Pile.new(),
+    taken: miniflux_blood.feed.Taken = miniflux_blood.feed.Taken.new(),
+    guids: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+}
+
+pub fn Items.add(mut items: Items, item: Item) {
+    let draft = item.draft()
+    // Some feeds have the same GUID for all items, and only the first one keeps the hash of the GUID.
+    if item.guid != "" && !items.guids.insert(item.guid.clone()) { draft.repeats_guid = .Some(true) }
+    draft.count(mut items.taken)
+    items.pile.push(draft)
+}
+
+/// What an item says, as far as that does not depend on its channel.
+@derive(std.Json)
+priv struct Draft {
+    @std.Json(omit_empty) title: str = "",
+    /// The address of the item as the feed has it.
+    @std.Json(omit_empty) url: str = "",
+    @std.Json(omit_empty) content: str = "",
+    @std.Json(omit_empty) guid: str = "",
+    /// Whether an item before this one has the same GUID.
+    @std.Json(omit_empty) repeats_guid: Option<bool> = .None,
+    @std.Json(omit_empty) date: str = "",
+    @std.Json(omit_empty) language: str = "",
+    @std.Json(omit_empty) comments_url: str = "",
+    @std.Json(omit_empty) author: str = "",
+    @std.Json(omit_empty) duration: str = "",
+    @std.Json(omit_empty) tags: Vec<str> = [],
+    @std.Json(omit_empty) thumbnails: Vec<miniflux_blood.media.File> = [],
+    @std.Json(omit_empty) enclosures: Vec<miniflux_blood.media.File> = [],
+    /// Those from Media RSS that are no thumbnails.
+    @std.Json(omit_empty) files: Vec<miniflux_blood.media.File> = [],
 }
 
 priv const MINUTE_NS: i64 = 60_000_000_000
@@ -32,7 +101,7 @@ priv fn Channel.feed(c: Channel, setting: miniflux_blood.feed.Setting) -> minifl
     if language == "" { language = miniflux_blood.feed.language_tag(c.dublin_core_language) }
     let ttl: Option<i64> = try std.num.parse_i64(c.ttl)
 
-    let feed = miniflux_blood.feed.Feed {
+    miniflux_blood.feed.Feed {
         title: first_of([miniflux_blood.html.unescape(trim(c.title)), site_url.clone()]),
         feed_url, site_url, language,
         description: trim(c.description),
@@ -41,22 +110,6 @@ priv fn Channel.feed(c: Channel, setting: miniflux_blood.feed.Setting) -> minifl
         ttl_minutes: (ttl ?? 0).wrapping_mul(MINUTE_NS) / MINUTE_NS,
         entries: [],
     }
-    let channel_author = c.author()
-    let channel_tags = tags_of([c.categories.clone(), c.itunes_categories.clone(), [c.google_play_category.clone()]])
-    let seen_guids = std.BTreeMap.new<str, bool>()
-    for item in c.items {
-        let entry = item.entry(feed, setting)
-        // Some feeds have the same GUID for all items, and only the first one keeps the hash of the GUID.
-        if item.guid != "" {
-            let is_known = seen_guids.get_cloned(item.guid) is .Some(_)
-            seen_guids.insert(item.guid.clone(), true)
-            entry.hash = miniflux_blood.feed.sha256(std.bytes.of_str(if is_known { "${item.guid}|${entry.url}" } else { item.guid.clone() }))
-        }
-        if entry.author == "" { entry.author = channel_author.clone() }
-        if entry.tags.len() == 0 { entry.tags = channel_tags.clone() }
-        feed.entries.push(entry)
-    }
-    feed
 }
 
 /// The author of items that name none.
@@ -74,32 +127,77 @@ priv fn tags_of(lists: [Vec<str>]) -> Vec<str> {
     out
 }
 
-priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
-    let content = first_of([
-        item.encoded_content.clone(), item.description.clone(), item.google_play_description.clone(), item.itunes_summary.clone(), item.itunes_subtitle.clone(),
-    ])
-    let enclosures = item.files(feed.site_url)
-    let own_url = item.url()
-    let url = if own_url != "" { miniflux_blood.url.resolved(feed.site_url, own_url, own_url) } else { "" }
-    if url == "" { url = if enclosures.len() > 0 { enclosures[0].url.clone() } else { feed.site_url.clone() } }
-    let own_title = trim(first_of([item.dublin_core_title.clone(), item.title.clone()]))
-    // Bytes, because the hash covers a character that was cut in two as it is.
-    let title = std.bytes.of_str(miniflux_blood.html.unescape(miniflux_blood.html.unescape(own_title)))
-    if title.len() == 0 { title = miniflux_blood.html.truncate(content, 100) }
-    if title.len() == 0 { title = std.bytes.of_str(url) }
-    let hashed = if own_url != "" { std.bytes.of_str(own_url) } else { title.clone() }
-    if own_url == "" { hashed.append_copy(std.bytes.of_str(content)) }
-    let date = trim(first_of([item.dublin_core_date.clone(), item.published.clone()]))
+priv fn Item.draft(item: Item) -> Draft {
     let comments_url = trim(item.comments)
-    miniflux_blood.feed.Entry {
-        hash: miniflux_blood.feed.sha256(hashed),
-        published_at: miniflux_blood.date.parse(date, setting.zones) ?? setting.now,
-        language: first_of([miniflux_blood.feed.language_tag(item.dublin_core_language), feed.language.clone()]),
+    let draft = Draft {
+        title: miniflux_blood.html.unescape(miniflux_blood.html.unescape(trim(first_of([item.dublin_core_title.clone(), item.title.clone()])))),
+        url: item.url(),
+        content: first_of([item.encoded_content.clone(), item.description.clone(), item.google_play_description.clone(), item.itunes_summary.clone(), item.itunes_subtitle.clone()]),
+        guid: item.guid.clone(),
+        date: trim(first_of([item.dublin_core_date.clone(), item.published.clone()])),
+        language: miniflux_blood.feed.language_tag(item.dublin_core_language),
         comments_url: if miniflux_blood.url.is_absolute(comments_url) { comments_url } else { "" },
         author: item.author_name(),
-        reading_time: minutes(item.itunes_duration),
+        duration: item.itunes_duration.clone(),
         tags: tags_of([item.categories.clone(), item.media_categories.clone()]),
-        title: miniflux_blood.text.from_bytes(title), url, content, enclosures,
+        enclosures: item.own_files(),
+    }
+    for file in item.media.thumbnails { draft.thumbnails.push(file.clone()) }
+    for group in item.groups { for file in group.thumbnails { draft.thumbnails.push(file.clone()) } }
+    for file in item.media.contents { draft.files.push(file.clone()) }
+    for group in item.groups { for file in group.contents { draft.files.push(file.clone()) } }
+    for file in item.media.peer_links { draft.files.push(file.clone()) }
+    for group in item.groups { for file in group.peer_links { draft.files.push(file.clone()) } }
+    draft.thumbnails = miniflux_blood.media.distinct(draft.thumbnails)
+    draft.files = miniflux_blood.media.distinct(draft.files)
+    draft
+}
+
+/// Counts what the entry takes from its feed.
+priv fn Draft.count(draft: Draft, mut taken: miniflux_blood.feed.Taken) {
+    if draft.author == "" { taken.authors += 1 }
+    if draft.tags.len() == 0 { taken.tags += 1 }
+    if draft.language == "" { taken.languages += 1 }
+    taken.add(draft.own_title().len() > 0, |is_site_readable| draft.addresses(is_site_readable))
+}
+
+/// The title, or else the start of the content. These are bytes, because the hash covers a character that was cut in two as it is.
+priv fn Draft.own_title(draft: Draft) -> Vec<u8> { if draft.title == "" { miniflux_blood.html.truncate(draft.content, 100) } else { std.bytes.of_str(draft.title) } }
+
+/// An item without an address has that of its first file, or that of the site.
+priv fn Draft.addresses(draft: Draft, is_site_readable: bool) -> miniflux_blood.feed.Addresses<miniflux_blood.media.File> {
+    let thumbnails = miniflux_blood.media.with_addresses(draft.thumbnails, is_site_readable)
+    // Unlike those of the other elements, a malformed address stays here.
+    let files = [(file.clone(), miniflux_blood.url.Address.or_link(file.address, is_site_readable)) for file in draft.enclosures]
+    files.append_move(miniflux_blood.media.with_addresses(draft.files, is_site_readable))
+    let page: miniflux_blood.url.Address = if draft.url != "" {
+        miniflux_blood.url.Address.or_link(draft.url, is_site_readable)
+    } else if thumbnails.len() > 0 { thumbnails[0].1.clone() } else if files.len() > 0 { files[0].1.clone() } else { .Site }
+    miniflux_blood.feed.Addresses { page, thumbnails, files }
+}
+
+priv fn Draft.entry(draft: Draft, feed: miniflux_blood.feed.Feed, site: miniflux_blood.url.Base, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
+    let content = draft.content.clone()
+    let addresses = draft.addresses(site.is_readable())
+    let url = site.text_of(addresses.page)
+    let files = miniflux_blood.media.Files.new()
+    files.add_all(addresses.thumbnails, site)
+    files.add_all(addresses.files, site)
+    let title = draft.own_title()
+    if title.len() == 0 { title = std.bytes.of_str(url) }
+    let hashed = if draft.guid != "" {
+        std.bytes.of_str(if draft.repeats_guid is .Some(_) { "${draft.guid}|$url" } else { draft.guid.clone() })
+    } else if draft.url != "" { std.bytes.of_str(draft.url) } else { title.clone() }
+    if draft.guid == "" && draft.url == "" { hashed.append_copy(std.bytes.of_str(content)) }
+    miniflux_blood.feed.Entry {
+        hash: miniflux_blood.feed.sha256(hashed),
+        published_at: miniflux_blood.date.parse(draft.date, setting.zones) ?? setting.now,
+        language: first_of([draft.language.clone(), feed.language.clone()]),
+        comments_url: draft.comments_url.clone(),
+        author: draft.author.clone(),
+        reading_time: minutes(draft.duration),
+        tags: draft.tags.clone(),
+        title: miniflux_blood.text.from_bytes(title), url, content, enclosures: files.all.clone(),
     }
 }
 
@@ -117,30 +215,25 @@ priv fn Item.url(item: Item) -> str {
 
 priv fn Item.author_name(item: Item) -> str {
     let author = first_of([item.google_play_author.clone(), item.itunes_author.clone(), item.dublin_core_creator.clone(), item.atom_author.label()])
-    if author != "" { return miniflux_blood.html.strip_tags(author) }
-    if miniflux_blood.text.has_cdata(item.author.markup) { miniflux_blood.html.strip_tags(item.author.text) } else { miniflux_blood.html.strip_tags(item.author.markup) }
+    if author != "" { miniflux_blood.html.strip_tags(author) } else { item.author.clone() }
 }
 
-/// The files of the item, each address once.
-priv fn Item.files(item: Item, site_url: str) -> Vec<miniflux_blood.feed.Enclosure> {
-    let out = miniflux_blood.media.Files.new()
-    out.add_all(item.media.thumbnails, site_url)
-    for group in item.groups { out.add_all(group.thumbnails, site_url) }
+/// The files of the elements `enclosure` that have an address, each address once. If the item has an original address, it
+/// replaces those that end like it. It can be long, so it is not copied for each of them.
+priv fn Item.own_files(item: Item) -> Vec<miniflux_blood.media.File> {
+    let out: Vec<miniflux_blood.media.File> = []
+    let has_original = item.original_enclosure_link != ""
+    let original = trim(item.original_enclosure_link)
+    let segment = last_segment(item.original_enclosure_link)
+    let is_used = false
     for file in item.enclosures {
-        let address = file.address.clone()
-        if item.original_enclosure_link != "" && address.ends_with(last_segment(item.original_enclosure_link)) {
-            address = item.original_enclosure_link.clone()
-        }
-        // Unlike those of the other elements, a malformed address stays here.
-        if trim(address) == "" { continue }
-        let url = miniflux_blood.url.resolved(site_url, trim(address), trim(address))
-        if !out.has(url) { out.add(file, url) }
+        let is_same = has_original && file.address.ends_with(segment)
+        if is_same && is_used { continue }
+        if is_same { is_used = true }
+        let address = if is_same { original.clone() } else { trim(file.address) }
+        if address != "" { out.push(miniflux_blood.media.File { address, mime_type: file.mime_type.clone(), size: file.size.clone() }) }
     }
-    out.add_all(item.media.contents, site_url)
-    for group in item.groups { out.add_all(group.contents, site_url) }
-    out.add_all(item.media.peer_links, site_url)
-    for group in item.groups { out.add_all(group.peer_links, site_url) }
-    out.all.clone()
+    miniflux_blood.media.distinct(out)
 }
 
 /// The last part of a path, as the function `path.Base` of Go has it.

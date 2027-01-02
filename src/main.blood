@@ -130,8 +130,10 @@ fn json_of(address: str, videos: miniflux_blood.config.VideoSettings) -> str nee
     }
     let now = miniflux_blood.date.Moment { seconds: std.time.wall_ns().div_floor(1_000_000_000) }
     let setting = miniflux_blood.feed.Setting { address: document.address.clone(), now, zones }
-    let feed = miniflux_blood.parser.parse(document.content.clone(), setting) catch {
+    let feed = miniflux_blood.parser.parse(document.content, setting) catch {
         miniflux_blood.parser.UnknownFormat {} => fail Failure { message: "the document is no feed in a format that is known" },
+        miniflux_blood.feed.TooRepetitive {} => fail Failure { message: miniflux_blood.feed.TOO_REPETITIVE },
+        miniflux_blood.feed.Unreadable {} => fail Failure { message: miniflux_blood.feed.UNREADABLE },
         miniflux_blood.json.Error { message } => fail Failure { message },
         miniflux_blood.xml.Error { message, line } => fail Failure { message: "line $line: $message" },
     }

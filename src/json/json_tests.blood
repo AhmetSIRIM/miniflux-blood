@@ -1,17 +1,17 @@
 namespace miniflux_blood.json
 
 /// Reads a document that was fetched from https://x.example/dir/feed.
-priv fn feed_of(document: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fails { Error, time.TzError, std.sys.IoError } {
+priv fn feed_of(document: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fails { Error, miniflux_blood.feed.Unreadable, time.TzError, std.sys.IoError } {
     let setting = miniflux_blood.feed.Setting {
         address: "https://x.example/dir/feed",
         now: miniflux_blood.date.Moment { seconds: 1_136_214_245 },
         zones: miniflux_blood.date.Zones.load()?,
     }
-    parse(std.bytes.of_str(document), setting)?
+    miniflux_blood.feed.whole(parse(std.bytes.of_str(document), setting)?, setting)?
 }
 
 /// Reads an item with [members].
-priv fn item_of(members: str) -> miniflux_blood.feed.Entry needs { std.sys.Fs } fails { Error, time.TzError, std.sys.IoError } {
+priv fn item_of(members: str) -> miniflux_blood.feed.Entry needs { std.sys.Fs } fails { Error, miniflux_blood.feed.Unreadable, time.TzError, std.sys.IoError } {
     feed_of("{\"items\": [{$members}]}")?.entries[0].clone()
 }
 

@@ -53,7 +53,7 @@ priv fn Room.exceeded(mut r: Room) -> Unreadable {
 priv struct Cleaner {
     options: CleaningOptions,
     /// The address of the page that the content belongs to, if it can be used.
-    base: Option<miniflux_blood.url.Url>,
+    base: Option<miniflux_blood.url.Base>,
     room: Room,
     out: std.bytes.Bytes,
 }
@@ -76,7 +76,7 @@ pub fn sanitize(base: str, text: str, mut room: Room, options: CleaningOptions =
     let body = parse_body(text, mut room)?
     let c = Cleaner {
         options: options.clone(),
-        base: if base.len() > MAX_BASE_BYTES { .None } else { try miniflux_blood.url.Url.parse(base) },
+        base: if base.len() > MAX_BASE_BYTES { .None } else { miniflux_blood.url.Base.readable(base) },
         room: room,
         out: std.bytes.Bytes.new(),
     }
@@ -316,7 +316,7 @@ pub fn has_valid_scheme(address: str) -> bool {
 
 priv fn Cleaner.absolute(mut c: Cleaner, link: str) -> Option<str> fails { Unreadable } {
     let address: Option<str> = match c.base {
-        .Some(base) => try base.resolve_link(link),
+        .Some(base) => match miniflux_blood.url.Address.of(link, true) { .Some(address) => .Some(base.text_of(address)), .None => .None },
         .None => try miniflux_blood.url.resolve_link("", link),
     }
     let .Some(text) = address else { return .None }

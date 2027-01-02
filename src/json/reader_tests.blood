@@ -1,10 +1,15 @@
 namespace miniflux_blood.json
 
+priv fn document_in(data: [u8]) -> Document fails { Error } {
+    let r = Reader.new(data.to_vec())?
+    read_document(mut r)?
+}
+
 /// The title of a document.
-priv fn title_of(document: [u8]) -> str fails { Error } { read_document(document.to_vec())?.title.clone() }
+priv fn title_of(document: [u8]) -> str fails { Error } { document_in(document)?.title.clone() }
 
 priv fn is_refused(document: [u8]) -> bool {
-    let read: Option<Document> = try read_document(document.to_vec())
+    let read: Option<Document> = try document_in(document)
     read is .None
 }
 
@@ -12,22 +17,30 @@ test "names match without regard to case, and only as a whole" {
     assert title_of(r#"{"TITLE": "a"}"#)? == "a"
     assert title_of(r#"{"t\u0069tle": "a"}"#)? == "a"
     assert title_of(r#"{"title ": "a"}"#)? == ""
-    assert read_document(std.bytes.of_str("{\"de\u{17f}cription\": \"a\"}"))?.description == "a"
-    assert read_document(std.bytes.of_str(r#"{"homepageurl": "a"}"#))?.home_page_url == ""
+    assert document_in(std.bytes.of_str("{\"de\u{17f}cription\": \"a\"}"))?.description == "a"
+    assert document_in(std.bytes.of_str(r#"{"homepageurl": "a"}"#))?.home_page_url == ""
 }
 
 test "the last value for a name counts, unless it is null" {
     assert title_of(r#"{"title": "a", "Title": "b", "title": null}"#)? == "b"
 }
 
+/// The id and the title of each item, from the last one to the first.
+priv fn items_of(text: str) -> Vec<str> fails { Error } {
+    let r = Reader.new(std.bytes.of_str(text))?
+    let document = read_document(mut r)?
+    let out: Vec<str> = []
+    while document.items.pop(mut r)? is .Some(item) { out.push("${item.id}${item.title}") }
+    out
+}
+
 test "a list that comes again changes the values of the first one" {
-    let document = read_document(std.bytes.of_str(r#"{"items": [{"id": "1", "title": "a"}, {"id": "2"}], "items": [{"title": "b"}], "items": [{}, {"title": "c"}]}"#))?
-    let items = ["${item.id}${item.title}" for item in document.items.values()]
-    assert items == ["1b", "2c"]
-    for middle in ["[]", "null"] {
-        let document = read_document(std.bytes.of_str("{\"items\": [{\"id\": \"1\"}], \"items\": $middle, \"items\": [{}]}"))?
-        assert document.items.values().len() == 1 && document.items.values()[0].id == ""
-    }
+    let (first, second) = (r#""items": [{"id": "1", "title": "a"}, {"id": "2"}]"#, r#""items": [{"title": "b"}]"#)
+    assert items_of("{$first, $second, \"items\": [{}, {\"title\": \"c\"}]}")? == ["2c", "1b"]
+    // An item behind the end of a shorter list comes back with the next one.
+    assert items_of("{$first, $second}")? == ["1b"]
+    assert items_of("{$first, $second, \"items\": [{}, {}, {\"id\": \"3\"}]}")? == ["3", "2", "1b"]
+    for middle in ["[]", "null"] { assert items_of("{$first, \"items\": $middle, \"items\": [{}]}")? == [""] }
 }
 
 test "a value of the wrong type is refused, even where it is not used" {
@@ -43,10 +56,10 @@ test "a value of the wrong type is refused, even where it is not used" {
 
 test "only a list of authors can have any type, and then counts as missing" {
     let start = r#"{"authors": [{"name": "a"}], "authors": "#
-    for value in ["1", "\"b\"", "[1]", "[{\"name\": \"b\"}, 1]", "{\"name\": 1}"] { assert read_document(std.bytes.of_str("$start$value}"))?.authors.names == ["a"] }
-    assert read_document(std.bytes.of_str("$start{\"name\": \"b\"}}"))?.authors.names == ["b"]
-    assert read_document(std.bytes.of_str("$start[{}]}"))?.authors.names == [""]
-    assert read_document(std.bytes.of_str("${start}null}"))?.authors.names.len() == 0
+    for value in ["1", "\"b\"", "[1]", "[{\"name\": \"b\"}, 1]", "{\"name\": 1}"] { assert document_in(std.bytes.of_str("$start$value}"))?.authors.names == ["a"] }
+    assert document_in(std.bytes.of_str("$start{\"name\": \"b\"}}"))?.authors.names == ["b"]
+    assert document_in(std.bytes.of_str("$start[{}]}"))?.authors.names == [""]
+    assert document_in(std.bytes.of_str("${start}null}"))?.authors.names.len() == 0
 }
 
 test "strings with broken characters" {

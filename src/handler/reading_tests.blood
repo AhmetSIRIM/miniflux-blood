@@ -1,0 +1,24 @@
+namespace miniflux_blood.handler
+
+test "a document in many parts is stored like one in a single part" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Null } {
+        let document = miniflux_blood.fetch.Document { address: "https://feeds.example/rss", content: std.bytes.of_str(FEED), etag: [], last_modified: [] }
+        let settings = processing_of(user(), miniflux_blood.storage.FeedSettings { category_id: 4 }, miniflux_blood.config.VideoSettings {})
+        let reading = Reading.new(move document, user().id, settings)?
+        reading.part_bytes = 1
+        for _ in 0..2 {
+            sql.RecorderCtrl.push_begin(1)
+            sql.RecorderCtrl.push_rows(rows(.Some(sql.bool(true))))
+            sql.RecorderCtrl.push_commit_ok()
+        }
+        let turns = Turns.new(1, 1, 0)
+        defer turns.release()
+        store_rest(mut reading, 3, 7, std.sync.Semaphore.new(1), turns)?
+        let hashes: Vec<str> = []
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Query { params, .. } | .Returning { params, .. } | .TxQuery { params, .. } | .TxReturning { params, .. } { if params.len() == 2 && params[1] is .Text(hash) { hashes.push(hash.clone()) } }
+        }
+        // The one that a rule blocks is not there.
+        assert hashes == [miniflux_blood.feed.sha256("/old"), miniflux_blood.feed.sha256("/new?utm_source=x")]
+    }
+}

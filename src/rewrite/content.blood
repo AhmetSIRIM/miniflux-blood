@@ -32,23 +32,30 @@ priv const WORK_TO_WRITE: u64 = 4
 /// The rules would take more than they are allowed to.
 priv struct Stopped { reason: str }
 
-/// What the rules can still do. All entries share it.
-priv struct Workshop {
-    settings: ContentSettings, work: u64 = MAX_WORK, growth: u64 = MAX_GROWTH, search_nanos: u64 = MAX_SEARCH_NANOS,
-    room: miniflux_blood.html.Room = miniflux_blood.html.Room { nodes_left: MAX_NODES },
+/// What the rules of one feed can still do. All its entries share it.
+pub struct Workshop {
+    priv settings: ContentSettings, priv work: u64 = MAX_WORK, priv growth: u64 = MAX_GROWTH, priv search_nanos: u64 = MAX_SEARCH_NANOS,
+    priv room: miniflux_blood.html.Room = miniflux_blood.html.Room { nodes_left: MAX_NODES },
+    /// Whether a limit was reached, after which the rules do nothing.
+    priv is_stopped: bool = false,
     /// How many more bytes the new nodes in the tree of the current content can have.
-    left_for_nodes: u64 = 0,
+    priv left_for_nodes: u64 = 0,
     /// Why the newest content could not be read that stays as it is.
-    unread: Option<str> = .None,
+    priv unread: Option<str> = .None,
 }
+
+pub fn Workshop.new(settings: ContentSettings) -> Workshop { Workshop { settings: settings.clone() } }
 
 /// The first argument of a rule, ready to use for many entries.
 priv enum Tool { Nothing, Replacement(miniflux_blood.pattern.Replacement), Selector(miniflux_blood.selector.Selector) }
 
 /// Changes the content and the titles of entries with the rules of their feed or their site. The result is as harmful as the
 /// content was, so it has to be cleaned. At a limit, the rest of the rules does nothing, with a warning.
-pub fn rewrite_entries(mut entries: Vec<miniflux_blood.feed.Entry>, settings: ContentSettings) needs { std.sys.Clock, std.sys.Stdio } {
-    let shop = Workshop { settings: settings.clone() }
+///
+/// The entries can be a part of those of the feed.
+pub fn Workshop.rewrite(mut shop: Workshop, mut entries: Vec<miniflux_blood.feed.Entry>) needs { std.sys.Clock, std.sys.Stdio } {
+    if shop.is_stopped { return }
+    let settings = shop.settings.clone()
     let sites = [if settings.rules == "" { site_of(entry.url) } else { "" } for entry in entries]
     let is_done = Vec.filled(entries.len(), false)
     for first in 0..entries.len() {
@@ -64,17 +71,25 @@ pub fn rewrite_entries(mut entries: Vec<miniflux_blood.feed.Entry>, settings: Co
             try { shop.apply(rule, mut entries, places)? } catch {
                 Stopped { reason } => {
                     std.sys.Stdio.eprintln("the rules for content stop at ${std.json.encode(rule.name)}: $reason")
-                    warn_about_unread(shop)
+                    shop.is_stopped = true
+                    warn_about_unread(mut shop)
                     return
                 },
             }
         }
     }
-    warn_about_unread(shop)
+    warn_about_unread(mut shop)
 }
 
-priv fn warn_about_unread(shop: Workshop) needs { std.sys.Stdio } {
+/// The same for all entries of a feed.
+pub fn rewrite_entries(mut entries: Vec<miniflux_blood.feed.Entry>, settings: ContentSettings) needs { std.sys.Clock, std.sys.Stdio } {
+    let shop = Workshop.new(settings)
+    shop.rewrite(mut entries)
+}
+
+priv fn warn_about_unread(mut shop: Workshop) needs { std.sys.Stdio } {
     if shop.unread is .Some(reason) { std.sys.Stdio.eprintln("some rules for content do not change an entry: $reason") }
+    shop.unread = .None
 }
 
 priv fn site_of(address: str) -> str {

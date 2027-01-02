@@ -11,7 +11,6 @@ priv struct Feed03 {
     language: str = "",
     links: Vec<Link> = [],
     author: Person = Person {},
-    entries: Vec<Entry03> = [],
 }
 
 priv struct Entry03 {
@@ -44,8 +43,16 @@ pub fn is_version_03(data: [u8]) -> bool {
 }
 
 /// Reads a feed in Atom 0.3. The outermost element can have any name.
-pub fn parse_03(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
-    let d = miniflux_blood.xml.Decoder.new(move data)
+pub fn parse_03(data: [u8], setting: miniflux_blood.feed.Setting) -> Source fails { miniflux_blood.xml.Error } {
+    let drafts = Drafts {}
+    let source = read_feed_03(data, mut drafts)?
+    let feed = source.convert(setting)
+    Source { site: miniflux_blood.url.Base.of(feed.site_url), feed, author: source.author.label(), tags: [], drafts, version: .Atom03 }
+}
+
+/// Reads the feed, and keeps its entries in `drafts`.
+priv fn read_feed_03(data: [u8], mut drafts: Drafts) -> Feed03 fails { miniflux_blood.xml.Error } {
+    let d = miniflux_blood.xml.Decoder.new(data.to_vec())
     let .Some(root) = d.next_child()? else { fail d.refuse("no element") }
     let feed = Feed03 { language: language_of(d, root) }
     while d.next_child()? is .Some(element) {
@@ -54,11 +61,11 @@ pub fn parse_03(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> min
             "title" => feed.title.read(element, mut d)?,
             "link" => { feed.links.push(link_of(element)); d.skip_to_end()? },
             "author" => feed.author.read(mut d)?,
-            "entry" => feed.entries.push(read_entry_03(element, mut d)?),
+            "entry" => drafts.add(read_entry_03(element, mut d)?.draft(), .Atom03),
             _ => d.skip_to_end()?,
         }
     }
-    feed.convert(setting)
+    feed
 }
 
 /// As in Miniflux, the elements of an entry count in every namespace.
@@ -104,14 +111,6 @@ priv fn decoded(text: str) -> Vec<u8> {
 priv fn Feed03.convert(f: Feed03, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed {
     let site_url = resolved(setting.address, page_address(f.links), setting.address)
     let title = miniflux_blood.text.from_bytes(f.title.html_03())
-    let author = f.author.label()
-    let entries: Vec<miniflux_blood.feed.Entry> = []
-    for item in f.entries {
-        let entry = item.convert(site_url, setting)
-        if entry.language == "" { entry.language = f.language.clone() }
-        if entry.author == "" { entry.author = author.clone() }
-        entries.push(entry)
-    }
     miniflux_blood.feed.Feed {
         title: if title == "" { site_url.clone() } else { title },
         feed_url: resolved(setting.address, own_address(f.links), setting.address),
@@ -120,29 +119,17 @@ priv fn Feed03.convert(f: Feed03, setting: miniflux_blood.feed.Setting) -> minif
         language: f.language.clone(),
         icon_url: "",
         ttl_minutes: 0,
-        entries,
+        entries: [],
     }
 }
 
-priv fn Entry03.convert(e: Entry03, site_url: str, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
-    let link = page_address(e.links)
-    let url = resolved(site_url, link, link)
+priv fn Entry03.draft(e: Entry03) -> Draft {
     let content = e.content.html_03()
     if content.len() == 0 { content = e.summary.html_03() }
     let title = e.title.html_03()
     if title.len() == 0 { title = miniflux_blood.html.truncate(content, 100) }
-    let identity = if e.id == "" { link } else { e.id.clone() }
-    miniflux_blood.feed.Entry {
-        hash: if identity == "" { "" } else { miniflux_blood.feed.sha256(identity) },
-        title: if title.len() == 0 { url.clone() } else { miniflux_blood.text.from_bytes(title) },
-        url,
-        comments_url: "",
-        language: e.language.clone(),
-        published_at: setting.first_date([e.issued.clone(), e.modified.clone(), e.created.clone()]),
-        content: miniflux_blood.text.from_bytes(content),
-        author: e.author.label(),
-        reading_time: 0,
-        enclosures: [],
-        tags: [],
+    Draft {
+        id: e.id.clone(), link: page_address(e.links), title: miniflux_blood.text.from_bytes(title), content: miniflux_blood.text.from_bytes(content),
+        language: e.language.clone(), dates: [e.issued.clone(), e.modified.clone(), e.created.clone()], author: e.author.label(),
     }
 }

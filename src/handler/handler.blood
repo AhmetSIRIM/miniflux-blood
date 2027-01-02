@@ -36,23 +36,25 @@ pub fn create_feed(user: miniflux_blood.storage.User, feed_url: str, settings: m
     }
     let is_known = free.with_permit(1) { miniflux_blood.storage.has_feed_url(user.id, document.address) }
     if is_known { fail Error.Refused { reason: "fetcher: duplicated feed" } }
-    let worked = turns.with_turn(user.id) { try cleaned(document, user.id, processing_of(user, settings, videos)) }
-    let feed = match move worked { .Some(.Ok(feed)) => feed, .Some(.Err(failure)) => fail failure, .None => fail Error.Busy }
     let cache = miniflux_blood.storage.CacheHeaders { etag: document.etag.clone(), last_modified: document.last_modified.clone() }
+    let reading = Reading.new(move document, user.id, processing_of(user, settings, videos))?
+    let worked = turns.with_turn(user.id) { try reading.next() }
+    let feed = match move worked { .Some(.Ok(feed)) => feed, .Some(.Err(failure)) => fail failure, .None => fail Error.Busy }
     let stored = free.with_permit(1) { try miniflux_blood.storage.create_feed(user.id, feed, settings, cache) }
     let id = match stored { .Ok(id) => id, .Err(failure) => fail Error.Broken { reason: failure.message } }
     store_entries(user.id, id, feed.entries, free)?
+    store_rest(mut reading, user.id, id, free, turns)?
     std.Log.debug("Created feed", [.Int("user_id", user.id), .Int("feed_id", id), .Str("feed_url", miniflux_blood.url.redacted(feed.feed_url))])
     id
 }
 
-/// Reads the feed in the document and changes its entries for the user.
-priv fn cleaned(document: miniflux_blood.fetch.Document, user_id: i64, settings: miniflux_blood.processor.Settings) -> miniflux_blood.feed.Feed needs { std.Log, std.sys.Clock, std.sys.Fs } fails { Error } {
-    let feed = parsed(document)?
-    // What the feed says about its own address does not count.
-    feed.feed_url = document.address.clone()
-    provide { WarningsToLog(user_id, miniflux_blood.url.redacted(document.address)) } { miniflux_blood.processor.process(mut feed, settings) }
-    feed
+/// Stores the entries that the first part of the document does not have. The feed is there already, so this waits for a turn
+/// for as long as it takes.
+priv fn store_rest(mut reading: Reading, user_id: i64, feed_id: i64, free: std.sync.Semaphore, turns: Turns) needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock } fails { Error } {
+    while !reading.is_done() {
+        let worked = turns.with_turn(user_id) { try reading.next() }
+        match move worked { .Some(.Ok(part)) => store_entries(user_id, feed_id, part.entries, free)?, .Some(.Err(failure)) => fail failure, .None => () }
+    }
 }
 
 /// Stores those of the entries that are new, each on its own. As in Miniflux, those before a failure stay.
@@ -86,32 +88,3 @@ priv fn processing_of(user: miniflux_blood.storage.User, settings: miniflux_bloo
         reading_speed: user.default_reading_speed, cjk_reading_speed: user.cjk_reading_speed,
     }
 }
-
-priv fn parsed(document: miniflux_blood.fetch.Document) -> miniflux_blood.feed.Feed needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    let zones = miniflux_blood.date.Zones.load() catch { _ => fail Error.Broken { reason: "cannot read the time zones of the system" } }
-    let now = miniflux_blood.date.Moment.of(std.sys.Clock.wall())
-    let source = match miniflux_blood.parser.format_of(document.content) {
-        .Atom => if miniflux_blood.atom.is_version_03(document.content) { "atom: unable to parse Atom 0.3 feed" } else { "atom: unable to parse Atom 1.0 feed" },
-        .Json => "json: unable to parse feed",
-        .Rdf => "rdf: unable to parse feed",
-        .Rss => "rss: unable to parse feed",
-        .Unknown => "",
-    }
-    miniflux_blood.parser.parse(document.content.clone(), miniflux_blood.feed.Setting { address: document.address.clone(), now, zones }) catch {
-        miniflux_blood.parser.UnknownFormat {} => fail Error.Refused { reason: "parser: unable to detect feed format" },
-        miniflux_blood.json.Error { message } => fail Error.Refused { reason: "$source: $message" },
-        miniflux_blood.xml.Error { message, line } => fail Error.Refused { reason: "$source: line $line: $message" },
-    }
-}
-
-/// Brings the warnings of the parts that write them to the standard error into the log of the server, which can be elsewhere
-/// and never waits for its reader.
-priv layer WarningsToLog(user_id: i64, feed_url: str): std.sys.Stdio needs { std.Log } {
-    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
-    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {}
-    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { warn_about(user_id, feed_url, miniflux_blood.text.from_bytes(bytes)) }
-    fn eprintln(line: str) { warn_about(user_id, feed_url, line) }
-    fn is_tty(_fd: i32) -> bool { false }
-}
-
-priv fn warn_about(user_id: i64, feed_url: str, line: str) needs { std.Log } { std.Log.warn(line, [.Int("user_id", user_id), .Str("feed_url", feed_url)]) }

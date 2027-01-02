@@ -17,34 +17,91 @@ priv struct Document {
     description: str = "",
     creator: str = "",
     language: str = "",
-    items: Vec<Item> = [],
 }
 
+@derive(std.Json)
 priv struct Item {
-    title: str = "",
-    dublin_core_title: str = "",
-    link: str = "",
-    description: str = "",
-    content: str = "",
-    creator: str = "",
-    date: str = "",
-    language: str = "",
+    @std.Json(omit_empty) title: str = "",
+    @std.Json(omit_empty) dublin_core_title: str = "",
+    @std.Json(omit_empty) link: str = "",
+    @std.Json(omit_empty) description: str = "",
+    @std.Json(omit_empty) content: str = "",
+    @std.Json(omit_empty) creator: str = "",
+    @std.Json(omit_empty) date: str = "",
+    @std.Json(omit_empty) language: str = "",
 }
 
-pub fn parse(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
-    read_document(move data)?.feed(setting)
+pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting) -> Source fails { miniflux_blood.xml.Error } {
+    let items = Items {}
+    let document = read_document(data, mut items)?
+    let feed = document.feed(setting)
+    Source { site: miniflux_blood.url.Base.of(feed.site_url), feed, author: miniflux_blood.html.strip_tags(document.creator), items }
 }
 
-priv fn read_document(move data: Vec<u8>) -> Document fails { miniflux_blood.xml.Error } {
-    let d = miniflux_blood.xml.Decoder.new(move data)
+/// A document that was read, and its items.
+pub struct Source {
+    priv feed: miniflux_blood.feed.Feed,
+    priv site: miniflux_blood.url.Base,
+    /// For items that have none.
+    priv author: str,
+    priv items: Items,
+}
+
+/// The items of a document so far.
+priv struct Items {
+    pile: miniflux_blood.feed.Pile = miniflux_blood.feed.Pile.new(),
+    taken: miniflux_blood.feed.Taken = miniflux_blood.feed.Taken.new(),
+}
+
+/// Keeps an item, and counts what it takes from its feed.
+pub fn Items.add(mut items: Items, item: Item) {
+    if item.creator == "" { items.taken.authors += 1 }
+    if miniflux_blood.feed.language_tag(item.language) == "" { items.taken.languages += 1 }
+    items.taken.add(item.own_title() != "", |is_site_readable| item.addresses(is_site_readable))
+    items.pile.push(item)
+}
+
+priv fn Item.addresses(item: Item, is_site_readable: bool) -> miniflux_blood.feed.Addresses<miniflux_blood.media.File> {
+    let link = miniflux_blood.text.trim(item.link)
+    let page: miniflux_blood.url.Address = if link == "" { .Site } else { miniflux_blood.url.Address.or_link(link, is_site_readable) }
+    miniflux_blood.feed.Addresses { page, thumbnails: [], files: [] }
+}
+
+priv fn Item.own_title(item: Item) -> str {
+    let title = miniflux_blood.text.trim(item.title)
+    if title == "" { miniflux_blood.text.trim(item.dublin_core_title) } else { title }
+}
+
+impl miniflux_blood.feed.Supply for Source {
+    fn feed(x: Self) -> miniflux_blood.feed.Feed { x.feed.clone() }
+    fn taken_bytes(x: Self) -> u64 { x.items.taken.bytes(x.author.len(), 0, x.feed, x.site) }
+    fn is_done(x: Self) -> bool { x.items.pile.len() == 0 }
+    fn next(mut x: Self, setting: miniflux_blood.feed.Setting) -> Option<miniflux_blood.feed.Entry> fails { miniflux_blood.feed.Unreadable } {
+        let item: Option<Item> = x.items.pile.pop()?
+        let .Some(item) = item else { return .None }
+        let entry = item.entry(x.feed, x.site, setting)
+        if item.creator == "" { entry.author = x.author.clone() }
+        .Some(move entry)
+    }
+}
+
+/// Returns a reader that is behind the start of the outermost element.
+priv fn reader_of(data: [u8]) -> miniflux_blood.xml.Decoder fails { miniflux_blood.xml.Error } {
+    let d = miniflux_blood.xml.Decoder.new(data.to_vec())
     let .Some(root) = d.next_child()? else { fail d.refuse("no element") }
     if root.name.local != "RDF" || !d.is_space(root.name.space, RDF) { fail d.refuse("the document is no RDF") }
+    d
+}
+
+/// Reads the document, and keeps its items in `items`.
+priv fn read_document(data: [u8], mut items: Items) -> Document fails { miniflux_blood.xml.Error } {
+    let d = reader_of(data)?
     let document = Document {}
     // As in Miniflux, most names count in every namespace.
     while d.next_child()? is .Some(element) {
         match element.name.local {
             "channel" => document.read_channel(mut d)?,
-            "item" => document.items.push(read_item(mut d)?),
+            "item" => items.add(read_item(mut d)?),
             _ => d.skip_to_end()?,
         }
     }
@@ -88,7 +145,7 @@ priv fn read_item(mut d: miniflux_blood.xml.Decoder) -> Item fails { miniflux_bl
 priv fn Document.feed(c: Document, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed {
     let title = miniflux_blood.html.strip_tags(c.title)
     let link = miniflux_blood.text.trim(c.link)
-    let feed = miniflux_blood.feed.Feed {
+    miniflux_blood.feed.Feed {
         title: if title == "" { setting.address.clone() } else { title },
         feed_url: setting.address.clone(),
         site_url: miniflux_blood.url.resolved(setting.address, link, link),
@@ -98,20 +155,12 @@ priv fn Document.feed(c: Document, setting: miniflux_blood.feed.Setting) -> mini
         ttl_minutes: 0,
         entries: [],
     }
-    let channel_author = miniflux_blood.html.strip_tags(c.creator)
-    for item in c.items {
-        let entry = item.entry(feed, setting)
-        if item.creator == "" { entry.author = channel_author.clone() }
-        feed.entries.push(entry)
-    }
-    feed
 }
 
-priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
+priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, site: miniflux_blood.url.Base, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
     let link = miniflux_blood.text.trim(item.link)
-    let url = if link == "" { feed.site_url.clone() } else { miniflux_blood.url.resolved(feed.site_url, link, link) }
-    let title = miniflux_blood.text.trim(item.title)
-    if title == "" { title = miniflux_blood.text.trim(item.dublin_core_title) }
+    let url = site.text_of(item.addresses(site.is_readable()).page)
+    let title = item.own_title()
     let language = miniflux_blood.feed.language_tag(item.language)
     miniflux_blood.feed.Entry {
         hash: miniflux_blood.feed.sha256(if link == "" { "${item.title}${item.description}" } else { link }),

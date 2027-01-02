@@ -45,14 +45,13 @@ priv struct Channel {
     itunes_categories: Vec<str> = [],
     google_play_author: str = "",
     google_play_category: str = "",
-    items: Vec<Item> = [],
 }
 
 priv struct Item {
     title: str = "",
     link: str = "",
     description: str = "",
-    author: Author = Author {},
+    author: str = "",
     categories: Vec<str> = [],
     comments: str = "",
     enclosures: Vec<miniflux_blood.media.File> = [],
@@ -79,11 +78,9 @@ priv struct Item {
     media_categories: Vec<str> = [],
 }
 
-/// The text of an author, and the bytes in the element, which can be broken in comments and instructions.
-priv struct Author { text: str = "", markup: Vec<u8> = [] }
-
-priv fn read_channel(move data: Vec<u8>) -> Channel fails { miniflux_blood.xml.Error } {
-    let d = miniflux_blood.xml.Decoder.new(move data, OWN_SPACE)
+/// Returns a reader that is behind the start of the outermost element.
+priv fn reader_of(data: [u8]) -> miniflux_blood.xml.Decoder fails { miniflux_blood.xml.Error } {
+    let d = miniflux_blood.xml.Decoder.new(data.to_vec(), OWN_SPACE)
     while true {
         match d.next()? {
             .Some(.Start { .. }) => break,
@@ -91,14 +88,20 @@ priv fn read_channel(move data: Vec<u8>) -> Channel fails { miniflux_blood.xml.E
             .None => fail d.refuse("no element"),
         }
     }
+    d
+}
+
+priv fn is_own(d: miniflux_blood.xml.Decoder, element: miniflux_blood.xml.Element, name: str) -> bool { element.name.local == name && space_of(d, element.name) == .Rss }
+
+/// Reads the channel, and puts its items on the pile.
+priv fn read_channel(data: [u8], mut items: Items) -> Channel fails { miniflux_blood.xml.Error } {
+    let d = reader_of(data)?
     let channel = Channel {}
-    while d.next_child()? is .Some(element) {
-        if space_of(d, element.name) == .Rss && element.name.local == "channel" { channel.read(mut d)? } else { d.skip_to_end()? }
-    }
+    while d.next_child()? is .Some(element) { if is_own(d, element, "channel") { channel.read(mut d, mut items)? } else { d.skip_to_end()? } }
     channel
 }
 
-priv fn Channel.read(mut c: Channel, mut d: miniflux_blood.xml.Decoder) fails { miniflux_blood.xml.Error } {
+priv fn Channel.read(mut c: Channel, mut d: miniflux_blood.xml.Decoder, mut items: Items) fails { miniflux_blood.xml.Error } {
     while d.next_child()? is .Some(element) {
         let name = element.name.local.clone()
         match space_of(d, element.name) {
@@ -117,7 +120,7 @@ priv fn Channel.read(mut c: Channel, mut d: miniflux_blood.xml.Decoder) fails { 
                         if part.name.local == "url" { c.image_url = .Some(d.text_to_end()?) } else { d.skip_to_end()? }
                     }
                 },
-                "item" => c.items.push(read_item(mut d)?),
+                "item" => items.add(read_item(mut d)?),
                 _ => d.skip_to_end()?,
             },
             .DublinCore => match name {
@@ -236,7 +239,8 @@ priv fn read_title(element: miniflux_blood.xml.Element, mut d: miniflux_blood.xm
     miniflux_blood.text.trim(out)
 }
 
-priv fn read_author(mut d: miniflux_blood.xml.Decoder) -> Author fails { miniflux_blood.xml.Error } {
+/// Returns the author without markup. Only a text in CDATA has its references replaced before that.
+priv fn read_author(mut d: miniflux_blood.xml.Decoder) -> str fails { miniflux_blood.xml.Error } {
     let out = ""
     let depth: u64 = 0
     let from = d.position()
@@ -251,7 +255,8 @@ priv fn read_author(mut d: miniflux_blood.xml.Decoder) -> Author fails { miniflu
             .None => fail d.refuse("unexpected EOF"),
         }
     }
-    Author { text: out, markup: d.between(from, to).to_vec() }
+    let markup = d.between(from, to)
+    if miniflux_blood.text.has_cdata(markup) { miniflux_blood.html.strip_tags(out) } else { miniflux_blood.html.strip_tags(markup) }
 }
 
 /// How deep the categories of a channel can be, which is where the XML package of Go stops.

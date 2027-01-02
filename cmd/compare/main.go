@@ -14,8 +14,8 @@
 // what CSS selectors find in documents that are made up. Our program is then the one
 // of src/comparison.
 //
-// A program that takes too long or uses more than maxMemory is stopped, which fails the
-// command, and no program runs on when the command ends, also if it is killed.
+// A program that takes too long or uses more than programs.MaxMemory is stopped, which
+// fails the command, and no program runs on when the command ends, also if it is killed.
 package main
 
 import (
@@ -41,6 +41,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/AhmetSIRIM/miniflux-blood/cmd/internal/programs"
 )
 
 const samples = "testdata/feeds"
@@ -58,9 +60,8 @@ type result struct {
 
 func main() {
 	log.SetFlags(0)
-	if len(os.Args) == 2 && os.Args[1] == guardArgument {
-		guardPrograms()
-		return
+	if err := programs.Watch("compare"); err != nil {
+		log.Fatal("compare: ", err)
 	}
 	ours := flag.String("ours", "", "the miniflux_blood program")
 	theirs := flag.String("theirs", "", "the program built from testdata/miniflux")
@@ -73,9 +74,6 @@ func main() {
 	flag.Parse()
 	if *ours == "" || *theirs == "" {
 		log.Fatal("compare: -ours and -theirs are needed")
-	}
-	if err := watchPrograms(); err != nil {
-		log.Fatal("compare: ", err)
 	}
 	if *database != "" {
 		if err := compareServers(*ours, *theirs, *database, *port); err != nil {
@@ -237,7 +235,7 @@ func read(program, address string, allowPrivate bool) (result, error) {
 	command.Stdout, command.Stderr = &output, &messages
 	start := time.Now()
 	place := fmt.Sprintf("%s %s", program, address)
-	err := runProgram(command, patience, func() string { return place })
+	err := programs.Run(command, patience, func() string { return place })
 	end := time.Now()
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 1 {
 		message := strings.TrimSpace(messages.String())

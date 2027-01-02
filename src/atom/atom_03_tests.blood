@@ -1,13 +1,13 @@
 namespace miniflux_blood.atom
 
 /// Reads an Atom 0.3 feed with [inner] in it, fetched from https://x.example/dir/feed.
-priv fn feed_03(inner: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fails { miniflux_blood.xml.Error, time.TzError, std.sys.IoError } {
+priv fn feed_03(inner: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fails { miniflux_blood.feed.Unreadable, miniflux_blood.xml.Error, time.TzError, std.sys.IoError } {
     let setting = miniflux_blood.feed.Setting {
         address: "https://x.example/dir/feed",
         now: miniflux_blood.date.Moment { seconds: 1_136_214_245 },
         zones: miniflux_blood.date.Zones.load()?,
     }
-    parse_03(std.bytes.of_str(document_03(inner)), setting)?
+    miniflux_blood.feed.whole(parse_03(std.bytes.of_str(document_03(inner)), setting)?, setting)?
 }
 
 priv fn document_03(inner: str) -> str { "<feed version='0.3' xmlns='$ATOM_03' xmlns:o='urn:o' xml:lang='en'>$inner</feed>" }
@@ -89,7 +89,7 @@ test "a broken byte in a comment of the markup counts as one character" {
         // The name of an encoding outside of a declaration keeps the reader from leaving broken bytes out.
         let document = std.bytes.of_str(document_03("<!-- encoding='x' --><entry><content type='text/html' mode='xml'><!--> ${"~".repeat(60)} --></content></entry>"))
         for at in 0..document.len() { if document[at] == '~' { document[at] = 0xff } }
-        assert parse_03(move document, setting)?.entries[0].title == "${"\u{fffd}".repeat(60)} -->"
+        assert miniflux_blood.feed.whole(parse_03(document, setting)?, setting)?.entries[0].title == "${"\u{fffd}".repeat(60)} -->"
     }
 }
 

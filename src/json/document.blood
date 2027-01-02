@@ -16,10 +16,11 @@ priv struct Document {
     language: str = "",
     authors: Authors = Authors { names: [] },
     author: Author = Author { name: "" },
-    items: List<Item> = List { slots: [], size: 0 },
+    items: Items = Items {},
     hubs: List<Hub> = List { slots: [], size: 0 },
 }
 
+@derive(Eq)
 priv struct Item {
     id: str = "",
     url: str = "",
@@ -37,20 +38,37 @@ priv struct Item {
     attachments: List<Attachment> = List { slots: [], size: 0 },
 }
 
+/// Where the items are in the document. A small document can have millions of them, so they are only read into the memory when
+/// they are needed.
+priv struct Items {
+    /// Where each item starts.
+    starts: Vec<u64> = [],
+    /// If there is more than one list, an item can have a later value that changes it: the number of the item, and where the
+    /// value starts.
+    changes: Vec<(u64, u64)> = [],
+    /// How many items the last list has. The others stay for the next list, as in `List`.
+    size: u64 = 0,
+    /// What the items of all lists take from the feed.
+    taken: miniflux_blood.feed.Taken = miniflux_blood.feed.Taken.new(),
+}
+
+@derive(Eq)
 priv struct Author { name: str }
 
 /// The names of several authors. Some feeds have a single author here, and a list that cannot be read counts as missing.
+@derive(Eq)
 priv struct Authors { names: Vec<str> }
 
+@derive(Eq)
 priv struct Attachment { url: str = "", mime_type: str = "", size: i64 = 0 }
 
 @derive(Copy)
 priv struct Hub {}
 
-priv fn read_document(move data: Vec<u8>) -> Document fails { Error } {
-    let r = Reader.new(move data)?
+priv fn read_document(mut r: Reader) -> Document fails { Error } {
     let document = Document {}
     Target.fill(mut document, mut r)?
+    document.items.finish(mut r)?
     document
 }
 
@@ -110,6 +128,57 @@ impl Target for Item {
             }
         }
     }
+}
+
+impl Target for Items {
+    fn empty() -> Self { Items {} }
+    fn fill(mut x: Self, mut r: Reader) fails { Error } {
+        x.size = 0
+        if r.starts_with('[')? {
+            while r.has_next() {
+                if x.size == x.starts.len() { x.starts.push(r.at) } else { x.changes.push((x.size, r.at)) }
+                let item = Item {}
+                Target.fill(mut item, mut r)?
+                item.count(mut x.taken)
+                x.size += 1
+            }
+        }
+        if x.size == 0 { x = Items {} }
+    }
+}
+
+/// Leaves only the items of the last list, and sorts what changes them for `pop`. An item that was changed counts once more,
+/// because it can take something else from the feed than each of its values alone.
+priv fn Items.finish(mut items: Items, mut r: Reader) fails { Error } {
+    let size = items.size
+    items.starts.truncate(size)
+    items.changes = [(number, start) for (number, start) in items.changes if number < size]
+    items.changes.sort()
+    let at: u64 = 0
+    while at < items.changes.len() {
+        let (number, item) = (items.changes[at].0, Item {})
+        r.at = items.starts[number]
+        Target.fill(mut item, mut r)?
+        while at < items.changes.len() && items.changes[at].0 == number {
+            r.at = items.changes[at].1
+            Target.fill(mut item, mut r)?
+            at += 1
+        }
+        item.count(mut items.taken)
+    }
+}
+
+/// Reads the last item and takes it out. It has been read before without a mistake.
+pub fn Items.pop(mut items: Items, mut r: Reader) -> Option<Item> fails { Error } {
+    let .Ok(start) = try items.starts.pop() else { return .None }
+    let starts: Vec<u64> = [start]
+    let from = items.changes.len()
+    while from > 0 && items.changes[from - 1].0 == items.starts.len() { from -= 1 }
+    for at in from..items.changes.len() { starts.push(items.changes[at].1) }
+    items.changes.truncate(from)
+    let item = Item {}
+    for start in starts { r.at = start; Target.fill(mut item, mut r)? }
+    .Some(move item)
 }
 
 impl Target for Author {

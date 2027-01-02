@@ -52,8 +52,8 @@ test "damaged feeds are read or refused, and never crash the program" (seed: u64
             let at = t.pick(data.len())
             if t.pick(8) == 0 { data.truncate(at + 1) } else { data[at] = t.pick(256).to_u8() }
         }
-        match try miniflux_blood.rss.parse(data.clone(), setting) {
-            .Ok(feed) => { for entry in feed.entries { assert entry.hash.len() == 64 && entry.title != "" } },
+        match try miniflux_blood.rss.parse(data, setting) {
+            .Ok(source) => { for entry in miniflux_blood.feed.whole(move source, setting)?.entries { assert entry.hash.len() == 64 && entry.title != "" } },
             .Err(e) => assert e.message != "",
         }
         let _ = format_of(data)
@@ -70,6 +70,275 @@ test "damaged feeds of the other formats never crash the program" (seed: u64, mu
             let at = t.pick(data.len())
             if t.pick(8) == 0 { data.truncate(at + 1) } else { data[at] = t.pick(256).to_u8() }
         }
-        let _: Option<miniflux_blood.feed.Feed> = try parse(move data, setting)
+        let _: Option<miniflux_blood.feed.Feed> = try parse(data, setting)
+    }
+}
+
+/// A document of each format, with the same entry many times.
+priv fn documents_with(count: u64) -> Vec<(str, str)> {
+    let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    [
+        ("RSS", "<rss><channel>${"<item/>".repeat(count)}</channel></rss>"),
+        ("RDF", "<r:RDF xmlns:r=\"$rdf\">${"<item/>".repeat(count)}</r:RDF>"),
+        ("Atom 1.0", "<feed xmlns=\"http://www.w3.org/2005/Atom\">${"<entry/>".repeat(count)}</feed>"),
+        ("Atom 0.3", "<feed version=\"0.3\" xmlns=\"http://purl.org/atom/ns#\">${"<entry/>".repeat(count)}</feed>"),
+        ("JSON", "{\"items\":[{}${",{\"a\":1}".repeat(count - 1)}]}"),
+    ]
+}
+
+test "an empty entry of a document needs little more memory than the entry that is made of it" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let count: u64 = 5000
+        for (format, document) in documents_with(count) {
+            let before = std.perf.heap_bytes()
+            let feed = parse(std.bytes.of_str(document), setting)?
+            let per_entry = (std.perf.heap_bytes() - before) / count
+            assert feed.entries.len() == count
+            // This also counts what was given back, such as a list before it grew.
+            let most: u64 = 1500
+            assert "$format: ${std.num.min(per_entry, most)}" != "$format: $most"
+        }
+    }
+}
+
+test "the parts of a document have all entries in the same order" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        for name in ["blog.xml", "harbour.xml", "library.xml", "notes.jsonfeed", "podcast.xml", "workshop.xml"] {
+            let data = std.sys.Fs.read("testdata/feeds/$name")?
+            let expected = parse(data, setting)?
+            for limit in [1u64, 1500, 3000] {
+                let source = read(data, setting)?
+                let entries: Vec<miniflux_blood.feed.Entry> = []
+                while !source.is_done() {
+                    let part = source.take_part(setting, limit)?
+                    assert limit > 1 || part.len() == 1
+                    for entry in entries { part.push(entry.clone()) }
+                    entries = part
+                }
+                assert entries == expected.entries
+            }
+        }
+    }
+}
+
+/// A document of each format, whose feed has a long text that all its entries get. The last one has it in its address.
+priv fn repetitive(text: str, count: u64) -> Vec<str> {
+    let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    [
+        "<rss><channel><managingEditor>$text</managingEditor>${"<item/>".repeat(count)}</channel></rss>",
+        "<r:RDF xmlns:r=\"$rdf\"><channel><creator xmlns=\"http://purl.org/dc/elements/1.1/\">$text</creator></channel>${"<item/>".repeat(count)}</r:RDF>",
+        "<feed xmlns=\"http://www.w3.org/2005/Atom\"><category term=\"$text\"/>${"<entry/>".repeat(count)}</feed>",
+        "<feed version=\"0.3\" xmlns=\"http://purl.org/atom/ns#\"><author><name>$text</name></author>${"<entry/>".repeat(count)}</feed>",
+        "{\"authors\":[{\"name\":\"$text\"}],\"items\":[{}${",{}".repeat(count - 1)}]}",
+        "{\"home_page_url\":\"https://x.example/$text/\",\"items\":[{\"attachments\":[{\"url\":\"a\"}${",{\"url\":\"a\"}".repeat(count - 1)}]}]}",
+    ]
+}
+
+priv fn outcome_of(document: str, setting: miniflux_blood.feed.Setting) -> str {
+    try { let _ = read(std.bytes.of_str(document), setting)?; "read" } catch {
+        miniflux_blood.feed.TooRepetitive {} => "refused",
+        UnknownFormat {} => "unknown",
+        miniflux_blood.json.Error { message } | miniflux_blood.xml.Error { message, .. } => message,
+    }
+}
+
+test "a long text of the feed can only be repeated as often as there is room for it" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let text = "x".repeat(1_000_000)
+        for document in repetitive(text, 130) { let _ = read(std.bytes.of_str(document), setting)? }
+        for document in repetitive(text, 140) {
+            assert outcome_of(document, setting) == "refused"
+        }
+        // Short texts have no limit, because they grow with the document.
+        for document in repetitive("x".repeat(100), 20_000) { let _ = read(std.bytes.of_str(document), setting)? }
+    }
+}
+
+/// How much memory is asked for to read a document and to take its entries one by one, also if it is given back at once.
+priv fn bytes_to_read(document: str, setting: miniflux_blood.feed.Setting) -> u64 fails { miniflux_blood.feed.TooRepetitive, miniflux_blood.feed.Unreadable, miniflux_blood.json.Error, miniflux_blood.xml.Error, UnknownFormat } {
+    let before = std.perf.heap_bytes()
+    let source = read(std.bytes.of_str(document), setting)?
+    while !source.is_done() { let _ = source.take_part(setting, 1)? }
+    std.perf.heap_bytes() - before
+}
+
+test "the work for a document grows with its size, however many parts it has" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let (short, long) = (repetitive("x".repeat(1000), 200), repetitive("x".repeat(1000), 800))
+        for at in 0..short.len() {
+            let (bytes, four_times) = (bytes_to_read(short[at], setting)?, bytes_to_read(long[at], setting)?)
+            assert "$at: ${four_times < 5 * bytes}" == "$at: true"
+        }
+    }
+}
+
+/// A document of each format with a single entry, which has one long text in many places and many files, links and tags.
+priv fn crowded(text: str, count: u64) -> Vec<str> {
+    let file = "<m:content url=\"a\"/><m:thumbnail url=\"a\"/><m:peerLink href=\"b\"/><m:group><m:content url=\"a\"/></m:group>"
+    let media = "<m:description>$text</m:description>${file.repeat(count)}"
+    [
+        "<rss xmlns:f=\"http://rssnamespace.org/feedburner/ext/1.0\"><channel><item><f:origEnclosureLink>$text/a</f:origEnclosureLink>${"<enclosure url=\"a\"/>".repeat(count)}</item></channel></rss>",
+        """
+            <rss xmlns:m="http://search.yahoo.com/mrss/" xmlns:a="http://www.w3.org/2005/Atom"><channel><item><guid>$text</guid><link>$text</link><title>$text</title><author>$text</author>
+            <description>$text</description><comments>$text</comments><category>$text</category>${"<category>a</category><a:link href=\"a\"/><enclosure url=\"a\"/>".repeat(count)}$media</item></channel></rss>
+        """,
+        """
+            <feed xmlns="http://www.w3.org/2005/Atom" xmlns:m="http://search.yahoo.com/mrss/"><entry><id>$text</id><link href="$text"/><title>$text</title><author><name>$text</name></author>
+            <category term="$text"/><content>$text</content>${"<link rel=\"enclosure\" href=\"a\"/><category term=\"a\"/><author><name>a</name></author>".repeat(count)}$media</entry></feed>
+        """,
+        "<feed version=\"0.3\" xmlns=\"http://purl.org/atom/ns#\"><entry><id>$text</id><title>$text</title><content>$text</content>${"<link href=\"a\"/>".repeat(count)}</entry></feed>",
+        "{\"items\":[{\"id\":\"$text\",\"url\":\"$text\",\"title\":\"$text\",\"content_text\":\"$text\",\"authors\":[{\"name\":\"$text\"}${",{\"name\":\"a\"}".repeat(count)}],\"tags\":[\"$text\"${",\"a\"".repeat(count)}],\"attachments\":[{\"url\":\"$text\"}${",{\"url\":\"a\"}".repeat(count)}]}]}",
+    ]
+}
+
+test "a long text of an entry is not copied for each of its files, links and tags" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let (short, long) = (crowded("x".repeat(10_000), 100), crowded("x".repeat(40_000), 400))
+        for at in 0..short.len() {
+            let (bytes, four_times) = (bytes_to_read(short[at], setting)?, bytes_to_read(long[at], setting)?)
+            assert "$at: ${four_times < 6 * bytes}" == "$at: true"
+        }
+    }
+}
+
+/// Documents whose feeds have long texts, with entries that have something of their own in place of each. The address of the
+/// site is long too, but an address from the start of a server only takes the name of it.
+priv fn independent(text: str, count: u64) -> Vec<str> {
+    let (rdf, core, atom) = ("http://www.w3.org/1999/02/22-rdf-syntax-ns#", "http://purl.org/dc/elements/1.1/", "http://www.w3.org/2005/Atom")
+    [
+        "<rss><channel><link>https://x.example/$text/</link><webMaster>$text</webMaster><category>$text</category>${"<item><title>a</title><link>/b</link><author>c</author><category>d</category></item>".repeat(count)}</channel></rss>",
+        "<rss><channel><link>https://x.example/$text/</link>${"<item><description>a</description><enclosure url=\"https://y.example/\"/></item>".repeat(count)}</channel></rss>",
+        "<r:RDF xmlns:r=\"$rdf\" xmlns:d=\"$core\"><channel><link>https://x.example/$text/</link><d:creator>$text</d:creator></channel>${"<item><d:title>a</d:title><link>//y.example/b</link><d:creator>c</d:creator></item>".repeat(count)}</r:RDF>",
+        "<feed xmlns=\"$atom\"><link href=\"https://x.example/$text/\"/><author><name>$text</name></author><category term=\"$text\"/>${"<entry><title>a</title><link href=\"https://y.example/b\"/><author><name>c</name></author><category term=\"d\"/></entry>".repeat(count)}</feed>",
+        "<feed xmlns=\"$atom\"><link href=\"https://x.example/$text/\"/>${"<entry><id>https://y.example/a</id></entry>".repeat(count)}</feed>",
+        "<feed version=\"0.3\" xmlns=\"http://purl.org/atom/ns#\"><link href=\"https://x.example/$text/\"/><author><name>$text</name></author>${"<entry><author><name>a</name></author></entry>".repeat(count)}</feed>",
+        "{\"home_page_url\":\"https://x.example/$text/\",\"items\":[{}${",{\"content_text\":\"a\",\"url\":\"\"},{\"url\":\"1:2\",\"external_url\":\"/a\"}".repeat(count)}]}",
+    ]
+}
+
+test "entries that take nothing from a long text of the feed are read, however many they are" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        for document in independent("x".repeat(1_000_000), 200) { assert "${document[0..70]}: ${outcome_of(document, setting)}" == "${document[0..70]}: read" }
+    }
+}
+
+test "the work for entries that take nothing from a long text of the feed does not grow with it" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let (short, long) = (independent("x".repeat(25_000), 100), independent("x".repeat(100_000), 400))
+        for at in 0..short.len() {
+            let (bytes, four_times) = (bytes_to_read(short[at], setting)?, bytes_to_read(long[at], setting)?)
+            assert "$at: ${four_times < 6 * bytes}" == "$at: true"
+        }
+    }
+}
+
+test "an address of the feed counts for each entry that has it in its own" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let (text, count, atom) = ("x".repeat(1_000_000), 70u64, "http://www.w3.org/2005/Atom")
+        // Each of them has the address twice, because it is also the title.
+        for document in [
+            "<rss><channel><link>https://x.example/$text/</link>${"<item/>".repeat(count)}</channel></rss>",
+            "<rss><channel><link>https://x.example/$text/</link>${"<item><link>a</link></item>".repeat(count)}</channel></rss>",
+            "<rss><channel><link>https://x.example/$text</link>${"<item><link>?a</link><description>&lt;b></description></item>".repeat(count)}</channel></rss>",
+            "<rss><channel><link>https://x.example/?$text</link>${"<item><link>#a</link></item>".repeat(count)}</channel></rss>",
+            "<rss><channel><link>https://x.example/$text/</link>${"<item><title>a</title><enclosure url=\"a\"/></item>".repeat(count)}</channel></rss>",
+            "<feed xmlns=\"$atom\"><link href=\"https://x.example/$text/\"/>${"<entry/>".repeat(count)}</feed>",
+            "<feed xmlns=\"$atom\"><link href=\"https://x.example/$text/\"/>${"<entry><id>https://y.example/a</id><link href=\"a\"/></entry>".repeat(count)}</feed>",
+            "{\"home_page_url\":\"https://x.example/$text/\",\"items\":[{}${",{\"url\":\"1:2\",\"external_url\":\"a\"}".repeat(count)}]}",
+        ] { assert outcome_of(document, setting) == "refused" }
+    }
+}
+
+/// Addresses of a site with this text in them.
+priv fn sites_with(text: str) -> Vec<(str, str)> {
+    [
+        ("a folder", "https://x.example/$text/b"), ("dots", "https://x.example/a/.././$text/./b/../c"), ("a file", "https://x.example/$text"), ("no path", "https://$text@x.example"),
+        ("a query", "https://x.example/b?$text"), ("a fragment", "https://x.example/b#$text"), ("escapes", "https://x.example/${"|".repeat(text.len())}/$text"), ("a mistake", "https://x.example/%zz$text/b"), ("nothing", ""),
+    ]
+}
+
+/// Documents with one entry, which has the link in any place that it can have.
+priv fn documents_about(site: str, link: str) -> Vec<(str, str)> {
+    let (rdf, media, atom) = ("http://www.w3.org/1999/02/22-rdf-syntax-ns#", "http://search.yahoo.com/mrss/", "http://www.w3.org/2005/Atom")
+    let out: Vec<(str, str)> = []
+    for title in ["", "a"] {
+        for item in [
+            "<link>$link</link>", "<guid>c</guid><enclosure url=\"$link\"/>", "<guid isPermaLink=\"false\">c</guid><enclosure url=\"$link\"/>", "<m:thumbnail url=\"$link\"/>", "<m:content url=\"$link\"/>",
+            "<m:thumbnail url=\"$link\"/><enclosure url=\"https://y.example/\"/>", "<link>$link</link><m:thumbnail url=\"$link\"/><m:peerLink href=\"/b\"/><enclosure url=\"?c\"/>",
+        ] { out.push(("RSS", "<rss xmlns:m=\"$media\"><channel><link>$site</link><item><title>$title</title>$item</item></channel></rss>")) }
+        out.push(("RDF", "<r:RDF xmlns:r=\"$rdf\"><channel><link>$site</link></channel><item xmlns=\"http://purl.org/rss/1.0/\"><title>$title</title><link>$link</link></item></r:RDF>"))
+        for entry in ["<link href=\"$link\"/>", "<id>https://y.example/a</id><link href=\"$link\"/>", "<id>$link</id>", "<m:thumbnail url=\"$link\"/><m:thumbnail url=\"$link\"/>", "<link rel=\"enclosure\" href=\"$link\"/><m:thumbnail url=\"/b\"/>"] {
+            out.push(("Atom 1.0", "<feed xmlns=\"$atom\" xmlns:m=\"$media\"><link href=\"$site\"/><entry><title>$title</title>$entry</entry></feed>"))
+        }
+        out.push(("Atom 0.3", "<feed version=\"0.3\" xmlns=\"http://purl.org/atom/ns#\"><link href=\"$site\"/><entry><title>$title</title><link href=\"$link\"/></entry></feed>"))
+        for item in ["\"url\":\"$link\"", "\"url\":\"1:2\",\"external_url\":\"$link\"", "\"url\":\"$link\",\"external_url\":\"/a\"", "\"attachments\":[{\"url\":\"$link\"}]"] {
+            out.push(("JSON", "{\"home_page_url\":\"$site\",\"items\":[{\"title\":\"$title\",$item}]}"))
+        }
+    }
+    out
+}
+
+/// How many bytes the addresses of the entries have, and how many of them count.
+priv fn address_bytes(document: str, setting: miniflux_blood.feed.Setting) -> (i64, i64) fails { miniflux_blood.feed.TooRepetitive, miniflux_blood.feed.Unreadable, miniflux_blood.json.Error, miniflux_blood.xml.Error, UnknownFormat } {
+    let source = read(std.bytes.of_str(document), setting)?
+    let counted = source.taken_bytes().to_i64()
+    let bytes: u64 = 0
+    for entry in source.take_part(setting, std.u64.MAX)? {
+        bytes += entry.url.len() + entry.title.len()
+        for file in entry.enclosures { bytes += file.url.len() }
+    }
+    (bytes.to_i64(), counted)
+}
+
+test "what counts is what the addresses of the entries have from the one of the site" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let (short, long) = (sites_with("x/"), sites_with("x/".repeat(2_000)))
+        let differences: Vec<str> = []
+        for at in 0..short.len() {
+            for link in ["", "?a", "#", "#a", "/a", "../a", "a/../b", "./", "//host/a", "https://y.example/a", "mailto:a", "%zz", "1:2"] {
+                let (small, large) = (documents_about(short[at].1, link), documents_about(long[at].1, link))
+                for number in 0..small.len() {
+                    let ((before, _), (after, counted)) = (address_bytes(small[number].1, setting)?, address_bytes(large[number].1, setting)?)
+                    // The first bytes of each address are free, and a link that leads out of a folder has a little less of it.
+                    let difference = after - before - counted
+                    if difference < -100 || difference > 1100 { differences.push("${small[number].1.replace("\n", "")}: ${after - before}, and $counted count") }
+                }
+            }
+        }
+        assert std.text.join(differences, "\n") == ""
+    }
+}
+
+priv fn dotted(link: str, count: u64) -> str {
+    "<rss><channel><link>https://x.example/${"./".repeat(100 * count)}</link>${"<item><link>$link</link></item>".repeat(count)}</channel></rss>"
+}
+
+test "a site with many dots in its address is not read for each link to it" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        for link in ["a", "?a", "#a", "/a"] {
+            let (short, long) = (dotted(link, 100), dotted(link, 400))
+            let (bytes, four_times) = (bytes_to_read(short, setting)?, bytes_to_read(long, setting)?)
+            assert "$link: ${four_times < 6 * bytes}" == "$link: true"
+        }
+    }
+}
+
+test "an item in two lists counts with what it has from both" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let document = "{\"home_page_url\":\"https://x.example/${"x".repeat(10_000)}\",\"items\":[{\"url\":\"/a\",\"external_url\":\"#\"}],\"items\":[{\"url\":\"\"}]}"
+        let (bytes, counted) = address_bytes(document, setting)?
+        assert bytes > 20_000
+        assert counted > 19_000
     }
 }

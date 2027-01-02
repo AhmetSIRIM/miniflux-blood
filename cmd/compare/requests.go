@@ -44,6 +44,7 @@ const (
 	brokenBody   = "a document that is broken or comes too late is refused with other words"
 	needsProxy   = "the HTTP client of Blood has no proxies, so nothing is sent"
 	ownAuthority = "the HTTP client of Blood takes no certificate that the system does not know"
+	repetitive   = "a feed is refused if its entries would repeat too much of what it says about itself"
 	tooLong      = "a body that says that it is too long is refused before it is read, and before the login"
 )
 

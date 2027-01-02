@@ -1,13 +1,13 @@
 namespace miniflux_blood.atom
 
 /// Reads an Atom 1.0 feed with [inner] in it, fetched from https://x.example/dir/feed.
-priv fn feed_10(inner: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fails { miniflux_blood.xml.Error, time.TzError, std.sys.IoError } {
+priv fn feed_10(inner: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fails { miniflux_blood.feed.Unreadable, miniflux_blood.xml.Error, time.TzError, std.sys.IoError } {
     let setting = miniflux_blood.feed.Setting {
         address: "https://x.example/dir/feed",
         now: miniflux_blood.date.Moment { seconds: 1_136_214_245 },
         zones: miniflux_blood.date.Zones.load()?,
     }
-    parse_10(std.bytes.of_str("<feed xmlns='$ATOM_10' xmlns:h='$XHTML' xmlns:m='${miniflux_blood.media.SPACE}' xmlns:o='urn:o'>$inner</feed>"), setting)?
+    miniflux_blood.feed.whole(parse_10(std.bytes.of_str("<feed xmlns='$ATOM_10' xmlns:h='$XHTML' xmlns:m='${miniflux_blood.media.SPACE}' xmlns:o='urn:o'>$inner</feed>"), setting)?, setting)?
 }
 
 test "the type tells how a text is written" {
@@ -53,7 +53,7 @@ test "a broken byte in the markup counts as one character" {
             </feed>
         """)
         for at in 0..document.len() { if document[at] == '~' { document[at] = 0xff } }
-        let feed = parse_10(move document, setting)?
+        let feed = miniflux_blood.feed.whole(parse_10(document, setting)?, setting)?
         for entry in feed.entries { assert entry.title == "${"\u{fffd}".repeat(60)} ?>" }
         assert feed.entries.len() == 2
     }
@@ -142,7 +142,7 @@ test "only elements in the namespace of Atom count" {
         assert feed.entries.len() == 1 && feed.entries[0].title == "C"
         let zones = miniflux_blood.date.Zones.load()?
         let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones }
-        let feed: Option<miniflux_blood.feed.Feed> = try parse_10(std.bytes.of_str("<feed/>"), setting)
-        assert feed is .None
+        let source: Option<Source> = try parse_10(std.bytes.of_str("<feed/>"), setting)
+        assert source is .None
     }
 }

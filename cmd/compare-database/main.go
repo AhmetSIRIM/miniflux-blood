@@ -9,11 +9,13 @@
 // DATABASE_URL names a PostgreSQL server as a URL, with a user who may create
 // databases. The programs psql and pg_dump have to be there, in a version that is
 // not older than the server.
+//
+// A program that takes too long or uses more than programs.MaxMemory is stopped, which
+// fails the command, and no program runs on when the command ends, also if it is killed.
 package main
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -29,6 +31,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/AhmetSIRIM/miniflux-blood/cmd/internal/programs"
 )
 
 // patience is longer than any migration or query of this command takes.
@@ -39,6 +43,9 @@ var started = time.Now()
 
 func main() {
 	log.SetFlags(0)
+	if err := programs.Watch("compare-database"); err != nil {
+		log.Fatal("compare-database: ", err)
+	}
 	ours := flag.String("ours", "", "the miniflux_blood program")
 	theirs := flag.String("theirs", "", "the program built from testdata/miniflux")
 	prefix := flag.String("prefix", "compare_database_", "how the names of the databases start; old ones with this start are dropped")
@@ -327,16 +334,11 @@ func (c *comparison) start(program, address string, arguments ...string) (outcom
 
 // run waits for a program. Only a program that does not end by itself is a failure.
 func run(program string, environment []string, arguments ...string) (outcome, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), patience)
-	defer cancel()
-	command := exec.CommandContext(ctx, program, arguments...)
+	command := exec.Command(program, arguments...)
 	command.Env = environment
 	var messages bytes.Buffer
 	command.Stdout, command.Stderr = &messages, &messages
-	err := command.Run()
-	if ctx.Err() != nil {
-		return outcome{}, fmt.Errorf("%s: not finished after %s", program, patience)
-	}
+	err := programs.Run(command, patience, func() string { return program })
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.Exited() {
 		err = nil
 	}
@@ -353,8 +355,8 @@ func (c *comparison) addressOf(name string) string {
 }
 
 // tool prepares psql or pg_dump, which take the password from the environment.
-func (c *comparison) tool(ctx context.Context, program string, arguments ...string) *exec.Cmd {
-	command := exec.CommandContext(ctx, program, arguments...)
+func (c *comparison) tool(program string, arguments ...string) *exec.Cmd {
+	command := exec.Command(program, arguments...)
 	password, _ := c.address.User.Password()
 	host, port, err := net.SplitHostPort(c.address.Host)
 	if err != nil {
@@ -365,12 +367,10 @@ func (c *comparison) tool(ctx context.Context, program string, arguments ...stri
 }
 
 func (c *comparison) output(program string, arguments ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), patience)
-	defer cancel()
-	command := c.tool(ctx, program, arguments...)
+	command := c.tool(program, arguments...)
 	var output, messages bytes.Buffer
 	command.Stdout, command.Stderr = &output, &messages
-	if err := command.Run(); err != nil {
+	if err := programs.Run(command, patience, func() string { return program }); err != nil {
 		return "", fmt.Errorf("%s: %w: %s", program, err, c.hide(messages.String()))
 	}
 	return output.String(), nil

@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log"
 	"math/rand/v2"
 	"net"
@@ -12,8 +14,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -185,6 +189,14 @@ func (f *feedServer) addPages(mux *http.ServeMux) {
 		w.Write(many)
 		f.manyRead.Add(1)
 	})
+	repeated := []byte(`<feed xmlns="http://www.w3.org/2005/Atom"><title>repeated</title><author><name>` + strings.Repeat("x", 900_000) + "</name></author>" + strings.Repeat("<entry/>", 200) + "</feed>")
+	page("repeated", func(w http.ResponseWriter, _ *http.Request) { w.Write(repeated) })
+	page("independent/{format}", func(w http.ResponseWriter, r *http.Request) { w.Write(independentFeed(r.PathValue("format"))) })
+	page("links/{format}/{site}", func(w http.ResponseWriter, r *http.Request) {
+		at, _ := strconv.Atoi(r.PathValue("site"))
+		io.WriteString(w, feedWithLinks(r.PathValue("format"), linkedSites[at]))
+	})
+	page("parts/{format}", func(w http.ResponseWriter, r *http.Request) { w.Write(feedInParts(r.PathValue("format"), "title")) })
 	page("signed-in", func(w http.ResponseWriter, r *http.Request) {
 		if name, password, _ := r.BasicAuth(); name != "ada" || password != feedPassword {
 			w.Header().Set("WWW-Authenticate", "Basic realm=feeds")
@@ -280,6 +292,10 @@ func (f *feedServer) settings() []setting {
 	}
 	address := func(address string) string { return `{"feed_url":` + inJSON(address) + `}` }
 	again := preparedNewFeeds
+	var inParts []exchange
+	for _, format := range formats {
+		inParts = append(inParts, one(format, address(f.at("/new/parts/"+url.PathEscape(format))), ""))
+	}
 	return []setting{
 		{name: "new feeds", variables: environment(), prepared: again, exchanges: f.newFeeds()},
 		{name: "new feeds from samples", variables: environment(), prepared: again, exchanges: f.samples()},
@@ -296,6 +312,15 @@ func (f *feedServer) settings() []setting {
 		{name: "new feeds with videos", variables: environment("YOUTUBE_EMBED_URL_OVERRIDE=https://player.example/v/", "INVIDIOUS_INSTANCE=invidious.example"), prepared: again, exchanges: []exchange{
 			one("own player", `{"feed_url":`+inJSON(f.at("/new/text/"+url.PathEscape(contentFeed)+"?1"))+`,"rewrite_rules":"add_youtube_video"}`, ""),
 			one("own server of Invidious", `{"feed_url":`+inJSON(f.at("/new/text/"+url.PathEscape(contentFeed)+"?2"))+`,"rewrite_rules":"add_youtube_video_using_invidious_player"}`, ""),
+		}},
+		{name: "new feeds in parts", variables: environment("HTTP_CLIENT_MAX_BODY_SIZE=15"), prepared: again, exchanges: inParts},
+		// The rule keeps every entry out of the database.
+		{name: "new feed with a long author", variables: environment(), prepared: again, exchanges: []exchange{
+			one("in many entries", `{"feed_url":`+inJSON(f.at("/new/repeated"))+`,"block_filter_entry_rules":"EntryTitle=."}`, repetitive),
+		}},
+		{name: "new feeds with long texts that no entry takes", variables: environment("HTTP_CLIENT_MAX_BODY_SIZE=15"), prepared: again, exchanges: []exchange{
+			one("RSS", `{"feed_url":`+inJSON(f.at("/new/independent/RSS"))+`,"block_filter_entry_rules":"EntryTitle=."}`, ""),
+			one("Atom", `{"feed_url":`+inJSON(f.at("/new/independent/Atom"))+`,"block_filter_entry_rules":"EntryTitle=^Title 1"}`, ""),
 		}},
 		{name: "new feeds over many proxies", variables: environment("HTTP_CLIENT_PROXIES=" + f.plain.URL + "," + f.plain.URL + "/2"), prepared: again, exchanges: []exchange{
 			one("first", address("http://feeds.example/1"), needsProxy), one("second", address("http://feeds.example/2"), needsProxy),
@@ -380,6 +405,11 @@ func (f *feedServer) newFeeds() []exchange {
 	for _, rules := range []string{"", "nl2br", `remove("b"), add_dynamic_image`, `replace("first"|"<script>x</script>1st")|`, "add_youtube_video_using_invidious_player", "add_youtube_video", "no_such_rule, nl2br", `remove("b"`} {
 		add("rules for content: "+rules, with("/new/text/"+url.PathEscape(contentFeed)+"?"+url.QueryEscape(rules), `,"rewrite_rules":`+inJSON(rules)))
 	}
+	for _, format := range formats {
+		for at, site := range linkedSites {
+			add(format+" with links to "+site, with(fmt.Sprintf("/new/links/%s/%d", url.PathEscape(format), at), ""))
+		}
+	}
 	add("rules for entries", with("/new/full?rules", `,"blocklist_rules":"(?i)year","urlrewrite_rules":"rewrite(\"^(.*)/other$\"|\"$1/rewritten\")","block_filter_entry_rules":"EntryTag=^ads$","keep_filter_entry_rules":""`))
 	add("rules that keep entries", with("/new/full?keep", `,"keeplist_rules":"With","keep_filter_entry_rules":"EntryTitle=^With\nEntryURL=untitled"`))
 	add("a rule that keeps nothing", with("/new/full?nothing", `,"keep_filter_entry_rules":"EntryTitle=^Nobody$"`))
@@ -435,6 +465,132 @@ func (f *feedServer) newFeeds() []exchange {
 		out = append(out, broken)
 	}
 	return out
+}
+
+// formats are those of feedInParts.
+var formats = []string{"RSS", "RDF", "Atom 1.0", "Atom 0.3", "JSON"}
+
+// independentFeed is a feed with a long text, and with many entries that have something of their own in its place.
+func independentFeed(format string) []byte {
+	start, entry, end, count := "<rss><channel><title>independent</title><link>https://site.example/"+strings.Repeat("long/", 240)+"</link>",
+		"<item><title>Title NUMBER</title><link>https://other.example/entries/NUMBER</link></item>", "</channel></rss>", 65_000
+	if format == "Atom" {
+		start = `<feed xmlns="http://www.w3.org/2005/Atom"><title>independent</title><category term="` + strings.Repeat("x", 1_000_000) + `"/>`
+		entry = `<entry><id>NUMBER</id><title>Title NUMBER</title><link href="https://other.example/NUMBER"/><category term="own"/></entry>`
+		end, count = "</feed>", 140
+	}
+	return repeatedFeed(start, entry, end, count)
+}
+
+var linkedSites = []string{"https://site.example/a/.././b//./c/../d", "https://ada@site.example/é|/b|?c|d#e|f", "https://site.example/%zz/a", "https://site.example", "mailto:ada@site.example"}
+
+// feedWithLinks is a feed about the site, whose entries have every form of a link in every place for one.
+func feedWithLinks(format, site string) string {
+	var entries []string
+	for at, link := range []string{"", "?a=1", "#", "#a", "/a", "a", "../../a", "../", ".", "a/./b//../c", "//other.example/a/../b", "https://other.example/a/../b|", "mailto:a@b.example", "%zz", "1:2", "é|"} {
+		link, title := html.EscapeString(link), ""
+		if at%2 == 0 {
+			title = "a title"
+		}
+		switch format {
+		case "RSS":
+			entries = append(entries, "<item><title>"+title+"</title><link>"+link+"</link></item>", `<item><title>`+title+`</title><enclosure url="`+link+`"/><m:content url="/b"/></item>`,
+				`<item><title>`+title+`</title><m:thumbnail url="`+link+`"/><enclosure url="`+link+`"/></item>`)
+		case "RDF":
+			entries = append(entries, `<item xmlns="http://purl.org/rss/1.0/"><title>`+title+`</title><link>`+link+`</link></item>`)
+		case "Atom 1.0":
+			entries = append(entries, `<entry><title>`+title+`</title><link href="`+link+`"/></entry>`, `<entry><id>https://other.example/`+link+`</id><m:thumbnail url="`+link+`"/><m:thumbnail url="`+link+`"/><link rel="enclosure" href="`+link+`"/></entry>`)
+		case "Atom 0.3":
+			entries = append(entries, `<entry><title>`+title+`</title><link href="`+link+`"/></entry>`)
+		case "JSON":
+			entries = append(entries, `{"title":"`+title+`","url":"`+link+`","external_url":"b"}`, `{"id":"`+strconv.Itoa(at)+`","external_url":"`+link+`","attachments":[{"url":"`+link+`","mime_type":"a/b"}]}`)
+		}
+	}
+	site, all := html.EscapeString(site), strings.Join(entries, "")
+	switch format {
+	case "RSS":
+		return `<rss xmlns:m="http://search.yahoo.com/mrss/"><channel><title>links</title><link>` + site + "</link>" + all + "</channel></rss>"
+	case "RDF":
+		return `<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><channel><title>links</title><link>` + site + "</link></channel>" + all + "</r:RDF>"
+	case "Atom 1.0":
+		return `<feed xmlns="http://www.w3.org/2005/Atom" xmlns:m="http://search.yahoo.com/mrss/"><title>links</title><link href="` + site + `"/>` + all + "</feed>"
+	case "Atom 0.3":
+		return `<feed version="0.3" xmlns="http://purl.org/atom/ns#"><title>links</title><link href="` + site + `"/>` + all + "</feed>"
+	}
+	// The second list changes what the items of the first one have.
+	return `{"title":"links","home_page_url":"` + site + `","items":[{"url":"/a","external_url":"#"},{"url":"a","title":"a title"}],"items":[{"url":""},{"title":""},` + strings.Join(entries, ",") + "]}"
+}
+
+// repeatedFeed is a feed that has the entry with each number below count.
+func repeatedFeed(start, entry, end string, count int) []byte {
+	out := []byte(start)
+	for number := range count {
+		// Every third entry has the same id as the one before it.
+		id := number
+		if number%3 == 2 {
+			id--
+		}
+		out = append(out, strings.NewReplacer("ID", strconv.Itoa(id), "NUMBER", strconv.Itoa(number)).Replace(entry)...)
+	}
+	return append(out, end...)
+}
+
+// feedInParts is a feed whose entries get so long with what it says about itself that our program does not keep all of them
+// at once. It says all of that only behind its entries.
+func feedInParts(format, word string) []byte {
+	start, entry, end := "", "", ""
+	switch format {
+	case "RSS":
+		start = "<rss><channel>"
+		entry = "<item><guid>ID</guid><link>NUMBER</link><title>WORD NUMBER</title><description>TEXT</description></item>"
+		end = "<title>parts</title><link>SITE</link><language>fr</language><managingEditor>Ada</managingEditor><category>b</category><category>a</category><ttl>90</ttl></channel></rss>"
+	case "RDF":
+		// The address is the only id of an entry.
+		start = `<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:d="http://purl.org/dc/elements/1.1/">`
+		entry = "<item><link>ID</link><title>WORD NUMBER</title><description>TEXT</description></item>"
+		end = "<channel><title>parts</title><link>SITE</link><d:creator>Ada</d:creator><d:language>fr</d:language></channel></r:RDF>"
+	case "Atom 1.0":
+		start = `<feed xmlns="http://www.w3.org/2005/Atom" xml:lang="fr">`
+		entry = `<entry><id>ID</id><link href="NUMBER"/><title>WORD NUMBER</title><content>TEXT</content></entry>`
+		end = `<title>parts</title><link rel="alternate" href="SITE"/><author><name>Ada</name></author><category term="b"/><category term="a"/></feed>`
+	case "Atom 0.3":
+		start = `<feed version="0.3" xmlns="http://purl.org/atom/ns#" xml:lang="fr">`
+		entry = `<entry><id>ID</id><link rel="alternate" href="NUMBER"/><title>WORD NUMBER</title><content>TEXT</content></entry>`
+		end = `<title>parts</title><link rel="alternate" href="SITE"/><author><name>Ada</name></author></feed>`
+	case "JSON":
+		start = `{"version":"https://jsonfeed.org/version/1","items":[{"id":"first"}`
+		entry = `,{"id":"ID","url":"NUMBER","title":"WORD NUMBER","content_text":"TEXT"}`
+		end = `],"title":"parts","home_page_url":"SITE","language":"fr","authors":[{"name":"Ada"}]}`
+	}
+	entry = strings.NewReplacer("WORD", word, "TEXT", textInParts).Replace(entry)
+	return repeatedFeed(start, entry, strings.Replace(end, "SITE", siteInParts, 1), entriesInParts)
+}
+
+var siteInParts, textInParts = "https://site.example/" + strings.Repeat("long/", 14_000), strings.Repeat("some words ", 1000)
+
+const entriesInParts = 900
+
+var largestPart = regexp.MustCompile(`const MAX_PART_BYTES: u64 = (\d+) \* 1024 \* 1024\n`)
+
+// checkParts makes sure that feedInParts is too large for a single part of our program.
+func checkParts() error {
+	source, err := os.ReadFile("src/handler/reading.blood")
+	if err != nil {
+		return err
+	}
+	match := largestPart.FindSubmatch(source)
+	if match == nil {
+		return errors.New("the size of a part is not in src/handler/reading.blood")
+	}
+	most, err := strconv.Atoi(string(match[1]))
+	if err != nil {
+		return err
+	}
+	// Each entry has the address of the site in its own.
+	if size := entriesInParts * (len(siteInParts) + len(textInParts)); size <= most<<20 {
+		return fmt.Errorf("the feeds in parts only have %d bytes, and a part up to %d MiB", size, most)
+	}
+	return nil
 }
 
 // samples returns requests for the sample feeds and for damaged copies of them.

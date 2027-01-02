@@ -8,7 +8,8 @@ namespace miniflux_blood.media
 pub const SPACE: str = "http://search.yahoo.com/mrss/"
 
 /// A file as an element describes it. `size` is not always a number.
-pub struct File { pub address: str, pub mime_type: str, pub size: str }
+@derive(std.Json)
+pub struct File { @std.Json(omit_empty) pub address: str = "", @std.Json(omit_empty) pub mime_type: str = "", @std.Json(omit_empty) pub size: str = "" }
 
 /// What an entry or a group in it has, in the order of the document.
 pub struct Media {
@@ -67,6 +68,13 @@ pub fn file_of(element: miniflux_blood.xml.Element, address: str, mime_type: str
     File { address: element.attribute(address) ?? "", mime_type: mime_type.clone(), size: element.attribute(size) ?? "" }
 }
 
+/// Returns the files without those whose address, as it is in the document, is there before.
+pub fn distinct(move files: Vec<File>) -> Vec<File> {
+    let known = std.BTreeSet.new<str>()
+    files.retain(|file| known.insert(miniflux_blood.text.trim(file.address)))
+    files
+}
+
 /// The file as an enclosure with its absolute address. A size that is no number gives 0, and one that does not fit the
 /// nearest one that does.
 pub fn File.enclosure(file: File, url: str) -> miniflux_blood.feed.Enclosure {
@@ -93,12 +101,20 @@ pub fn Files.add(mut f: Files, file: File, url: str) {
     f.all.push(file.enclosure(url))
 }
 
-/// Adds the files whose absolute address is not known yet, and leaves out malformed ones.
-pub fn Files.add_all(mut f: Files, files: [File], site_url: str) {
-    for file in files {
-        let address = miniflux_blood.text.trim(file.address)
-        if address == "" { continue }
-        let url = miniflux_blood.url.resolved(site_url, address, "")
-        if url != "" && !f.has(url) { f.add(file, url) }
+/// Adds the files whose absolute address is not known yet.
+pub fn Files.add_all(mut f: Files, files: [(File, miniflux_blood.url.Address)], site: miniflux_blood.url.Base) {
+    for (file, address) in files {
+        let url = site.text_of(address)
+        if !f.has(url) { f.add(file, url) }
     }
+}
+
+/// The files with their addresses, without those that have none or a malformed one.
+pub fn with_addresses(files: [File], is_site_readable: bool) -> Vec<(File, miniflux_blood.url.Address)> {
+    let out: Vec<(File, miniflux_blood.url.Address)> = []
+    for file in files {
+        let link = miniflux_blood.text.trim(file.address)
+        if link != "" && miniflux_blood.url.Address.of(link, is_site_readable) is .Some(address) { out.push((file.clone(), address)) }
+    }
+    out
 }
