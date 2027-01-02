@@ -40,6 +40,17 @@ test "patterns find what they find in Go" {
     ] { assert places(pattern, text) == expected }
 }
 
+test "no match splits a character" {
+    for pattern in [
+        r"\B", r"\B\B", "x*", r"\B|é", r"(\B)(.?)", r"(?i)\B[^a]?", "[^a]", r"\W", r"\b|\B", r"(?:\B)*", r"\B.\B", r"\B$", r"^\B",
+        r"(?m)\B$", r"\S*?\B", r"(\B|a)+",
+    ] {
+        let replacement = Replacement.parse(pattern, "<$0$1>")?
+        for text in ["é", "aé", "éa", "aéb", "日本", "a😀b", "\u{300}é", "é é"] { assert replacement.replace_all(text, 1000) is .Some(_) }
+    }
+    for pattern in [r"(?-u)\B", r"(?-u:\B)", "(?-u:[^a])", "(?i-u:a)", "(?u)a"] { assert !is_valid(pattern) }
+}
+
 test "a replacement names the groups of its pattern" {
     for (replacement, expected) in [
         (r"$1", "b"), (r"${1}x", "bx"), (r"$1x", ""), (r"$0", "abc"), (r"$2", ""), (r"$3", "c"), (r"$3$1", "cb"), (r"$last", "c"), (r"$last-", "c-"),
