@@ -1,0 +1,128 @@
+namespace miniflux_blood.fetch
+
+/// What a fetch did in the network.
+priv shareable service Trace {
+    fn connected(address: str)
+    /// Counts a question for the addresses of a name, and returns how many there were before.
+    fn asked() -> u64
+    fn questions() -> u64
+    fn addresses() -> str
+}
+
+priv layer TraceInMemory: Trace {
+    let connections: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let questions: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn connected(address: str) { connections.with(|mut known: Vec<str>| known.push(address.clone())) }
+    fn asked() -> u64 { questions.fetch_add(1, .AcqRel) }
+    fn questions() -> u64 { questions.load(.Acquire) }
+    fn addresses() -> str { connections.with(|mut known: Vec<str>| std.text.join(known, " ")) }
+}
+
+/// Writes down every address that somebody connects to, and leads all of them to this port of the computer.
+priv layer SpyNet(port: u16): std.sys.Net needs { std.sys.Net, Trace } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        Trace.connected(addr.text())
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout)?
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        Trace.connected(addr.text())
+        std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))?
+    }
+    ..
+}
+
+/// Gives the addresses of a name in this order, each for one question, and the last one for all others.
+priv layer StubLookup(addresses: Vec<str>): http.HostLookup needs { Trace } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let number = host.replace("[", "").replace("]", "")
+        if http.parse_ip(number) is .Some(_) { return [number] }
+        [addresses[std.num.min(Trace.asked(), addresses.len() - 1)].clone()]
+    }
+}
+
+/// Gives the same answer to everybody who connects, until `is_done`.
+priv fn answer_all(listener: std.os.Fd, answer: str, is_done: std.sync.Atomic<bool>) needs { std.sys.Net, std.tasks.Tasks } {
+    while !is_done.load(.Acquire) {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match move accepted {
+            .Ok(client) => {
+                let request = std.bytes.Bytes.with_capacity(4096)
+                std.sys.Net.set_nonblocking(client, false) ?? ()
+                let _ = try std.sys.Net.recv_upto(client, mut request, 4096)
+                let _ = try std.sys.Net.send(client, std.bytes.of_str(answer))
+                std.sys.Net.close_quiet(move client)
+            },
+            .Err(_) => std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled { .. } => return },
+        }
+    }
+}
+
+/// Fetches from a server with this answer, and returns which addresses were connected to, how often somebody asked
+/// for the addresses of its name, and how it ended. The name has these addresses, one after the other.
+priv fn connections(address: str, names: Vec<str>, answer: str, options: Options = Options {}, proxies: Proxies = Proxies {}, allows_private: bool = false) -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move listener) }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let is_done = std.sync.Atomic.new(false)
+    scope {
+        let answering = fork { answer_all(listener, answer, is_done) }
+        let seen = provide { TraceInMemory, SpyNet(port), StubLookup(names) } {
+            provide { PublicLookup(allows_private), http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: allows_private, max_idle_per_host: 0 }) } {
+                let outcome = match try fetch(address, options, Settings { timeout_ms: 60_000, proxies }) { .Ok(document) => "read from ${document.address}", .Err(failure) => failure.describe() }
+                "${Trace.addresses()} | ${Trace.questions()} | $outcome"
+            }
+        }
+        is_done.store(true, .Release)
+        answering.join_ok()
+        seen
+    }
+}
+
+/// An address that nobody has to be at, because no test connects to it.
+priv const PUBLIC: str = "93.184.215.14"
+
+priv const DOCUMENT: str = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntext"
+
+priv fn redirect_to(address: str) -> str { "HTTP/1.1 302 Found\r\nLocation: $address\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+
+priv const REFUSED: str = "fetcher: refusing to access private network host"
+
+test "nobody connects to a private address, however it comes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        assert connections("http://feeds.example/", [PUBLIC], DOCUMENT)? == "$PUBLIC:80 | 1 | read from http://feeds.example/"
+        for address in ["http://10.0.0.1/", "http://127.0.0.1/", "http://[::1]/", "http://169.254.169.254/", "http://168.63.129.16/", "http://[5f00::1]/"] {
+            assert connections(address, [PUBLIC], DOCUMENT)?.starts_with(" | 0 | fetcher: Get \"$address\": $REFUSED")
+            assert connections("http://feeds.example/", [PUBLIC], redirect_to(address))?.starts_with("$PUBLIC:80 | 1 | fetcher: Get \"$address\": $REFUSED")
+        }
+        assert connections("http://feeds.example/", ["10.0.0.1"], DOCUMENT)?.starts_with(" | 1 | fetcher: Get \"http://feeds.example/\": $REFUSED")
+    }
+}
+
+test "the address that was checked is the one that is connected to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        // The name has another address for everybody who asks again.
+        assert connections("http://feeds.example/", [PUBLIC, "10.0.0.1"], DOCUMENT)? == "$PUBLIC:80 | 1 | read from http://feeds.example/"
+        // A redirect to the same name is a new request, whose address is checked too.
+        assert connections("http://feeds.example/", [PUBLIC, "10.0.0.1"], redirect_to("http://feeds.example/2"))?.starts_with("$PUBLIC:80 | 2 | fetcher: Get \"http://feeds.example/2\": $REFUSED")
+    }
+}
+
+test "nobody connects to anything if a proxy is set" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        for proxies in [Proxies { has_application_proxy: true }, Proxies { rotates: true }, Proxies { takes_http: true }] {
+            for (address, name) in [("http://feeds.example/", PUBLIC), ("http://feeds.example/", "10.0.0.1"), ("http://10.0.0.1/", PUBLIC)] {
+                for allows_private in [false, true] {
+                    assert connections(address, [name.clone()], DOCUMENT, Options { uses_proxy: true }, proxies, allows_private)? == " | 0 | fetcher: Get \"$address\": $NO_PROXY"
+                }
+            }
+        }
+        for proxy_url in ["http://10.0.0.2:3128", "http://$PUBLIC:3128", "socks5://proxy.example:1080"] {
+            assert connections("http://feeds.example/", [PUBLIC], DOCUMENT, Options { proxy_url: proxy_url.clone() })? == " | 0 | fetcher: Get \"http://feeds.example/\": $NO_PROXY"
+        }
+        // The proxy of the environment is not for this computer, and a redirect from there can need it.
+        assert connections("http://127.0.0.1/", [PUBLIC], redirect_to("http://feeds.example/"), Options {}, Proxies { takes_http: true }, true)? == "127.0.0.1:80 | 0 | fetcher: Get \"http://feeds.example/\": $NO_PROXY"
+    }
+}

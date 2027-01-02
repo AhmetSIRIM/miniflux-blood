@@ -122,6 +122,7 @@ pub fn fetch(address: str, options: Options = Options {}, settings: Settings = S
     let has_secrets = true
     for _ in 0..MAX_REQUESTS {
         let text = url.text()
+        if url.host == "" { fail no_answer(text, "http: no Host in request URL") }
         if needs_proxy(url, options, settings.proxies) { fail no_answer(text, NO_PROXY) }
         let now = std.sys.Clock.now()
         if now >= end_ns { fail no_answer(text, LATE_HEADERS) }

@@ -305,6 +305,7 @@ test "an empty port is only taken out of the first address" {
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200, body: b"text".to_vec() })) } {
         assert fetch("http://x.example:/a")?.address == "http://x.example/a"
         assert fetch("http://[::1]:/a")?.address == "http://[::1]/a"
+        assert refusal("http://:/a") == "fetcher: Get \"http:///a\": http: no Host in request URL"
         http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url("http://x.example/"), reply: redirect("http://y.example:/b")? })
         assert fetch("http://x.example:/")?.address == "http://y.example:/b"
     }
