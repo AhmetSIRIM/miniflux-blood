@@ -106,7 +106,11 @@ pub fn from_bytes(bytes: [u8]) -> str {
 }
 
 /// Whether Go prints the character as it is. Of the spaces, this is only the one of ASCII.
-pub fn is_printable(char: std.text.Char) -> bool { is_in(char, PRINTABLE) }
+pub fn is_printable(char: std.text.Char) -> bool {
+    // The log asks this for most characters of its texts, and these are mostly ASCII.
+    if char < '\u{80}' { return char >= ' ' && char < '\u{7f}' }
+    is_in(char, PRINTABLE)
+}
 
 /// Whether the character is in one of the groups Letter and Number of Unicode. `std.text.is_alphanumeric` also takes
 /// marks that only stand on a letter.
