@@ -111,6 +111,9 @@ priv fn rule(field: str, value: str) -> Rule {
     .Field(wanted, value.clone())
 }
 
+/// Whether the text says which dates a rule takes, such as "before:2024-01-31" or "max-age:30d".
+pub fn is_date_rule(text: str) -> bool { date_rule(text) is .Some(_) }
+
 priv fn date_rule(text: str) -> Option<DateRule> {
     if text == "future" { return .Some(.Future) }
     let (kind, value) = miniflux_blood.text.cut(text, ":")?

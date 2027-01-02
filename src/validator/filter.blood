@@ -33,27 +33,6 @@ priv fn mistake_in_rule(line: str) -> Option<str> {
     let pattern = miniflux_blood.text.trim(after)
     if pattern == "" { return .Some("'s pattern is not provided") }
     if field == "EntryDate" {
-        if is_date_pattern(pattern) { .None } else { .Some("'s pattern is not a valid date filter (future, before:YYYY-MM-DD, after:YYYY-MM-DD, between:YYYY-MM-DD,YYYY-MM-DD or max-age:30d)") }
+        if miniflux_blood.filter.is_date_rule(pattern) { .None } else { .Some("'s pattern is not a valid date filter (future, before:YYYY-MM-DD, after:YYYY-MM-DD, between:YYYY-MM-DD,YYYY-MM-DD or max-age:30d)") }
     } else if miniflux_blood.pattern.is_valid(pattern) { .None } else { .Some("'s pattern is not a valid regex") }
-}
-
-priv fn is_date_pattern(pattern: str) -> bool {
-    if pattern == "future" { return true }
-    let .Some((kind, value)) = miniflux_blood.text.cut(pattern, ":") else { return false }
-    match kind {
-        "before" | "after" => miniflux_blood.date.is_day(value),
-        "between" => {
-            let days = value.split(",")
-            days.len() == 2 && miniflux_blood.date.is_day(days[0]) && miniflux_blood.date.is_day(days[1])
-        },
-        "max-age" => is_age(value),
-        _ => false,
-    }
-}
-
-/// Whether the text is a number of days like "30d", or a duration that Go reads.
-priv fn is_age(age: str) -> bool {
-    if !age.ends_with("d") { return miniflux_blood.date.is_duration(age) }
-    let days = age[0..age.len() - 1].clone()
-    days == "" || miniflux_blood.text.integer(days) is .Some(_)
 }

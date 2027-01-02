@@ -115,9 +115,6 @@ priv fn with_long_offset(value: str) -> str {
     "${value[0..start + 1]}0${value[start + 1..value.len()]}"
 }
 
-/// Whether the text is a day such as "2025-01-31".
-pub fn is_day(text: str) -> bool { day(text) is .Some(_) }
-
 /// Reads a day such as "2025-01-31", and returns its start in UTC.
 pub fn day(text: str) -> Option<Moment> { parse_layout("2006-01-02", text)?.moment(text) }
 

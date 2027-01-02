@@ -13,9 +13,6 @@ priv const UNITS: [(str, u64); 8] = [
 /// The nanoseconds that a duration of Go can have before its sign.
 priv const MAX_DURATION: u64 = 0x8000_0000_0000_0000
 
-/// Whether Go reads the text as a duration, such as "1h30m" or "-1.5h".
-pub fn is_duration(text: str) -> bool { duration(text) is .Some(_) }
-
 /// Reads a duration of Go, such as "1h30m" or "-1.5h", as nanoseconds.
 pub fn duration(text: str) -> Option<i64> {
     let is_negative = text.starts_with("-")
