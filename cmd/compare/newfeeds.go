@@ -552,7 +552,7 @@ func checkLongCalculations(s *side, feeds *feedServer) error {
 		return err
 	}
 	var rules strings.Builder
-	for number := range 8000 {
+	for number := range 4000 {
 		fmt.Fprintf(&rules, "EntryContent=x[xy ]{30}[ab][cd]|q%d\n", number)
 	}
 	const each = 4

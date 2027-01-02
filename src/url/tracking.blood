@@ -63,7 +63,11 @@ pub fn parameter(query: str, name: str) -> Vec<u8> {
 priv fn with_hidden_token(query: str) -> Option<str> {
     let parameters = parse_query(query)
     let token = b"token"
-    if !parameters.any(|parameter| parameter.name == token) { return .None }
+    if !parameters.any(|parameter| parameter.name == token) {
+        // What cannot be read could be one.
+        let count = query.split("&").count(|part| part != "")
+        return if parameters.len() == count { .None } else { .Some("xxxxx") }
+    }
     parameters.sort_by() { (a: Parameter, b: Parameter) -> Ordering => std.bytes.cmp(a.name, b.name) }
     let out = ""
     let has_token = false

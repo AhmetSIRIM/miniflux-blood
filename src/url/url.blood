@@ -321,9 +321,10 @@ priv fn check_port(port: str, host: str) fails { Malformed } {
 }
 
 /// Returns an address for the log and for messages, without its password and without a `token` in its query. An address that
-/// cannot be parsed could hold a password anywhere, so nothing of it is left.
+/// cannot be parsed, or has no `//`, could hold a password anywhere, so nothing of it is left.
 pub fn redacted(address: str) -> str {
     let url = Url.parse(address) catch { Malformed { .. } => return "xxxxx" }
+    if url.opaque != "" { return "xxxxx" }
     if url.query is .Some(query) && with_hidden_token(query) is .Some(hidden) { url.query = .Some(hidden) }
     if url.user is .Some(user) && user.contains(":") { url.user = .Some("${cut(user, ":").0}:xxxxx") }
     url.text()

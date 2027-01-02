@@ -96,5 +96,7 @@ test "an address for the log has no secrets" {
         ("http://x.example/a?b=c#d", "http://x.example/a?b=c#d"), ("http://ada:a%20b@x.example/", "http://ada:xxxxx@x.example/"), ("http://ada@x.example/", "http://ada@x.example/"),
         ("http://ada:@x.example/", "http://ada:xxxxx@x.example/"), ("http://x.example/?token=abc&b=%zz&a=1+2&token=d", "http://x.example/?a=1+2&token=xxxxx"), ("http://x.example/?Token=abc", "http://x.example/?Token=abc"),
         ("/a?token", "/a?token=xxxxx"), ("http://ada:pw@x.example:port/", "xxxxx"),
+        ("http://ada:pw@x.example/?token=abc%zz", "http://ada:xxxxx@x.example/?xxxxx"), ("/?a=b&token=c;d", "/?xxxxx"), ("/?a=b&&c", "/?a=b&&c"),
+        ("http:ada:pw@x.example/", "xxxxx"), ("/?token=abc${"&a".repeat(10_000)}", "/?xxxxx"),
     ] { assert redacted(address) == expected }
 }
