@@ -92,13 +92,10 @@ priv fn refresh(
         let reading = Reading.new(move document, user_id, processing_of(user, settings, config.videos), .Some(known)) catch { e => fail Mistake { error: e } }
         // The crawler only looks at entries that are not known, so it has nothing for the others.
         let updates_known = is_forced || (!settings.crawler && !settings.ignore_entry_updates)
+        let patience = turns.patience
         while language is .None || !reading.is_done() {
-            let worked = turns.with_turn(user_id) { try reading.next() }
-            let part = match move worked {
-                .Some(.Ok(part)) => part,
-                .Some(.Err(failure)) => fail reading.mistake_of(failure),
-                .None => { if language is .None { fail Mistake { error: .Busy } }; continue },
-            }
+            // Without a turn, the entries from before stay. The feed is still due, and the next refresh brings the others.
+            let part = reading.next_in_turn(turns, mut patience) catch { failure => fail reading.mistake_of(failure) }
             if language is .None {
                 language = .Some(part.language.clone())
                 let delay = std.num.max(part.ttl_minutes.wrapping_mul(MINUTE_NS), std.num.max(max_age, expires_in))

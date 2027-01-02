@@ -67,3 +67,15 @@ test "the turn goes to the first who can have it" {
         assert order.into_inner() == [1, 2, 3, 4, 1]
     }
 }
+
+test "several turns wait for no longer than one" {
+    provide { std.sys.Host } {
+        let turns = Turns.new(1, 1, LONG)
+        defer turns.release()
+        let patience = 20 * SHORT
+        let outcome = turns.with_turn(1) { (turns.with_next_turn(2, mut patience) { true }, patience) }
+        assert outcome is .Some((.None, 0))
+        let left = LONG
+        assert turns.with_next_turn(2, mut left) { true } is .Some(true) && left > 0
+    }
+}

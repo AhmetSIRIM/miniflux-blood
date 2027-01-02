@@ -13,12 +13,27 @@ test "a document in many parts is stored like one in a single part" {
         }
         let turns = Turns.new(1, 1, 0)
         defer turns.release()
-        store_rest(mut reading, 3, 7, std.sync.Semaphore.new(1), turns)?
+        let patience: u64 = 0
+        assert store_rest(mut reading, 7, std.sync.Semaphore.new(1), turns, mut patience)?
         let hashes: Vec<str> = []
         for call in sql.RecorderCtrl.calls() {
             if call is .Query { params, .. } | .Returning { params, .. } | .TxQuery { params, .. } | .TxReturning { params, .. } { if params.len() == 2 && params[1] is .Text(hash) { hashes.push(hash.clone()) } }
         }
         // The one that a rule blocks is not there.
         assert hashes == [miniflux_blood.feed.sha256("/old"), miniflux_blood.feed.sha256("/new?utm_source=x")]
+    }
+}
+
+test "the rest of a document does not wait without an end" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Null } {
+        let document = miniflux_blood.fetch.Document { address: "https://feeds.example/rss", content: std.bytes.of_str(FEED), etag: [], last_modified: [] }
+        let reading = Reading.new(move document, user().id, processing_of(user(), miniflux_blood.storage.FeedSettings { category_id: 4 }, miniflux_blood.config.VideoSettings {}), .None)?
+        for places in [0u64, 1] {
+            let turns = Turns.new(1, places, 0)
+            defer turns.release()
+            let patience: u64 = 1_000_000
+            let outcome = turns.with_turn(9) { try store_rest(mut reading, 7, std.sync.Semaphore.new(1), turns, mut patience) }
+            assert outcome is .Some(.Ok(false)) && sql.RecorderCtrl.call_count() == 0
+        }
     }
 }

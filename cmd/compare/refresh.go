@@ -103,6 +103,7 @@ func (f *feedServer) refreshes() []setting {
 		{name: "time of the next refresh, other limits", variables: environment("SCHEDULER_ROUND_ROBIN_MIN_INTERVAL=7", "SCHEDULER_ROUND_ROBIN_MAX_INTERVAL=90"), prepared: prepared, exchanges: f.nextRefreshes()},
 		{name: "time of the next refresh by entries", variables: frequency(), prepared: prepared, exchanges: f.nextRefreshes()},
 		{name: "time of the next refresh by entries, other limits", variables: frequency("SCHEDULER_ENTRY_FREQUENCY_MIN_INTERVAL=30", "SCHEDULER_ENTRY_FREQUENCY_MAX_INTERVAL=300", "SCHEDULER_ENTRY_FREQUENCY_FACTOR=3"), prepared: prepared, exchanges: f.nextRefreshes()},
+		{name: "refreshes of feeds in parts", variables: environment("HTTP_CLIENT_MAX_BODY_SIZE=15"), prepared: prepared, exchanges: f.feedsInParts()},
 		{name: "refreshes without private networks", variables: environment("FETCHER_ALLOW_PRIVATE_NETWORKS=0"), prepared: prepared, exchanges: []exchange{
 			{name: "this computer", request: refresh(8301, ""), allows: deadServer},
 		}},
@@ -280,6 +281,22 @@ func (f *feedServer) failedRefreshes() []exchange {
 	r.change("UPDATE feeds SET parsing_error_count = 2147483647 WHERE id = 8303")
 	last := &r.exchanges[len(r.exchanges)-1]
 	last.request, last.differs = strings.Replace(last.request, refresherKey, germanKey, 1), lostFailure
+	return r.exchanges
+}
+
+// feedsInParts adds a feed of each format that our program does not keep in the memory as a whole, and then brings all its
+// entries up to date.
+func (f *feedServer) feedsInParts() []exchange {
+	r := &refreshing{server: f}
+	for at, format := range formats {
+		r.exchanges = append(r.exchanges, exchange{
+			name: "a new feed in " + format, request: send("POST", "/v1/feeds", `{"feed_url":`+inJSON(f.at(fmt.Sprintf("/new/told/parts%d", at)))+`}`, refresherKey),
+			before: r.tell(&told{headers: map[string]string{"ETag": `"1"`}, body: string(feedInParts(format, "first"))}),
+		})
+		// One such feed in the database is enough.
+		r.change("DELETE FROM feeds WHERE id > 9000")
+		r.add("another content in "+format, 9001+at, &told{headers: map[string]string{"ETag": `"2"`}, body: string(feedInParts(format, "second")), isStrict: true})
+	}
 	return r.exchanges
 }
 

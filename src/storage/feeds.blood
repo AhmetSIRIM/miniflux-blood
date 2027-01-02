@@ -379,13 +379,14 @@ pub fn Feed.settings(feed: Feed) -> FeedSettings {
 /// it is no UTF-8.
 pub struct CacheHeaders { pub etag: Vec<u8>, pub last_modified: Vec<u8> }
 
-/// Creates a feed without its entries, and returns its id.
-pub fn create_feed(user_id: i64, feed: miniflux_blood.feed.Feed, settings: FeedSettings, cache: CacheHeaders) -> i64 needs { sql.Db, sql.pg.Pg } fails { Failure } {
+/// Creates a feed without its entries, and returns its id. Unless the document is `is_whole`, which means that no entries come
+/// later, the feed does not have the `cache` yet, and its server will be asked for all of it again.
+pub fn create_feed(user_id: i64, feed: miniflux_blood.feed.Feed, settings: FeedSettings, cache: CacheHeaders, is_whole: bool) -> i64 needs { sql.Db, sql.pg.Pg } fails { Failure } {
     let etag = text_of(cache.etag) catch { e => fail not_created(feed.feed_url, e, DECODE) }
     let last_modified = text_of(cache.last_modified) catch { e => fail not_created(feed.feed_url, e, DECODE) }
     let arguments = [
         sql.text(feed.feed_url), sql.text(feed.site_url), sql.text(feed.title), sql.int(settings.category_id), sql.int(user_id),
-        sql.text(etag), sql.text(last_modified), sql.bool(settings.crawler), sql.text(settings.user_agent),
+        sql.text(if is_whole { etag } else { "" }), sql.text(if is_whole { last_modified } else { "" }), sql.bool(settings.crawler), sql.text(settings.user_agent),
         sql.text(settings.cookie), sql.text(settings.username), sql.text(settings.password), sql.bool(settings.disabled),
         sql.text(settings.scraper_rules), sql.text(settings.rewrite_rules), sql.text(settings.blocklist_rules),
         sql.text(settings.keeplist_rules), sql.text(settings.block_filter_entry_rules), sql.text(settings.keep_filter_entry_rules),
@@ -399,6 +400,14 @@ pub fn create_feed(user_id: i64, feed: miniflux_blood.feed.Feed, settings: FeedS
     sql.scalar<i64>(INSERT, arguments) catch {
         e => fail not_created(feed.feed_url, e, INSERT),
     }
+}
+
+/// Stores what `create_feed` left out, now that all entries are there. It only counts while the feed has the same address.
+pub fn complete_feed(user_id: i64, feed_id: i64, feed_url: str, cache: CacheHeaders) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "UPDATE feeds SET etag_header=$1, last_modified_header=$2 WHERE id=$3 AND user_id=$4 AND feed_url=$5"
+    try {
+        let _ = sql.exec(query, [sql.text(text_of(cache.etag)?), sql.text(text_of(cache.last_modified)?), sql.int(feed_id), sql.int(user_id), sql.text(feed_url)])?
+    } catch { e => fail Failure { message: "store: unable to update feed #$feed_id: ${miniflux_blood.database.reason(e, query)}" } }
 }
 
 priv fn not_created(feed_url: str, e: sql.Error, query: str) -> Failure needs { sql.pg.Pg } {

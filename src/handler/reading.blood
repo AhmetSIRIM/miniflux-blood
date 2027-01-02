@@ -33,6 +33,14 @@ pub fn Reading.new(move document: miniflux_blood.fetch.Document, user_id: i64, m
     Reading { user_id, document, known, limits: miniflux_blood.processor.Limits.new(settings), settings, setting }
 }
 
+/// Returns the next part when it is the turn of the user. All parts together wait for at most `patience` nanoseconds, of which
+/// what is left stays there.
+pub fn Reading.next_in_turn(mut r: Reading, turns: Turns, mut patience: u64) -> miniflux_blood.feed.Feed needs { std.Log, std.sys.Clock } fails { Error } {
+    let user_id = r.user_id
+    let worked = turns.with_next_turn(user_id, mut patience) { try r.next() }
+    match move worked { .Some(.Ok(part)) => part, .Some(.Err(failure)) => fail failure, .None => fail Error.Busy }
+}
+
 /// Returns the feed with the last entries that were not there yet.
 pub fn Reading.next(mut r: Reading) -> miniflux_blood.feed.Feed needs { std.Log, std.sys.Clock } fails { Error } {
     let source = match move std.mem.take(mut r.source) { .Some(source) => source, .None => r.read()? }

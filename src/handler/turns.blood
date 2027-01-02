@@ -40,12 +40,22 @@ pub fn Turns.release(move turns: Turns) {
 
 /// Does the work when it is the turn of the user, or returns none if that takes too long.
 pub fn Turns.with_turn<R: ?Discard>(turns: view Turns, user_id: i64, body: () -> R from { body }) -> Option<R> {
-    if !turns.take(user_id) { return .None }
+    if !turns.take(user_id, turns.patience) { return .None }
     defer turns.give_back(user_id)
     .Some(body())
 }
 
-priv fn Turns.take(turns: view Turns, user_id: i64) -> bool {
+/// The same for one of several turns, which together wait for at most `patience` nanoseconds. What is left stays there.
+pub fn Turns.with_next_turn<R: ?Discard>(turns: view Turns, user_id: i64, mut patience: u64, body: () -> R from { body }) -> Option<R> needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let has_turn = turns.take(user_id, patience)
+    patience = std.u64.saturating_sub(patience, std.sys.Clock.now() - start)
+    if !has_turn { return .None }
+    defer turns.give_back(user_id)
+    .Some(body())
+}
+
+priv fn Turns.take(turns: view Turns, user_id: i64, patience: u64) -> bool {
     let most = turns.most
     let places = turns.calls.len()
     let (has_turn, place) = turns.state.with() { mut state =>
@@ -60,7 +70,7 @@ priv fn Turns.take(turns: view Turns, user_id: i64) -> bool {
         }
     }
     if has_turn || place == places { return has_turn }
-    let was_called = turns.calls[place].acquire_timeout(1, std.time.nanos(turns.patience))
+    let was_called = turns.calls[place].acquire_timeout(1, std.time.nanos(patience))
     turns.state.with() { mut state =>
         for at in 0..state.waiting.len() {
             if state.waiting[at].place == place && (try state.waiting.remove(at)) is .Ok(known) {
