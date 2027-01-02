@@ -105,7 +105,13 @@ func compareServers(ours, theirs, database string, port int, part string) error 
 	if part != allParts && !slices.Contains(parts, part) {
 		return fmt.Errorf("-part is none of %s", strings.Join(parts, ", "))
 	}
-	isIn := func(name string) bool { return part == allParts || part == name }
+	isIn := func(name string) bool {
+		// No job would run it.
+		if !slices.Contains(parts, name) {
+			panic("the list of parts does not have " + name)
+		}
+		return part == allParts || part == name
+	}
 	sides := []*side{
 		{name: "miniflux", program: theirs, address: fmt.Sprintf("127.0.0.1:%d", port)},
 		{name: "ours", program: ours, address: fmt.Sprintf("127.0.0.1:%d", port+1)},
