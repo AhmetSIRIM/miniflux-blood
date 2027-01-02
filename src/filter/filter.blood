@@ -44,7 +44,7 @@ priv enum DateRule {
 }
 
 /// Tells for each entry whether the rules keep it out. What blocks an entry counts before what keeps it. As soon as there is a
-/// rule that keeps entries, all others are out. A pattern with a mistake is ignored, with a warning.
+/// rule that keeps entries, all others are out. A pattern with a mistake is ignored, with a warning if an entry needs it.
 pub fn RuleTexts.blocked(t: RuleTexts, entries: [miniflux_blood.feed.Entry], now: miniflux_blood.date.Moment) -> Vec<bool> needs { std.sys.Stdio } {
     // Each rule looks at all entries before the next one, so that its pattern is not needed again after that.
     let patterns = ReadyPatterns {}
@@ -55,7 +55,7 @@ pub fn RuleTexts.blocked(t: RuleTexts, entries: [miniflux_blood.feed.Entry], now
     for rule in keeping { rule.mark(mut kept, entries, now, mut patterns) }
     let kept_by_list = blocked.clone()
     if t.blocklist != "" { let _ = patterns.mark(t.blocklist, mut blocked, entries, is_anywhere) }
-    let has_keeplist = t.keeplist != "" && patterns.mark(t.keeplist, mut kept_by_list, entries, is_anywhere)
+    let has_keeplist = keeping.len() == 0 && t.keeplist != "" && patterns.mark(t.keeplist, mut kept_by_list, entries, is_anywhere)
     if keeping.len() == 0 {
         // A list that is missing or has a mistake keeps everything.
         if !has_keeplist { return blocked }
