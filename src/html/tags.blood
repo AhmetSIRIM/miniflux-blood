@@ -176,3 +176,51 @@ priv fn breaks_out(tag: Tag) -> bool {
         _ => false,
     }
 }
+
+/// The elements of SVG with upper case letters in their names, which the tokens of HTML do not have.
+priv const SVG_ELEMENTS: [str; 36] = [
+    "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion", "animateTransform", "clipPath",
+    "feBlend", "feColorMatrix", "feComponentTransfer", "feComposite", "feConvolveMatrix", "feDiffuseLighting",
+    "feDisplacementMap", "feDistantLight", "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR", "feGaussianBlur",
+    "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset", "fePointLight", "feSpecularLighting",
+    "feSpotLight", "feTile", "feTurbulence", "foreignObject", "glyphRef", "linearGradient", "radialGradient",
+    "textPath",
+]
+
+priv const SVG_ATTRIBUTES: [str; 58] = [
+    "attributeName", "attributeType", "baseFrequency", "baseProfile", "calcMode", "clipPathUnits", "diffuseConstant",
+    "edgeMode", "filterUnits", "glyphRef", "gradientTransform", "gradientUnits", "kernelMatrix", "kernelUnitLength",
+    "keyPoints", "keySplines", "keyTimes", "lengthAdjust", "limitingConeAngle", "markerHeight", "markerUnits",
+    "markerWidth", "maskContentUnits", "maskUnits", "numOctaves", "pathLength", "patternContentUnits",
+    "patternTransform", "patternUnits", "pointsAtX", "pointsAtY", "pointsAtZ", "preserveAlpha", "preserveAspectRatio",
+    "primitiveUnits", "refX", "refY", "repeatCount", "repeatDur", "requiredExtensions", "requiredFeatures",
+    "specularConstant", "specularExponent", "spreadMethod", "startOffset", "stdDeviation", "stitchTiles",
+    "surfaceScale", "systemLanguage", "tableValues", "targetX", "targetY", "textLength", "viewBox", "viewTarget",
+    "xChannelSelector", "yChannelSelector", "zoomAndPan",
+]
+
+priv fn svg_name(name: str) -> Option<str> { spelling_in(SVG_ELEMENTS, name) }
+
+priv fn spelling_in(names: [str], name: str) -> Option<str> {
+    for spelling in names { if std.text.eq_ignore_ascii_case(spelling, name) { return .Some(spelling.clone()) } }
+    .None
+}
+
+/// Gives an attribute the name that it has in MathML or SVG.
+priv fn adjust_foreign_attribute(mut attribute: Attribute, space: Space) {
+    let spelling: Option<str> = match space {
+        .Svg => spelling_in(SVG_ATTRIBUTES, attribute.name),
+        .Math => if attribute.name == "definitionurl" { .Some("definitionURL") } else { .None },
+        .Html => .None,
+    }
+    if spelling is .Some(name) { attribute.name = name.clone() }
+    match attribute.name {
+        "xlink:actuate" | "xlink:arcrole" | "xlink:href" | "xlink:role" | "xlink:show" | "xlink:title" | "xlink:type" | "xml:lang" | "xml:space"
+        | "xmlns:xlink" => {
+            let .Some((prefix, name)) = miniflux_blood.text.cut(attribute.name, ":") else { return }
+            attribute.space = prefix
+            attribute.name = name
+        },
+        _ => {},
+    }
+}

@@ -4,7 +4,8 @@
 //
 // Without an argument, or with an option of Miniflux such as -migrate, it does what
 // Miniflux does. With "migrate-to <version>" it stops at an older version of the
-// database. With "entries" it applies rules to entries that are made up.
+// database. With "entries" it applies rules to entries that are made up, and with "trees" it
+// looks for elements in documents that are made up.
 package main
 
 import (
@@ -21,6 +22,9 @@ import (
 	"strings"
 	"time"
 	_ "unsafe" // for go:linkname
+
+	"github.com/andybalholm/cascadia"
+	"golang.org/x/net/html"
 
 	"miniflux.app/v2/internal/cli"
 	"miniflux.app/v2/internal/config"
@@ -88,8 +92,15 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "trees" {
+		if err := search(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: miniflux [<address of a feed> | <option of Miniflux> | migrate-to <version> | entries]")
+		fmt.Fprintln(os.Stderr, "usage: miniflux [<address of a feed> | <option of Miniflux> | migrate-to <version> | entries | trees]")
 		os.Exit(2)
 	}
 	result, err := read(os.Args[1])
@@ -345,4 +356,81 @@ func applyRules(input io.Reader, output io.Writer) error {
 			return err
 		}
 	}
+}
+
+// treeCase has selectors for a document. If there is an Inside, the first element that it finds gets what Fragment has in it.
+type treeCase struct {
+	HTML      string   `json:"html"`
+	Scripts   bool     `json:"runs_scripts"`
+	Inside    string   `json:"inside"`
+	Fragment  string   `json:"fragment"`
+	Selectors []string `json:"selectors"`
+}
+
+// treeResult has the document as HTML without its doctype, and for each selector the numbers of what it finds in the order of
+// the document. A selector that cannot be read finds -1.
+type treeResult struct {
+	HTML  string  `json:"html"`
+	Found [][]int `json:"found"`
+}
+
+func search(input io.Reader, output io.Writer) error {
+	decoder, encoder := json.NewDecoder(input), json.NewEncoder(output)
+	for {
+		var source treeCase
+		if err := decoder.Decode(&source); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if err := encoder.Encode(searchIn(source)); err != nil {
+			return err
+		}
+	}
+}
+
+func searchIn(source treeCase) treeResult {
+	document, err := html.ParseWithOptions(strings.NewReader(source.HTML), html.ParseOptionEnableScripting(source.Scripts))
+	if err != nil {
+		return treeResult{HTML: "unreadable", Found: [][]int{}}
+	}
+	if source.Inside != "" {
+		if context := cascadia.Query(document, cascadia.MustCompile(source.Inside)); context != nil {
+			nodes, err := html.ParseFragment(strings.NewReader(source.Fragment), context)
+			if err != nil {
+				return treeResult{HTML: "unreadable", Found: [][]int{}}
+			}
+			for _, node := range nodes {
+				context.AppendChild(node)
+			}
+		}
+	}
+	result := treeResult{Found: [][]int{}}
+	numbers := map[*html.Node]int{}
+	for node := range document.Descendants() {
+		numbers[node] = len(numbers)
+	}
+	for _, text := range source.Selectors {
+		found := []int{}
+		if selector, err := cascadia.ParseGroup(text); err != nil {
+			found = append(found, -1)
+		} else {
+			for _, node := range cascadia.QueryAll(document, selector) {
+				found = append(found, numbers[node])
+			}
+		}
+		result.Found = append(result.Found, found)
+	}
+	var out strings.Builder
+	for node := range document.ChildNodes() {
+		if node.Type == html.DoctypeNode {
+			continue
+		}
+		if err := html.Render(&out, node); err != nil {
+			out.Reset()
+			break
+		}
+	}
+	result.HTML = out.String()
+	return result
 }

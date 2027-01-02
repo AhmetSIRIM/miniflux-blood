@@ -1,0 +1,196 @@
+// SPDX-FileCopyrightText: Copyright (c) 2011 Andy Balholm
+// SPDX-License-Identifier: BSD-2-Clause
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.selector
+
+@derive(Copy)
+priv struct Broken {}
+
+/// Returns the HTML of everything in the document that the selector stands for.
+priv fn found(html: str, text: [u8]) -> Vec<str> fails { Broken } {
+    let .Ok(selector) = try Selector.parse(text) else { fail Broken {} }
+    let room = miniflux_blood.html.Room {}
+    let all: Vec<str> = []
+    loop {
+        // Everything around what was found goes away, so the next one needs a new tree.
+        let .Ok(tree) = try miniflux_blood.html.Tree.parse(html, mut room) else { fail Broken {} }
+        let work: u64 = 1_000_000_000
+        let .Ok(nodes) = try selector.find(tree, mut work) else { fail Broken {} }
+        if all.len() == nodes.len() { return all }
+        let node = nodes[all.len()]
+        while tree.previous(node) != 0 { tree.detach(tree.previous(node)) }
+        while tree.next(node) != 0 { tree.detach(tree.next(node)) }
+        all.push(tree.inner_html(tree.parent(node), 1_000_000) ?? "too long")
+    }
+}
+
+// The cases of the tests of cascadia. Further down are our own.
+
+test "selectors find what they find in cascadia" {
+    let cases: Vec<(str, str, Vec<str>)> = [
+        ("<body><address>This address...</address></body>", "address", ["<address>This address...</address>"]),
+        ("<!-- comment --><html><head></head><body>text</body></html>", "*", ["<html><head></head><body>text</body></html>", "<head></head>", "<body>text</body>"]),
+        ("<html><head></head><body></body></html>", "*", ["<html><head></head><body></body></html>", "<head></head>", "<body></body>"]),
+        ("<p id=\"foo\"><p id=\"bar\">", "#foo", ["<p id=\"foo\"></p>"]),
+        ("<ul><li id=\"t1\"><p id=\"t1\">", "li#t1", ["<li id=\"t1\"><p id=\"t1\"></p></li>"]),
+        ("<ol><li id=\"t4\"><li id=\"t44\">", "*#t4", ["<li id=\"t4\"></li>"]),
+        ("<ul><li class=\"t1\"><li class=\"t2\">", ".t1", ["<li class=\"t1\"></li>"]),
+        ("<p class=\"t1 t2\">", "p.t1", ["<p class=\"t1 t2\"></p>"]),
+        ("<div class=\"test\">", "div.teST", []),
+        ("<p class=\"t1 t2\">", ".t1.fail", []),
+        ("<p class=\"t1 t2\">", "p.t1.t2", ["<p class=\"t1 t2\"></p>"]),
+        ("<p class=\"--t1 --t2\">", "p.--t1", ["<p class=\"--t1 --t2\"></p>"]),
+        ("<p class=\"--t1 --t2\">", "p.--t1.--t2", ["<p class=\"--t1 --t2\"></p>"]),
+        ("<p><p title=\"title\">", "p[title]", ["<p title=\"title\"></p>"]),
+        ("<div><div class=\"Red\">", "div[class=\"red\" i]", ["<div class=\"Red\"></div>"]),
+        ("<address><address title=\"foo\"><address title=\"bar\">", "address[title=\"foo\"]", ["<address title=\"foo\"><address title=\"bar\"></address></address>"]),
+        ("<address><address title=\"fooIgnoreCase\"><address title=\"bar\">", "address[title=\"FoOIgnoRECaSe\" i]", ["<address title=\"fooIgnoreCase\"><address title=\"bar\"></address></address>"]),
+        ("<address><address title=\"foo\"><address title=\"bar\">", "address[title!=\"foo\"]", ["<address><address title=\"foo\"><address title=\"bar\"></address></address></address>", "<address title=\"bar\"></address>"]),
+        ("<address><address title=\"FOO\"><address title=\"bar\">", "address[title!=\"foo\" i]", ["<address><address title=\"FOO\"><address title=\"bar\"></address></address></address>", "<address title=\"bar\"></address>"]),
+        ("<p title=\"fooBARuFOO\"><p title=\"varfoo\">", "p[title!=\"FooBarUFoo\" i]", ["<p title=\"varfoo\"></p>"]),
+        ("<p title=\"tot foo bar\">", "[    \ttitle        ~=       foo    ]", ["<p title=\"tot foo bar\"></p>"]),
+        ("<p title=\"tot foo bar\">", "p[title~=\"FOO\" i]", ["<p title=\"tot foo bar\"></p>"]),
+        ("<p title=\"tot foo bar\">", "p[title~=toofoo i]", []),
+        ("<p title=\"hello world\">", "[title~=\"hello world\"]", []),
+        ("<p title=\"HELLO world\">", "[title~=\"hello\" i]", ["<p title=\"HELLO world\"></p>"]),
+        ("<p title=\"HELLO world\">", "[title~=\"hello\"          I]", ["<p title=\"HELLO world\"></p>"]),
+        ("<p lang=\"en\"><p lang=\"en-gb\"><p lang=\"enough\"><p lang=\"fr-en\">", "[lang|=\"en\"]", ["<p lang=\"en\"></p>", "<p lang=\"en-gb\"></p>"]),
+        ("<p lang=\"en\"><p lang=\"En-gb\"><p lang=\"enough\"><p lang=\"fr-en\">", "[lang|=\"EN\" i]", ["<p lang=\"en\"></p>", "<p lang=\"En-gb\"></p>"]),
+        ("<p lang=\"en\"><p lang=\"En-gb\"><p lang=\"enough\"><p lang=\"fr-en\">", "[lang|=\"EN\"     i]", ["<p lang=\"en\"></p>", "<p lang=\"En-gb\"></p>"]),
+        ("<p title=\"foobar\"><p title=\"barfoo\">", "[title^=\"foo\"]", ["<p title=\"foobar\"></p>"]),
+        ("<p title=\"FooBAR\"><p title=\"barfoo\">", "[title^=\"foo\" i]", ["<p title=\"FooBAR\"></p>"]),
+        ("<p title=\"foobar\"><p title=\"barfoo\">", "[title$$=\"bar\"]", ["<p title=\"foobar\"></p>"]),
+        ("<p title=\"foobar\"><p title=\"barfoo\">", "[title$$=\"BAR\" i]", ["<p title=\"foobar\"></p>"]),
+        ("<p title=\"foobarufoo\">", "[title*=\"bar\"]", ["<p title=\"foobarufoo\"></p>"]),
+        ("<p title=\"foobarufoo\">", "[title*=\"BaRu\" i]", ["<p title=\"foobarufoo\"></p>"]),
+        ("<p title=\"foobarufoo\">", "[title*=\"BaRu\" I]", ["<p title=\"foobarufoo\"></p>"]),
+        ("<p class=\" \">This text should be green.</p><p>This text should be green.</p>", "p[class$$=\" \"]", []),
+        ("<p class=\"\">This text should be green.</p><p>This text should be green.</p>", "p[class$$=\"\"]", []),
+        ("<p class=\" \">This text should be green.</p><p>This text should be green.</p>", "p[class^=\" \"]", []),
+        ("<p class=\"\">This text should be green.</p><p>This text should be green.</p>", "p[class^=\"\"]", []),
+        ("<p class=\" \">This text should be green.</p><p>This text should be green.</p>", "p[class*=\" \"]", []),
+        ("<p class=\"\">This text should be green.</p><p>This text should be green.</p>", "p[class*=\"\"]", []),
+        ("<input type=\"radio\" name=\"Sex\" value=\"F\"/>", "input[name=Sex][value=F]", ["<input type=\"radio\" name=\"Sex\" value=\"F\"/>"]),
+        ("<table border=\"0\" cellpadding=\"0\" cellspacing=\"0\" style=\"table-layout: fixed; width: 100%; border: 0 dashed; border-color: #FFFFFF\"><tr style=\"height:64px\">aaa</tr></table>", "table[border=\"0\"][cellpadding=\"0\"][cellspacing=\"0\"]", ["<table border=\"0\" cellpadding=\"0\" cellspacing=\"0\" style=\"table-layout: fixed; width: 100%; border: 0 dashed; border-color: #FFFFFF\"><tbody><tr style=\"height:64px\"></tr></tbody></table>"]),
+        ("<p class=\"t1 t2\">", ".t1:not(.t2)", []),
+        ("<div class=\"t3\">", "div:not(.t1)", ["<div class=\"t3\"></div>"]),
+        ("<div><div class=\"t2\"><div class=\"t3\">", "div:not([class=\"t2\"])", ["<div><div class=\"t2\"><div class=\"t3\"></div></div></div>", "<div class=\"t3\"></div>"]),
+        ("<ol><li id=1><li id=2><li id=3></ol>", "li:nth-child(odd)", ["<li id=\"1\"></li>", "<li id=\"3\"></li>"]),
+        ("<ol><li id=1><li id=2><li id=3></ol>", "li:nth-child(even)", ["<li id=\"2\"></li>"]),
+        ("<ol><li id=1><li id=2><li id=3></ol>", "li:nth-child(-n+2)", ["<li id=\"1\"></li>", "<li id=\"2\"></li>"]),
+        ("<ol><li id=1><li id=2><li id=3></ol>", "li:nth-child(3n+1)", ["<li id=\"1\"></li>"]),
+        ("<ol><li id=1><li id=2><li id=3><li id=4></ol>", "li:nth-last-child(odd)", ["<li id=\"2\"></li>", "<li id=\"4\"></li>"]),
+        ("<ol><li id=1><li id=2><li id=3><li id=4></ol>", "li:nth-last-child(even)", ["<li id=\"1\"></li>", "<li id=\"3\"></li>"]),
+        ("<ol><li id=1><li id=2><li id=3><li id=4></ol>", "li:nth-last-child(-n+2)", ["<li id=\"3\"></li>", "<li id=\"4\"></li>"]),
+        ("<ol><li id=1><li id=2><li id=3><li id=4></ol>", "li:nth-last-child(3n+1)", ["<li id=\"1\"></li>", "<li id=\"4\"></li>"]),
+        ("<p>some text <span id=\"1\">and a span</span><span id=\"2\"> and another</span></p>", "span:first-child", ["<span id=\"1\">and a span</span>"]),
+        ("<span>a span</span> and some text", "span:last-child", ["<span>a span</span>"]),
+        ("<address></address><p id=1><p id=2>", "p:nth-of-type(2)", ["<p id=\"2\"></p>"]),
+        ("<address></address><p id=1><p id=2></p><a>", "p:nth-last-of-type(2)", ["<p id=\"1\"></p>"]),
+        ("<address></address><p id=1><p id=2></p><a>", "p:last-of-type", ["<p id=\"2\"></p>"]),
+        ("<address></address><p id=1><p id=2></p><a>", "p:first-of-type", ["<p id=\"1\"></p>"]),
+        ("<div><p id=\"1\"></p><a></a></div><div><p id=\"2\"></p></div>", "p:only-child", ["<p id=\"2\"></p>"]),
+        ("<div><p id=\"1\"></p><a></a></div><div><p id=\"2\"></p><p id=\"3\"></p></div>", "p:only-of-type", ["<p id=\"1\"></p>"]),
+        ("<p id=\"1\"><!-- --><p id=\"2\">Hello<p id=\"3\"><span>", ":empty", ["<head></head>", "<p id=\"1\"><!-- --></p>", "<span></span>"]),
+        ("<div><p id=\"1\"><table><tr><td><p id=\"2\"></table></div><p id=\"3\">", "div p", ["<p id=\"1\"><table><tbody><tr><td><p id=\"2\"></p></td></tr></tbody></table></p>", "<p id=\"2\"></p>"]),
+        ("<div><p id=\"1\"><table><tr><td><p id=\"2\"></table></div><p id=\"3\">", "div table p", ["<p id=\"2\"></p>"]),
+        ("<div><p id=\"1\"><div><p id=\"2\"></div><table><tr><td><p id=\"3\"></table></div>", "div > p", ["<p id=\"1\"></p>", "<p id=\"2\"></p>"]),
+        ("<p id=\"1\"><p id=\"2\"></p><address></address><p id=\"3\">", "p ~ p", ["<p id=\"2\"></p>", "<p id=\"3\"></p>"]),
+        ("<p id=\"1\"></p>\n\t\t <!--comment-->\n\t\t <p id=\"2\"></p><address></address><p id=\"3\">", "p + p", ["<p id=\"2\"></p>"]),
+        ("<ul><li></li><li></li></ul><p>", "li, p", ["<li></li>", "<li></li>", "<p></p>"]),
+        ("<p id=\"1\"><p id=\"2\"></p><address></address><p id=\"3\">", "p +/*This is a comment*/ p", ["<p id=\"2\"></p>"]),
+        ("<p>Text block that <span>wraps inner text</span> and continues</p>", "p:contains(\"that wraps\")", ["<p>Text block that <span>wraps inner text</span> and continues</p>"]),
+        ("<p>Text block that <span>wraps inner text</span> and continues</p>", "p:containsOwn(\"that wraps\")", []),
+        ("<p>Text block that <span>wraps inner text</span> and continues</p>", ":containsOwn(\"inner\")", ["<span>wraps inner text</span>"]),
+        ("<p>Text block that <span>wraps inner text</span> and continues</p>", "p:containsOwn(\"block\")", ["<p>Text block that <span>wraps inner text</span> and continues</p>"]),
+        ("<div id=\"d1\"><p id=\"p1\"><span>text content</span></p></div><div id=\"d2\"/>", "div:has(#p1)", ["<div id=\"d1\"><p id=\"p1\"><span>text content</span></p></div>"]),
+        ("<div id=\"d1\"><p id=\"p1\"><span>contents 1</span></p></div>\n\t\t<div id=\"d2\"><p>contents <em>2</em></p></div>", "div:has(:containsOwn(\"2\"))", ["<div id=\"d2\"><p>contents <em>2</em></p></div>"]),
+        ("<body><div id=\"d1\"><p id=\"p1\"><span>contents 1</span></p></div>\n\t\t<div id=\"d2\"><p id=\"p2\">contents <em>2</em></p></div></body>", "body :has(:containsOwn(\"2\"))", ["<div id=\"d2\"><p id=\"p2\">contents <em>2</em></p></div>", "<p id=\"p2\">contents <em>2</em></p>"]),
+        ("<body><div id=\"d1\"><p id=\"p1\"><span>contents 1</span></p></div>\n\t\t<div id=\"d2\"><p id=\"p2\">contents <em>2</em></p></div></body>", "body :haschild(:containsOwn(\"2\"))", ["<p id=\"p2\">contents <em>2</em></p>"]),
+        ("<p id=\"p1\">0123456789</p><p id=\"p2\">abcdef</p><p id=\"p3\">0123ABCD</p>", "p:matches([\\d])", ["<p id=\"p1\">0123456789</p>", "<p id=\"p3\">0123ABCD</p>"]),
+        ("<p id=\"p1\">0123456789</p><p id=\"p2\">abcdef</p><p id=\"p3\">0123ABCD</p>", "p:matches([a-z])", ["<p id=\"p2\">abcdef</p>"]),
+        ("<p id=\"p1\">0123456789</p><p id=\"p2\">abcdef</p><p id=\"p3\">0123ABCD</p>", "p:matches([a-zA-Z])", ["<p id=\"p2\">abcdef</p>", "<p id=\"p3\">0123ABCD</p>"]),
+        ("<p id=\"p1\">0123456789</p><p id=\"p2\">abcdef</p><p id=\"p3\">0123ABCD</p>", "p:matches([^\\d])", ["<p id=\"p2\">abcdef</p>", "<p id=\"p3\">0123ABCD</p>"]),
+        ("<p id=\"p1\">0123456789</p><p id=\"p2\">abcdef</p><p id=\"p3\">0123ABCD</p>", "p:matches(^(0|a))", ["<p id=\"p1\">0123456789</p>", "<p id=\"p2\">abcdef</p>", "<p id=\"p3\">0123ABCD</p>"]),
+        ("<p id=\"p1\">0123456789</p><p id=\"p2\">abcdef</p><p id=\"p3\">0123ABCD</p>", "p:matches(^\\d+$$)", ["<p id=\"p1\">0123456789</p>"]),
+        ("<p id=\"p1\">0123456789</p><p id=\"p2\">abcdef</p><p id=\"p3\">0123ABCD</p>", "p:not(:matches(^\\d+$$))", ["<p id=\"p2\">abcdef</p>", "<p id=\"p3\">0123ABCD</p>"]),
+        ("<div><p id=\"p1\">01234<em>567</em>89</p><div>", "div :matchesOwn(^\\d+$$)", ["<p id=\"p1\">01234<em>567</em>89</p>", "<em>567</em>"]),
+        ("<ul>\n\t\t\t<li><a id=\"a1\" href=\"http://www.google.com/finance\"></a>\n\t\t\t<li><a id=\"a2\" href=\"http://finance.yahoo.com/\"></a>\n\t\t\t<li><a id=\"a2\" href=\"http://finance.untrusted.com/\"/>\n\t\t\t<li><a id=\"a3\" href=\"https://www.google.com/news\"/>\n\t\t\t<li><a id=\"a4\" href=\"http://news.yahoo.com\"/>\n\t\t</ul>", "[href#=(fina)]:not([href#=(\\/\\/[^\\/]+untrusted)])", ["<a href=\"http://www.google.com/finance\" id=\"a1\"></a>", "<a href=\"http://finance.yahoo.com/\" id=\"a2\"></a>"]),
+        ("<ul>\n\t\t\t<li><a id=\"a1\" href=\"http://www.google.com/finance\"/>\n\t\t\t<li><a id=\"a2\" href=\"http://finance.yahoo.com/\"/>\n\t\t\t<li><a id=\"a3\" href=\"https://www.google.com/news\"></a>\n\t\t\t<li><a id=\"a4\" href=\"http://news.yahoo.com\"/>\n\t\t</ul>", "[href#=(^https:\\/\\/[^\\/]*\\/?news)]", ["<a href=\"https://www.google.com/news\" id=\"a3\"></a>"]),
+        ("<form>\n\t\t\t<label>Username <input type=\"text\" name=\"username\" /></label>\n\t\t\t<label>Password <input type=\"password\" name=\"password\" /></label>\n\t\t\t<label>Country\n\t\t\t\t<select name=\"country\">\n\t\t\t\t\t<option value=\"ca\">Canada</option>\n\t\t\t\t\t<option value=\"us\">United States</option>\n\t\t\t\t</select>\n\t\t\t</label>\n\t\t\t<label>Bio <textarea name=\"bio\"></textarea></label>\n\t\t\t<button>Sign up</button>\n\t\t</form>", ":input", ["<input type=\"text\" name=\"username\"/>", "<input type=\"password\" name=\"password\"/>", "<select name=\"country\">\n\t\t\t\t\t<option value=\"ca\">Canada</option>\n\t\t\t\t\t<option value=\"us\">United States</option>\n\t\t\t\t</select>", "<textarea name=\"bio\"></textarea>", "<button>Sign up</button>"]),
+        ("<html><head></head><body></body></html>", ":root", ["<html><head></head><body></body></html>"]),
+        ("<html><head></head><body></body></html>", "*:root", ["<html><head></head><body></body></html>"]),
+        ("<html><head></head><body></body></html>", "html:nth-child(1)", ["<html><head></head><body></body></html>"]),
+        ("<html><head></head><body></body></html>", "*:root:first-child", ["<html><head></head><body></body></html>"]),
+        ("<html><head></head><body></body></html>", "*:root:nth-child(1)", ["<html><head></head><body></body></html>"]),
+        ("<html><head></head><body><a href=\"http://www.foo.com\"></a></body></html>", "a:not(:root)", ["<a href=\"http://www.foo.com\"></a>"]),
+        ("<html><head></head><body><p></p><div></div><span></span><a></a><form></form></body></html>", "body > *:nth-child(3n+2)", ["<div></div>", "<form></form>"]),
+        ("<html><head></head><body><fieldset disabled><legend id=\"1\"><input id=\"i1\"/></legend><legend id=\"2\"><input id=\"i2\"/></legend></fieldset></body></html>", "input:disabled", ["<input id=\"i2\"/>"]),
+        ("<html><head></head><body><fieldset disabled></fieldset></body></html>", ":disabled", ["<fieldset disabled=\"\"></fieldset>"]),
+        ("<html><head></head><body><fieldset></fieldset></body></html>", ":enabled", ["<fieldset></fieldset>"]),
+        ("<div class=class1></div><div class=class2></div><div class=class3></div>", "div.class1, div.class2", ["<div class=\"class1\"></div>", "<div class=\"class2\"></div>"]),
+    ]
+    for (html, selector, expected) in cases { assert found(html, selector)? == expected }
+}
+
+test "selectors that cascadia has no test for" {
+    let cases: Vec<(str, str, Vec<str>)> = [
+        ("<p title='ÉCOLE K'>", "[title^='école' i]", ["<p title=\"ÉCOLE K\"></p>"]), ("<p title='\u{212a}'>", "[title=k i]", ["<p title=\"\u{212a}\"></p>"]), ("<p title=k>", "[title=K]", []),
+        ("<p class='a\tb'>", ".b", ["<p class=\"a\tb\"></p>"]), ("<p title='a-b'>", "[title|=a]", ["<p title=\"a-b\"></p>"]), ("<p title=' '>", "[title*=' ']", []), ("<p title=ab>", "[title#=(^a)]", ["<p title=\"ab\"></p>"]),
+        ("<p>a</p>b", "body:contains('ab')", ["<body><p>a</p>b</body>"]), ("<p>a</p>b", ":containsOwn('b')", ["<body><p>a</p>b</body>"]), ("<p>İX</p><i>X", "i:contains(x)", ["<i>X</i>"]), ("<i>a</i><b>b</b>", "i:contains(ab)", []),
+        ("<p>a</p><i>b</i>", "p:matches(^a$), i:matchesOwn(c)", ["<p>a</p>"]), ("<p>a", "p:contains(a) :contains(a)", ["a"]),
+        ("<div lang=en-GB><p>a</div>", "p:lang(en)", ["<p>a</p>"]), ("<i></i><b></b><i></i>", "i:nth-of-type(2), b:nth-child(-n+2)", ["<b></b>", "<i></i>"]),
+        ("<i></i>a<!--b--><b></b>", "i + b", ["<b></b>"]), ("<i></i><b></b><u></u>", "i ~ :not(b)", ["<u></u>"]), ("<i><b><u></u></b></i>", "i:has(u):not(:haschild(u))", ["<i><b><u></u></b></i>"]),
+        ("<fieldset disabled><legend><input></legend><select></select></fieldset>", "input:enabled, select:disabled", ["<input/>", "<select></select>"]), ("<svg viewBox=a>", "[viewbox]", []),
+        ("<i></i><i id=a></i>", "i:nth-child(n+2)", ["<i id=\"a\"></i>"]), ("<p>", "p:nth-child(-9223372036854775807)", []), ("<p>", "p:nth-child(-n-9223372036854775807)", []), ("<p>", "p:nth-child(9223372036854775807n+1)", ["<p></p>"]),
+    ]
+    for (html, selector, expected) in cases { assert found(html, selector)? == expected }
+    // Broken bytes are not the character that shows them.
+    assert found("<p title='\u{fffd}'>", b"[title='\xff']")? == []
+    assert found("<p title='\u{fffd}'>", b"[title='\xff' i]")? == ["<p title=\"\u{fffd}\"></p>"]
+}
+
+priv fn work_for(html: str, text: str) -> u64 fails { Broken } {
+    let room = miniflux_blood.html.Room {}
+    let .Ok(tree) = try miniflux_blood.html.Tree.parse(html, mut room) else { fail Broken {} }
+    let .Ok(selector) = try Selector.parse(text) else { fail Broken {} }
+    let work = 1_000_000_000
+    let .Ok(_) = try selector.find(tree, mut work) else { fail Broken {} }
+    1_000_000_000 - work
+}
+
+test "the work grows with the conditions times the document, and with the text for each element only for patterns" {
+    let html = "<div>a".repeat(100)
+    let once = work_for(html, "p")?
+    assert work_for(html, "p${":not(.a) b".repeat(50)}")? <= once * 300
+    assert work_for(html, ":contains(b)")? <= once * 3
+    assert work_for(html, ":matches(b)")? - work_for("<div>", ":matches(b)")? > 5_000
+}
+
+test "the work for a pattern grows with the places that it can be at, and not with its length" {
+    let html = "<div>a".repeat(100)
+    for selector in [":matches(%)", ":matchesOwn(%)", "[title#=%]"] {
+        let attribute = "<p title=${"a".repeat(1000)}>${"a".repeat(1000)}"
+        let (short, large) = (selector.replace("%", "(x?)z"), selector.replace("%", "(x?){900}z"))
+        let extra = work_for("$html$attribute", large)? - work_for("<p>", large)?
+        assert extra > (work_for("$html$attribute", short)? - work_for("<p>", short)?) * 50
+    }
+}
+
+test "a search stops when it has no work left" {
+    let room = miniflux_blood.html.Room {}
+    let .Ok(tree) = try miniflux_blood.html.Tree.parse("<p>abc", mut room) else { fail Broken {} }
+    let .Ok(selector) = try Selector.parse("p:matches(c)") else { fail Broken {} }
+    let work: u64 = 1_000_000_000
+    assert (try selector.find(tree, mut work)) is .Ok(_)
+    let needed = 1_000_000_000 - work
+    assert (try selector.find(tree, mut needed)) is .Ok(_)
+    assert needed == 0
+    needed = 1_000_000_000 - work - 1
+    assert (try selector.find(tree, mut needed)) is .Err(_)
+}
+
+test "selectors in selectors take little of the stack in the search too" {
+    assert found("<p>", "p${":not(:not(".repeat(499)}p${"))".repeat(499)}")? == ["<p></p>"]
+}

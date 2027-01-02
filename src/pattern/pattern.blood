@@ -164,6 +164,12 @@ priv struct Parser {
     class_end: Option<u64> = .None,
 }
 
+/// What it costs to read a pattern, in bytes that are looked at. A class such as `\pL` stands for many characters.
+pub fn work_to_read(pattern: str) -> u64 { 100_000 + pattern.len() * 20_000 }
+
+/// What a search costs at most. At each character, it can be at every instruction of the pattern.
+fn work_of(matcher: regex.Matcher, size: u64) -> u64 { size * std.num.max(matcher.op_count(), 1) * 5 }
+
 /// Whether the pattern can be used.
 pub fn is_valid(pattern: str) -> bool {
     let _ = Pattern.parse(pattern) catch { Invalid { } => return false }
@@ -175,6 +181,9 @@ pub fn Pattern.parse(text: str) -> Pattern fails { Invalid } {
     p.parse()?
     Pattern { matcher: p.matcher()? }
 }
+
+/// What it costs at most to look for the pattern in the text, in bytes that are looked at.
+pub fn Pattern.work_to_find(p: Pattern, text: str) -> u64 { work_of(p.matcher, text.len()) }
 
 /// Whether the pattern is anywhere in the text.
 pub fn Pattern.is_in(p: Pattern, text: str) -> bool { regex.is_match(p.matcher, text) }

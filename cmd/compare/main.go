@@ -10,8 +10,9 @@
 // w_srv_compare_. A difference that is known has its reason next to the request in
 // requests.go, and the command also fails if it is gone.
 //
-// With -rules it compares what the rules of users do to entries that are made up. Our
-// program is then the one of src/comparison.
+// With -rules it compares what the rules of users do to entries that are made up, and
+// what CSS selectors find in documents that are made up. Our program is then the one
+// of src/comparison.
 package main
 
 import (

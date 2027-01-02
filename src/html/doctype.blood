@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: Copyright 2011 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.html
+
+/// The starts of the public names of old document types.
+priv const OLD_TYPES: [str; 55] = [
+    "+//silmaril//dtd html pro v0r11 19970101//",
+    "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
+    "-//as//dtd html 3.0 aswedit + extensions//",
+    "-//ietf//dtd html 2.0 level 1//",
+    "-//ietf//dtd html 2.0 level 2//",
+    "-//ietf//dtd html 2.0 strict level 1//",
+    "-//ietf//dtd html 2.0 strict level 2//",
+    "-//ietf//dtd html 2.0 strict//",
+    "-//ietf//dtd html 2.0//",
+    "-//ietf//dtd html 2.1e//",
+    "-//ietf//dtd html 3.0//",
+    "-//ietf//dtd html 3.2 final//",
+    "-//ietf//dtd html 3.2//",
+    "-//ietf//dtd html 3//",
+    "-//ietf//dtd html level 0//",
+    "-//ietf//dtd html level 1//",
+    "-//ietf//dtd html level 2//",
+    "-//ietf//dtd html level 3//",
+    "-//ietf//dtd html strict level 0//",
+    "-//ietf//dtd html strict level 1//",
+    "-//ietf//dtd html strict level 2//",
+    "-//ietf//dtd html strict level 3//",
+    "-//ietf//dtd html strict//",
+    "-//ietf//dtd html//",
+    "-//metrius//dtd metrius presentational//",
+    "-//microsoft//dtd internet explorer 2.0 html strict//",
+    "-//microsoft//dtd internet explorer 2.0 html//",
+    "-//microsoft//dtd internet explorer 2.0 tables//",
+    "-//microsoft//dtd internet explorer 3.0 html strict//",
+    "-//microsoft//dtd internet explorer 3.0 html//",
+    "-//microsoft//dtd internet explorer 3.0 tables//",
+    "-//netscape comm. corp.//dtd html//",
+    "-//netscape comm. corp.//dtd strict html//",
+    "-//o'reilly and associates//dtd html 2.0//",
+    "-//o'reilly and associates//dtd html extended 1.0//",
+    "-//o'reilly and associates//dtd html extended relaxed 1.0//",
+    "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+    "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//",
+    "-//spyglass//dtd html 2.0 extended//",
+    "-//sq//dtd html 2.0 hotmetal + extensions//",
+    "-//sun microsystems corp.//dtd hotjava html//",
+    "-//sun microsystems corp.//dtd hotjava strict html//",
+    "-//w3c//dtd html 3 1995-03-24//",
+    "-//w3c//dtd html 3.2 draft//",
+    "-//w3c//dtd html 3.2 final//",
+    "-//w3c//dtd html 3.2//",
+    "-//w3c//dtd html 3.2s draft//",
+    "-//w3c//dtd html 4.0 frameset//",
+    "-//w3c//dtd html 4.0 transitional//",
+    "-//w3c//dtd html experimental 19960712//",
+    "-//w3c//dtd html experimental 970421//",
+    "-//w3c//dtd w3 html//",
+    "-//w3o//dtd w3 html 3.0//",
+    "-//webtechs//dtd mozilla html 2.0//",
+    "-//webtechs//dtd mozilla html//",
+]
+
+/// Whether the text of a doctype stands for a document that is read by the rules from before HTML had a standard.
+priv fn has_quirks(doctype: str) -> bool {
+    let name_end: u64 = 0
+    while name_end < doctype.len() && !is_space(doctype.byte(name_end)) { name_end += 1 }
+    if doctype[0..name_end] != "html" { return true }
+    let rest: view str = after_space(doctype[name_end..])
+    if rest.len() < 6 { return rest != "" }
+    if !rest.is_char_boundary(6) { return true }
+    let word = std.text.ascii_lower_str(rest[0..6].clone())
+    rest = rest[6..]
+    let public_name: Option<str> = .None
+    let system_name: Option<str> = .None
+    while word is "public" | "system" {
+        rest = after_space(rest)
+        if rest == "" { break }
+        let quote = rest.byte(0)
+        if quote != '"' && quote != '\'' { break }
+        let end = std.bytes.find_byte(rest, 1, rest.len(), quote)
+        let name = miniflux_blood.text.lower(rest[1..end].clone())
+        rest = rest[std.num.min(end + 1, rest.len())..]
+        if word == "public" { public_name = .Some(name); word = "system" } else { system_name = .Some(name); word = "" }
+    }
+    if word != "" || rest != "" { return true }
+    // A public name without a system name has left above, because Go waits for the second one.
+    if system_name == .Some("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd") { return true }
+    let .Some(name) = public_name else { return false }
+    if name is "-//w3o//dtd w3 html strict 3.0//en//" | "-/w3d/dtd html 4.0 transitional/en" | "html" { return true }
+    for start in OLD_TYPES { if name.starts_with(start) { return true } }
+    false
+}
+
+priv fn after_space(text: view str) -> view str { text[leading_space(text)..] }

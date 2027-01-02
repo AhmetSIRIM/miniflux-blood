@@ -1,4 +1,5 @@
-/// A program for the command `compare` and not for users: it applies rules to patterns and entries that are made up. Each
+/// A program for the command `compare` and not for users: it applies rules to patterns and entries that are made up,
+/// and selectors to documents. Each
 /// line of the standard input is a case in JSON, and each line of the output is its result.
 namespace miniflux_blood.comparison
 
@@ -46,6 +47,14 @@ priv struct CaseEntry {
 @derive(std.Json)
 priv struct EntryResult { is_valid_url_rewrite: bool, entries: Vec<CaseEntry> }
 
+/// Selectors for a document. If there is an `inside`, the first element that it finds gets what `fragment` has in it.
+@derive(std.Json)
+priv struct TreeCase { html: str, runs_scripts: bool, inside: str, fragment: str, selectors: Vec<str> }
+
+/// The document as HTML, and for each selector the numbers of what it finds, or -1 if it cannot be read.
+@derive(std.Json)
+priv struct TreeResult { html: str, found: Vec<Vec<i64>> }
+
 priv const MAX_INPUT: u64 = 1_000_000_000
 
 priv struct Failure { message: str }
@@ -58,13 +67,14 @@ pub fn main() -> u8 {
 
 priv fn answer() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Failure } {
     let arguments = std.os.args()
-    if arguments.len() != 1 { fail Failure { message: "usage: comparison patterns|entries" } }
+    if arguments.len() != 1 { fail Failure { message: "usage: comparison patterns|entries|trees" } }
     let bytes = std.sys.Stdio.read_all_bytes(MAX_INPUT) catch { std.sys.IoError { .. } => fail Failure { message: "cannot read the cases" } }
     let input = bytes.to_str() catch { std.Malformed { .. } => fail Failure { message: "the cases are no text" } }
     for line in std.text.lines(input) {
         let result = match arguments[0] {
             "patterns" => std.json.encode(apply_pattern(std.json.decode<PatternCase>(line) catch { std.json.Bad { .. } => fail Failure { message: "no case: $line" } })),
             "entries" => std.json.encode(apply_rules(std.json.decode<EntryCase>(line) catch { std.json.Bad { .. } => fail Failure { message: "no case: $line" } })),
+            "trees" => std.json.encode(search(std.json.decode<TreeCase>(line) catch { std.json.Bad { .. } => fail Failure { message: "no case: $line" } })),
             other => fail Failure { message: "unknown kind of cases: $other" },
         }
         std.sys.Stdio.write_out("$result\n") catch { std.sys.IoError { .. } => fail Failure { message: "cannot write a result" } }
@@ -109,4 +119,25 @@ priv fn apply_rules(case: EntryCase) -> EntryResult needs { std.sys.Clock, std.s
         } for e in feed.entries
     ]
     EntryResult { is_valid_url_rewrite: miniflux_blood.rewrite.is_address_rule(case.url_rewrite_rules), entries }
+}
+
+priv fn search(case: TreeCase) -> TreeResult {
+    let room = miniflux_blood.html.Room {}
+    let unreadable = TreeResult { html: "unreadable", found: [] }
+    let .Ok(tree) = try miniflux_blood.html.Tree.parse(case.html, mut room, case.runs_scripts) else { return unreadable }
+    if case.inside != "" && places_of(tree, case.inside) is .Some(places) && places.len() > 0 {
+        let .Ok(nodes) = try tree.parse_inside(case.fragment, places[0], mut room) else { return unreadable }
+        for node in nodes { tree.insert(places[0], node, 0) }
+    }
+    let numbers: Vec<i64> = Vec.filled(tree.size(), 0)
+    let all = tree.nodes()
+    for at in 0..all.len() { numbers[all[at]] = at.to_i64() }
+    let found: Vec<Vec<i64>> = [if places_of(tree, text) is .Some(places) { [numbers[place] for place in places] } else { [-1] } for text in case.selectors]
+    TreeResult { html: tree.inner_html(miniflux_blood.html.DOCUMENT, std.u64.MAX) ?? "", found }
+}
+
+priv fn places_of(tree: miniflux_blood.html.Tree, text: str) -> Option<Vec<u64>> {
+    let work = std.u64.MAX
+    let .Ok(selector) = try miniflux_blood.selector.Selector.parse(text) else { return .None }
+    try selector.find(tree, mut work)
 }

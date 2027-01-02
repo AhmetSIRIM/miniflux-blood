@@ -79,5 +79,5 @@ speed is not measured.
 Authors, say so at the top. Files that follow the standard library of Go or its `golang.org/x` modules carry its
 notice, and its [BSD license](LICENSES/BSD-3-Clause.txt) is here as well. The same goes for files that follow
 [lib/pq](https://github.com/lib/pq), the PostgreSQL client of Miniflux, and its [MIT license](LICENSES/MIT.txt),
-and for files that follow [cascadia](https://github.com/andybalholm/cascadia), which reads the CSS selectors of
+and for files that follow [cascadia](https://github.com/andybalholm/cascadia), which handles the CSS selectors of
 Miniflux, and its [BSD license](LICENSES/BSD-2-Clause.txt).

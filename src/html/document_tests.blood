@@ -1,0 +1,105 @@
+namespace miniflux_blood.html
+
+priv fn document_of(text: str) -> Tree fails { Unreadable } {
+    let room = Room {}
+    Tree.parse(text, mut room)?
+}
+
+priv fn body_of(tree: Tree) -> u64 {
+    for node in tree.nodes() { if tree.is_named(node, "body") { return node } }
+    0
+}
+
+priv fn rewritten(text: str) -> str fails { Unreadable } { document_of(text)?.inner_html(DOCUMENT, 1_000_000) ?? "too long" }
+
+test "a document gets the elements that it left out" {
+    for (text, expected) in [
+        ("", "<html><head></head><body></body></html>"), ("a", "<html><head></head><body>a</body></html>"),
+        ("<title>a</title><p>b", "<html><head><title>a</title></head><body><p>b</p></body></html>"),
+        ("<html lang=a><html lang=b id=c><body class=d><body class=e id=f>", "<html lang=\"a\" id=\"c\"><head></head><body class=\"d\" id=\"f\"></body></html>"),
+        ("<frameset><frame>", "<html><head></head><frameset><frame></frame></frameset></html>"),
+    ] { assert rewritten(text)? == expected }
+}
+
+test "comments stay where they are" {
+    assert rewritten("<!-- a --><!doctype html><!--b--><html><!--c--><p><!-->d</body><!--e--></html><!--f-->")?
+        == "<!-- a --><!--b--><html><!--c--><head></head><body><p><!---->d</p></body><!--e--></html><!--f-->"
+    for (text, expected) in [("<!--a--!>b", "a"), ("<!--a--", "a"), ("<!--a--!", "a"), ("<!--->", ""), ("<!--a\r\n\0&amp;-->", "a\n\u{fffd}&"), ("</ a>", " a"), ("<?a?>", "?a?")] {
+        let tree = document_of("<p>$text")?
+        assert tree.text(tree.first_child(tree.first_child(body_of(tree)))) == expected
+    }
+}
+
+test "only a document without a doctype of today has a table in a paragraph" {
+    for (doctype, is_inside) in [
+        ("", true), ("<!DOCTYPE html>", false), ("<!DOCTYPE>", true), ("<!doctype html public \"-//W3C//DTD HTML 3.2//EN\" \"\">", true), ("<!DOCTYPE html SYSTEM 'about:legacy-compat'>", false),
+        ("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">", false),
+    ] {
+        let tree = document_of("$doctype<p><table>")?
+        assert tree.is_named(tree.first_child(tree.first_child(body_of(tree))), "table") == is_inside
+    }
+}
+
+test "where scripts run, an element for their absence holds a text" {
+    let room = Room {}
+    let text = "<head><noscript><link></noscript><p><noscript><b>a</noscript>"
+    assert Tree.parse(text, mut room, false)?.inner_html(DOCUMENT, 1000) == .Some("<html><head><noscript><link/></noscript></head><body><p><noscript><b>a</b></noscript></p></body></html>")
+    assert rewritten(text)? == "<html><head><noscript><link></noscript></head><body><p><noscript><b>a</noscript></p></body></html>"
+}
+
+test "names in MathML and SVG get their upper case letters back" {
+    assert rewritten("<svg viewbox=a xlink:href=b><lineargradient/><foreignobject><p viewbox=a></p></foreignobject></svg><math definitionurl=c>")?
+        == "<html><head></head><body><svg viewBox=\"a\" xlink:href=\"b\"><linearGradient></linearGradient><foreignObject><p viewbox=\"a\"></p></foreignObject></svg><math definitionURL=\"c\"></math></body></html>"
+}
+
+test "a text that could become markup is written with references" {
+    for text in [
+        "<b title=\"&#34;&lt;\">&lt;b&gt; &amp;amp;</b>", "<script>a<b && \"c\"</script>", "<style>a>b</style>", "<pre>\n\na</pre>", "<br/><img src=\"a\"/>", "<!--&amp;lt;!-&gt;-->", "<svg><style>a&lt;/b</style></svg>", "<xmp><b></xmp>",
+    ] { assert rewritten("<body>$text")? == "<html><head></head><body>$text</body></html>" }
+    assert rewritten("<plaintext></p>")? == "<html><head></head><body><plaintext></p>"
+}
+
+test "text inside of an element is read by the rules for that element" {
+    for (outside, text, expected) in [
+        ("<p>", "<b>a</b><p>b", "<p><b>a</b><p>b</p></p>"), ("<table>", "<tr><td>a", "<table><tbody><tr><td>a</td></tr></tbody></table>"), ("<select>", "<option>a<option>b", "<select><option>a</option><option>b</option></select>"),
+        ("<div>", "<tr><td>a", "<div>a</div>"), ("<textarea>", "<b>", "<textarea>&lt;b&gt;</textarea>"), ("<svg>", "<lineargradient>", "<svg><linearGradient></linearGradient></svg>"), ("<form>", "<form>a", "<form>a</form>"),
+    ] {
+        let tree = document_of(outside)?
+        let room = Room {}
+        let context = tree.first_child(body_of(tree))
+        for node in tree.parse_inside(text, context, mut room)? { tree.insert(context, node, 0) }
+        assert tree.inner_html(body_of(tree), 1000) == .Some(expected.clone())
+    }
+}
+
+test "HTML that is too long is not written" {
+    let tree = document_of("<p title=\"\">&lt;</p>")?
+    let size = "<p title=\"\">&lt;</p>".len()
+    assert tree.inner_html(body_of(tree), size) is .Some(_)
+    assert tree.inner_html(body_of(tree), size - 1) is .None
+}
+
+test "attributes that come again and again are not copied each time" {
+    let html = ""
+    for at in 0..1000u64 { html.push("<body a$at=1><html b$at=1>") }
+    let tree = document_of(html)?
+    assert tree.attributes(body_of(tree)).len == 1000
+    let copies: u64 = 0
+    for list in tree.attributes { copies += list.len() }
+    assert copies <= 10_000
+}
+
+test "damaged HTML never crashes the reader or the writer" (seed: u64, mut t: std.Tape) {
+    let pieces: [str; 24] = [
+        "<p>", "</p>", "<table>", "<tr>", "<td>", "</table>", "<b class=a>", "</b>", "<a href=b>", "<svg>", "<title>", "</svg>", "<math><mi>", "<select>", "<template>", "</template>", "<noscript>", "<head>", "<frameset>", "</html>",
+        "<!--", "<plaintext>", "\0", "a",
+    ]
+    let html = ""
+    for _ in 0..t.pick(40) { html.push(pieces[t.pick(pieces.len)]) }
+    let room = Room {}
+    let tree = Tree.parse(html, mut room, t.pick(2) == 0)?
+    let nodes = tree.nodes()
+    let context = nodes[t.pick(nodes.len())]
+    if tree.is_element(context) { for node in tree.parse_inside(html, context, mut room)? { tree.insert(context, node, 0) } }
+    assert tree.inner_html(DOCUMENT, 1_000_000) is .Some(_)
+}

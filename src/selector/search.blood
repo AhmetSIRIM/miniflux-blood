@@ -1,0 +1,426 @@
+// SPDX-FileCopyrightText: Copyright (c) 2011 Andy Balholm
+// SPDX-License-Identifier: BSD-2-Clause
+// Changed: translated from Go to Blood.
+
+/// Finds what a selector stands for. Cascadia asks for each node whether a selector matches it, which takes very long for some
+/// selectors. Here each condition goes over the whole tree once and gives the set of the nodes that it holds for, so the work
+/// grows with the conditions times the size of the tree. Only a regular expression takes more.
+namespace miniflux_blood.selector
+
+/// The search would take more work than is left.
+@derive(Copy)
+pub struct TooMuchWork {}
+
+/// The nodes of a tree in the order of the document, with what conditions ask for more than once.
+priv struct Search { order: Vec<u64>, size: u64, plain: Option<Texts> = .None, lower: Option<Texts> = .None, names: Option<Vec<u64>> = .None }
+
+/// All texts of a tree, and for each node where those inside of it start and end. Only elements and texts have some.
+priv struct Texts { all: str, ranges: Vec<(u64, u64)> }
+
+/// Returns the nodes of a whole document that the selector stands for, in the order of the document. These can be texts and
+/// comments for selectors without the name of an element, such as `:contains("a")`.
+///
+/// `work` is what the search may cost, and the cost is taken from it. It is counted in bytes that a condition looks at.
+pub fn Selector.find(s: Selector, tree: miniflux_blood.html.Tree, mut work: u64) -> Vec<u64> fails { TooMuchWork } {
+    // The document itself can be what stands around something else.
+    let order: Vec<u64> = [miniflux_blood.html.DOCUMENT]
+    order.append_move(tree.nodes())
+    let search = Search { order, size: tree.size() }
+    spend(mut work, s.parts, tree.weight())?
+    if s.depth * SETS_OF_LEVEL * tree.size() / 8 > MAX_SET_BYTES { fail TooMuchWork {} }
+    let found = search.groups(tree, s.groups, mut work)?
+    let _ = found.clear(miniflux_blood.html.DOCUMENT)
+    [node for node in search.order if found.get(node)]
+}
+
+/// Our own limit on the memory for the sets of nodes, which groups inside of each other have all at the same time.
+priv const MAX_SET_BYTES: u64 = 256 * 1024 * 1024
+priv const SETS_OF_LEVEL: u64 = 3
+
+/// Takes the cost of something that is done so many times.
+priv fn spend(mut work: u64, times: u64, cost: u64) fails { TooMuchWork } {
+    if cost > 0 && times > work / cost { work = 0; fail TooMuchWork {} }
+    work -= times * cost
+}
+
+priv fn Search.texts_of(s: Search, tree: miniflux_blood.html.Tree, in_lower_case: bool) -> Texts {
+    let texts = Texts { all: "", ranges: Vec.filled(s.size, (0, 0)) }
+    for node in s.order {
+        let start = texts.all.len()
+        if tree.is_text(node) { if in_lower_case { texts.all.push(miniflux_blood.text.lower(tree.text(node))) } else { texts.all.push(tree.text(node)) } }
+        texts.ranges[node] = (start, texts.all.len())
+    }
+    // From the back, each node is done before the one that holds it.
+    for place in 0..s.order.len() {
+        let node = s.order[s.order.len() - 1 - place]
+        let parent = tree.parent(node)
+        if parent != 0 && tree.is_element(parent) { texts.ranges[parent].1 = std.num.max(texts.ranges[parent].1, texts.ranges[node].1) }
+    }
+    texts
+}
+
+priv fn Search.empty_set(s: Search) -> std.BitSet { std.BitSet.with_capacity(s.size) }
+
+priv fn Search.nodes_where(s: Search, holds: u64 -> bool) -> std.BitSet {
+    let found = s.empty_set()
+    for node in s.order { if holds(node) { let _ = found.set(node) } }
+    found
+}
+
+/// A group for which the nodes are not known yet.
+priv struct Level {
+    group: u64,
+    /// The chain that the search is at, the element in it, and the condition of that.
+    chain: u64 = 0,
+    place: u64 = 0,
+    condition: u64 = 0,
+    /// The nodes for which one of the chains before holds.
+    found: std.BitSet,
+    /// The nodes that the element before stands for.
+    before: std.BitSet,
+    /// The nodes for which the conditions so far hold.
+    here: std.BitSet,
+}
+
+priv fn Search.level(s: Search, tree: miniflux_blood.html.Tree, group: u64, groups: [Vec<Chain>]) -> Level {
+    let here = if groups[group].len() > 0 { s.candidates(tree, groups[group][0].first) } else { s.empty_set() }
+    Level { group, found: s.empty_set(), before: s.empty_set(), here }
+}
+
+/// Returns the nodes that an element can stand for before its conditions are looked at.
+priv fn Search.candidates(s: Search, tree: miniflux_blood.html.Tree, conditions: [Condition]) -> std.BitSet {
+    s.nodes_where() { node => conditions.len > 0 || tree.is_element(node) }
+}
+
+/// Returns the nodes for which one of the chains in the last group holds. The levels are on a list and not in calls of each
+/// other, because the stack of a thread is small for a thousand of them.
+priv fn Search.groups(mut s: Search, tree: miniflux_blood.html.Tree, groups: [Vec<Chain>], mut work: u64) -> std.BitSet fails { TooMuchWork } {
+    let outer: Vec<Level> = []
+    let level = s.level(tree, groups.len - 1, groups)
+    loop {
+        if level.chain == groups[level.group].len() {
+            let found = std.mem.replace(mut level.found, s.empty_set())
+            let .Ok(above) = try outer.pop() else { return found }
+            level = above
+            match element_at(groups, level)[level.condition] {
+                .Has { only_children, .. } => level.here.intersection_with(s.holders_of(tree, found, only_children)),
+                _ => level.here.difference_with(found),
+            }
+            level.condition += 1
+            continue
+        }
+        let conditions = element_at(groups, level)
+        if level.condition < conditions.len && !level.here.is_empty() {
+            match conditions[level.condition] {
+                .Not { group } => {
+                    level.here.intersection_with(s.nodes_where() { node => tree.is_element(node) })
+                    let inner = s.level(tree, group, groups)
+                    outer.push(std.mem.replace(mut level, inner))
+                },
+                .Has { group, .. } => {
+                    let inner = s.level(tree, group, groups)
+                    outer.push(std.mem.replace(mut level, inner))
+                },
+                condition => { s.keep_with(mut level.here, tree, condition, mut work)?; level.condition += 1 },
+            }
+            continue
+        }
+        let chain = groups[level.group][level.chain]
+        if level.place > 0 { level.here.intersection_with(s.reached_from(tree, level.before, chain.rest[level.place - 1].0)) }
+        level.condition = 0
+        if level.place < chain.rest.len() && !level.here.is_empty() {
+            level.place += 1
+            level.before = std.mem.replace(mut level.here, s.candidates(tree, chain.rest[level.place - 1].1))
+            continue
+        }
+        level.found.union_with(level.here)
+        level.place = 0
+        level.chain += 1
+        if level.chain < groups[level.group].len() { level.here = s.candidates(tree, groups[level.group][level.chain].first) }
+    }
+}
+
+/// Returns the conditions of the element that the search is at.
+priv fn element_at(groups: [Vec<Chain>], level: Level) -> [Condition] {
+    let chain = groups[level.group][level.chain]
+    if level.place == 0 { chain.first.view_of() } else { chain.rest[level.place - 1].1.view_of() }
+}
+
+/// Returns the nodes that hold one of these, or that are its parent.
+priv fn Search.holders_of(s: Search, tree: miniflux_blood.html.Tree, inside: std.BitSet, only_children: bool) -> std.BitSet {
+    let holders = s.empty_set()
+    for place in 0..s.order.len() {
+        let node = s.order[s.order.len() - 1 - place]
+        let parent = tree.parent(node)
+        if parent != 0 && (inside.get(node) || !only_children && holders.get(node)) { let _ = holders.set(parent) }
+    }
+    let _ = holders.clear(miniflux_blood.html.DOCUMENT)
+    holders
+}
+
+/// Returns the nodes that stand in the relation to one of these.
+priv fn Search.reached_from(s: Search, tree: miniflux_blood.html.Tree, from: std.BitSet, relation: Relation) -> std.BitSet {
+    let found = s.empty_set()
+    // For each node, the element right before it. Texts and comments in between do not count.
+    let elements: Vec<u64> = if relation == .Next { Vec.filled(s.size, 0) } else { [] }
+    for node in s.order {
+        let before = match relation {
+            .Inside | .Child => tree.parent(node),
+            .Later => tree.previous(node),
+            .Next => {
+                let previous = tree.previous(node)
+                elements[node] = if tree.is_text(previous) || tree.is_comment(previous) { elements[previous] } else { previous }
+                elements[node]
+            },
+        }
+        if before != 0 && (from.get(before) || relation is .Inside | .Later && found.get(before)) { let _ = found.set(node) }
+    }
+    found
+}
+
+/// Takes the nodes out for which a condition without a group does not hold.
+priv fn Search.keep_with(mut s: Search, mut found: std.BitSet, tree: miniflux_blood.html.Tree, condition: Condition, mut work: u64) fails { TooMuchWork } {
+    match condition {
+        .Name { name } => found.intersection_with(s.nodes_where() { node => tree.is_named(node, name) }),
+        .Attribute { name, comparison, value, ignores_case } => s.keep_with_attribute(mut found, tree, name, comparison, value, ignores_case, mut work)?,
+        .Content { value, is_pattern, is_own } => s.keep_with_content(mut found, tree, value, is_pattern, is_own, mut work)?,
+        .Language { language } => found.intersection_with(s.in_language(tree, language)),
+        .Place { step, start, from_end, of_type } => found.intersection_with(s.at_places(tree, step, start, from_end, of_type)),
+        .Only { of_type } => {
+            found.intersection_with(s.at_places(tree, 0, 1, false, of_type))
+            found.intersection_with(s.at_places(tree, 0, 1, true, of_type))
+        },
+        .Class { name } => found.intersection_with(s.of_class(tree, name)),
+        .Not { .. } | .Has { .. } => {},
+    }
+}
+
+/// Reads a regular expression, which takes time for each of its bytes.
+priv fn pattern_of(text: str, mut work: u64) -> Option<miniflux_blood.pattern.Pattern> fails { TooMuchWork } {
+    spend(mut work, 1, miniflux_blood.pattern.work_to_read(text))?
+    try miniflux_blood.pattern.Pattern.parse(text)
+}
+
+priv fn Search.keep_with_attribute(
+    s: Search, mut found: std.BitSet, tree: miniflux_blood.html.Tree, name: str, comparison: Comparison, value: [u8], ignores_case: bool, mut work: u64,
+) fails { TooMuchWork } {
+    let wanted = miniflux_blood.text.from_bytes(value)
+    let pattern: Option<miniflux_blood.pattern.Pattern> = .None
+    if comparison == .Pattern { pattern = pattern_of(wanted, mut work)? }
+    let lower = if ignores_case { miniflux_blood.text.lower(wanted) } else { "" }
+    for node in s.order {
+        if !found.get(node) { continue }
+        let holds = false
+        for attribute in tree.attributes(node) {
+            if attribute.name != name { continue }
+            let text = attribute.value
+            holds = match comparison {
+                .Exists => true,
+                .Equal | .Different => is_same(text, value, ignores_case),
+                .Word => has_word(text, value, ignores_case),
+                .Dash => is_same(text, value, ignores_case)
+                    || text.len() > value.len && text.byte(value.len) == '-' && is_same(std.bytes.of_str(text).view_of()[0..value.len], value, ignores_case),
+                .Pattern => if pattern is .Some(pattern) { spend(mut work, 1, pattern.work_to_find(text))?; pattern.is_in(text) } else { false },
+                .Start | .End | .Part => if miniflux_blood.text.trim(text) == "" { false } else if ignores_case {
+                    is_found(miniflux_blood.text.lower(text), lower, comparison)
+                } else { is_found(text, value, comparison) },
+            }
+            if holds { break }
+        }
+        if comparison == .Different { holds = !holds && tree.is_element(node) }
+        if !holds { let _ = found.clear(node) }
+    }
+}
+
+priv fn is_found(text: [u8], part: [u8], comparison: Comparison) -> bool {
+    match comparison {
+        .Start => text.starts_with(part),
+        .End => text.ends_with(part),
+        _ => part.len == 0 || std.bytes.find(text, 0, text.len, part) < text.len,
+    }
+}
+
+priv fn has_word(text: [u8], word: [u8], ignores_case: bool) -> bool {
+    let at: u64 = 0
+    while at < text.len {
+        let start = at
+        while at < text.len && !is_blank(text[at]) { at += 1 }
+        if is_same(text[start..at], word, ignores_case) { return true }
+        at += 1
+    }
+    false
+}
+
+priv fn is_same(text: [u8], other: [u8], ignores_case: bool) -> bool {
+    if !ignores_case || text == other { return text == other }
+    // A character has at most four bytes, and each of them counts for itself if it is broken.
+    if text.len > 4 * other.len || other.len > 4 * text.len { return false }
+    let (chars, others) = (miniflux_blood.text.from_bytes(text), miniflux_blood.text.from_bytes(other))
+    let rest = others.chars()
+    for char in chars.chars() {
+        let .Some(next) = rest.next() else { return false }
+        if !is_same_letter(char, next) { return false }
+    }
+    rest.next() is .None
+}
+
+priv fn is_same_letter(char: u32, other: u32) -> bool {
+    if char == other { return true }
+    if char < 128 && other < 128 { return std.text.ascii_lower(char.to_u8()) == std.text.ascii_lower(other.to_u8()) }
+    miniflux_blood.unicode.is_same_but_case(char, other)
+}
+
+priv fn Search.keep_with_content(
+    mut s: Search, mut found: std.BitSet, tree: miniflux_blood.html.Tree, value: str, is_pattern: bool, is_own: bool, mut work: u64,
+) fails { TooMuchWork } {
+    let pattern: Option<miniflux_blood.pattern.Pattern> = .None
+    if is_pattern { pattern = pattern_of(value, mut work)? }
+    if is_own {
+        for node in s.order {
+            if !found.get(node) { continue }
+            let text = ""
+            let child = tree.first_child(node)
+            while child != 0 { if tree.is_text(child) { text.push(tree.text(child)) }; child = tree.next(child) }
+            let holds = if is_pattern {
+                if pattern is .Some(pattern) { spend(mut work, 1, pattern.work_to_find(text))?; pattern.is_in(text) } else { false }
+            } else { miniflux_blood.text.lower(text).contains(value) }
+            if !holds { let _ = found.clear(node) }
+        }
+        return
+    }
+    if is_pattern {
+        if s.plain is .None { s.plain = .Some(s.texts_of(tree, false)) }
+        let .Some(texts) = s.plain else { return }
+        // An element in an element often has the same text.
+        let last = (std.u64.MAX, std.u64.MAX)
+        let holds = false
+        for node in s.order {
+            if !found.get(node) { continue }
+            let (from, to) = texts.ranges[node]
+            if (from, to) != last {
+                last = (from, to)
+                let text = texts.all[from..to]
+                holds = if pattern is .Some(pattern) { spend(mut work, 1, pattern.work_to_find(text))?; pattern.is_in(text) } else { false }
+            }
+            if !holds { let _ = found.clear(node) }
+        }
+        return
+    }
+    if value == "" { return }
+    if s.lower is .None { s.lower = .Some(s.texts_of(tree, true)) }
+    let .Some(texts) = s.lower else { return }
+    // The places in the texts never go back in the order of the document, so each part of them is looked at once.
+    let all: [u8] = texts.all
+    let at = std.bytes.find(all, 0, all.len, value)
+    for node in s.order {
+        let (from, to) = texts.ranges[node]
+        if at < from { at = std.bytes.find(all, from, all.len, value) }
+        // At the end of the texts, nothing was found.
+        if at == all.len || at + value.len() > to { let _ = found.clear(node) }
+    }
+}
+
+priv fn Search.in_language(s: Search, tree: miniflux_blood.html.Tree, language: str) -> std.BitSet {
+    let found = s.empty_set()
+    for node in s.order {
+        let parent = tree.parent(node)
+        let holds = parent != 0 && found.get(parent)
+        for attribute in tree.attributes(node) {
+            if holds { break }
+            holds = attribute.name == "lang" && attribute.value.starts_with(language) && (attribute.value.len() == language.len() || attribute.value.byte(language.len()) == '-')
+        }
+        if holds { let _ = found.set(node) }
+    }
+    found
+}
+
+/// Returns the elements that have one of these places among the elements with the same parent, or among those with the same name.
+priv fn Search.at_places(mut s: Search, tree: miniflux_blood.html.Tree, step: i64, start: i64, from_end: bool, of_type: bool) -> std.BitSet {
+    if of_type && s.names is .None { s.names = .Some(s.numbered_names(tree)) }
+    let found = s.empty_set()
+    // For each name, how many there were, and the parent that they have.
+    let counts: Vec<(u64, u64)> = Vec.filled(if of_type { s.size } else { 1 }, (0, 0))
+    for parent in s.order {
+        let node = if from_end { tree.last_child(parent) } else { tree.first_child(parent) }
+        while node != 0 {
+            if tree.is_element(node) {
+                let name = if of_type && s.names is .Some(names) { names[node] } else { 0 }
+                let count = if counts[name].1 == parent { counts[name].0 + 1 } else { 1 }
+                counts[name] = (count, parent)
+                if is_at(count.to_i64(), step, start) { let _ = found.set(node) }
+            }
+            node = if from_end { tree.previous(node) } else { tree.next(node) }
+        }
+    }
+    found
+}
+
+/// Whether the place is `step * n + start` for an `n` from 0 on. Go lets these numbers overflow, which only the largest can do.
+priv fn is_at(place: i64, step: i64, start: i64) -> bool {
+    let distance = std.i64.wrapping_sub(place, start)
+    if step == 0 { return distance == 0 }
+    if step == -1 { return distance <= 0 && distance != std.i64.MIN }
+    distance % step == 0 && distance / step >= 0
+}
+
+/// Returns for each element the place of one that has the same name, which is the same for all of them.
+priv fn Search.numbered_names(s: Search, tree: miniflux_blood.html.Tree) -> Vec<u64> {
+    let elements = [node for node in s.order if tree.is_element(node)]
+    elements.sort_by() { (a: u64, b: u64) -> Ordering => tree.text(a).cmp(tree.text(b)) }
+    let names: Vec<u64> = Vec.filled(s.size, 0)
+    for at in 0..elements.len() {
+        let is_same = at > 0 && tree.text(elements[at]) == tree.text(elements[at - 1])
+        names[elements[at]] = if is_same { names[elements[at - 1]] } else { elements[at] }
+    }
+    names
+}
+
+priv fn Search.of_class(s: Search, tree: miniflux_blood.html.Tree, class: str) -> std.BitSet {
+    match class {
+        "input" => s.nodes_where() { node => tree.is_element(node) && tree.text(node) is "input" | "select" | "textarea" | "button" },
+        "root" => s.nodes_where() { node => tree.is_element(node) && tree.parent(node) == miniflux_blood.html.DOCUMENT },
+        "link" => s.nodes_where() { node => tree.is_element(node) && tree.text(node) is "a" | "area" | "link" && tree.has_attribute(node, "href") },
+        "empty" => {
+            let found = s.nodes_where() { node => tree.is_element(node) }
+            for node in s.order {
+                let is_content = tree.is_element(node) || tree.is_text(node) && miniflux_blood.text.trim(tree.text(node)) != ""
+                if is_content { let _ = found.clear(tree.parent(node)) }
+            }
+            found
+        },
+        "checked" => s.nodes_where() { node =>
+            if !tree.is_element(node) { false } else if tree.text(node) == "option" { tree.has_attribute(node, "selected") } else {
+                tree.text(node) is "input" | "menuitem" && tree.has_attribute(node, "checked") && tree.attribute(node, "type") is .Some(kind) && kind.ascii_lower_str() is "checkbox" | "radio"
+            }
+        },
+        "enabled" | "disabled" => {
+            let inside = s.in_disabled_fieldset(tree)
+            s.nodes_where() { node =>
+                if !tree.is_element(node) { false } else {
+                    match tree.text(node) {
+                        "a" | "area" | "link" => class == "enabled" && tree.has_attribute(node, "href"),
+                        "optgroup" | "menuitem" | "fieldset" => tree.has_attribute(node, "disabled") == (class == "disabled"),
+                        "button" | "input" | "select" | "textarea" | "option" => (tree.has_attribute(node, "disabled") || inside.get(node)) == (class == "disabled"),
+                        _ => false,
+                    }
+                }
+            }
+        },
+        // Nothing is visited or has the focus in a document that nobody looks at.
+        _ => s.empty_set(),
+    }
+}
+
+/// Returns the nodes that a `<fieldset>` switches off. Its first `<legend>` stays on.
+priv fn Search.in_disabled_fieldset(s: Search, tree: miniflux_blood.html.Tree) -> std.BitSet {
+    let found = s.empty_set()
+    let behind_legend = s.empty_set()
+    let fieldsets = s.nodes_where() { node => tree.is_named(node, "fieldset") && tree.has_attribute(node, "disabled") }
+    for node in s.order {
+        let (parent, before) = (tree.parent(node), tree.previous(node))
+        if behind_legend.get(before) || tree.is_named(before, "legend") { let _ = behind_legend.set(node) }
+        let is_off = fieldsets.get(parent) && (!tree.is_named(node, "legend") || behind_legend.get(node))
+        if parent != 0 && (is_off || found.get(parent)) { let _ = found.set(node) }
+    }
+    found
+}

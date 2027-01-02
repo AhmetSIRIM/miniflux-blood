@@ -88,6 +88,11 @@ func compareRules(ours, theirs string, seed uint64) error {
 	}
 	fmt.Printf("%d patterns with %d texts, %d refused by Go, %d differ\n", len(patterns), pairs, refused, differences)
 
+	differentTrees, err := compareTrees(ours, theirs, ruleRandom{rand.New(rand.NewPCG(seed, 2))})
+	if err != nil {
+		return err
+	}
+
 	cases := make([]ruleCase, 0, 20_000)
 	for range cap(cases) {
 		cases = append(cases, random.ruleCase(time.Now().Unix()))
@@ -113,7 +118,7 @@ func compareRules(ours, theirs string, seed uint64) error {
 		}
 	}
 	fmt.Printf("%d sets of rules for %d entries, %d kept by Miniflux, %d differ\n", len(cases), given, kept, differentCases)
-	if differences+differentCases > 0 {
+	if differences+differentTrees+differentCases > 0 {
 		return errors.New("the programs do not agree")
 	}
 	return nil
