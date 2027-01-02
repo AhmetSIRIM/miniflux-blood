@@ -553,7 +553,13 @@ func compareAnswers(sides []*side, exchange exchange) ([]string, error) {
 		}
 	}
 	if exchange.hasTies {
-		expected.body, actual.body = withoutTies(expected.body), withoutTies(actual.body)
+		isCategory := strings.Contains(exchange.request, " /v1/categories/")
+		if expected.body, err = sides[0].withoutTies(expected.body, isCategory); err != nil {
+			return nil, err
+		}
+		if actual.body, err = sides[1].withoutTies(actual.body, isCategory); err != nil {
+			return nil, err
+		}
 	}
 	if expected.body != actual.body {
 		note("body", expected.body, actual.body)
