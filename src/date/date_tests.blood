@@ -166,19 +166,25 @@ test "a zone that the system does not know is the one of the computer" {
     }
 }
 
-/// One hour east of UTC, and two from April to September.
+/// One hour east of UTC, and two from the first Sunday of April to the first one of October.
 priv layer StubSummer: std.sys.Clock needs { std.sys.Clock } {
     fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
-        let month = std.time.civil_from_days(t.ns.div_floor(86_400_000_000_000)).month
-        if month >= 4 && month <= 9 { 7200 } else { 3600 }
+        let days = t.ns.div_floor(86_400_000_000_000)
+        let date = std.time.civil_from_days(days)
+        // The first day that the computer counts was a Thursday.
+        let has_sunday = date.day.to_i64() > days + 4 - (days + 4).div_floor(7) * 7
+        if date.month > 4 && date.month < 10 || date.month == 4 && has_sunday || date.month == 10 && !has_sunday { 7200 } else { 3600 }
     }
     ..
 }
 
 test "summer time does not end with the years that the computer counts" {
     provide { std.sys.Clock.Fixed, StubSummer } {
-        for year in ["2024", "2254", "2255", "2256", "2300", "2400", "9999"] {
-            for (day, offset) in [("01-01", "+01:00"), ("02-28", "+01:00"), ("03-31", "+01:00"), ("04-02", "+02:00"), ("09-30", "+02:00"), ("10-01", "+01:00"), ("12-31", "+01:00")] {
+        for (year, before, first, last, after) in [
+            ("2024", "04-06", "04-07", "10-05", "10-06"), ("2254", "04-01", "04-02", "09-30", "10-01"), ("2255", "03-31", "04-01", "10-06", "10-07"), ("2256", "04-05", "04-06", "10-04", "10-05"),
+            ("2265", "04-01", "04-02", "09-30", "10-01"), ("2300", "03-31", "04-01", "10-06", "10-07"), ("2400", "04-01", "04-02", "09-30", "10-01"), ("9999", "04-03", "04-04", "10-02", "10-03"),
+        ] {
+            for (day, offset) in [("01-01", "+01:00"), (before.clone(), "+01:00"), (first.clone(), "+02:00"), (last.clone(), "+02:00"), (after.clone(), "+01:00"), ("12-31", "+01:00")] {
                 assert settled("$year-$day 12:00:00", .None) == "\"$year-${day}T12:00:00$offset\" $year-${day}T12:00:00$offset:00"
             }
         }

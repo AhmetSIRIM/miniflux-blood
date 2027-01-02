@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -555,7 +556,8 @@ func checkLongCalculations(s *side, feeds *feedServer) error {
 	for number := range 4000 {
 		fmt.Fprintf(&rules, "EntryContent=x[xy ]{30}[ab][cd]|q%d\n", number)
 	}
-	const each = 4
+	// A quarter of the processors can do such work at once.
+	each := max(4, runtime.NumCPU()/4+1)
 	before := feeds.manyRead.Load()
 	done := make(chan error, each)
 	for number := range each {
@@ -565,7 +567,7 @@ func checkLongCalculations(s *side, feeds *feedServer) error {
 		}()
 	}
 	// The rules are checked before a feed is read, and take their time for each of its entries after that.
-	for deadline := time.Now().Add(patience); feeds.manyRead.Load()-before < each && time.Now().Before(deadline); {
+	for deadline := time.Now().Add(patience); feeds.manyRead.Load()-before < int64(each) && time.Now().Before(deadline); {
 		time.Sleep(pause / 10)
 	}
 	time.Sleep(pause)
