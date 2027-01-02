@@ -120,6 +120,15 @@ test "the settings for the time between two refreshes have the defaults of Minif
     for value in ["none", ""] { assert refusal([("POLLING_SCHEDULER", value.clone())]) == "invalid value for key POLLING_SCHEDULER: value must be one of: round_robin, entry_frequency" }
 }
 
+test "an interval that is longer than its limit is refused" {
+    for (kind, least, most) in [("ROUND_ROBIN", 1441i64, 1440i64), ("ENTRY_FREQUENCY", 1441, 1440), ("ROUND_ROBIN", 60, 59), ("ENTRY_FREQUENCY", 5, 4)] {
+        for (longest, expected) in [(most, "SCHEDULER_${kind}_MIN_INTERVAL must be less than or equal to SCHEDULER_${kind}_MAX_INTERVAL"), (least, "none")] {
+            let polling = read_all([("SCHEDULER_${kind}_MIN_INTERVAL", "$least"), ("SCHEDULER_${kind}_MAX_INTERVAL", "$longest")])?.polling
+            assert try { polling.check()?; "none" } catch { Failure { message } => message } == expected
+        }
+    }
+}
+
 test "a proxy in the settings is never forgotten, and a mistake in it does not show its password" {
     assert read_all([("HTTP_CLIENT_PROXY", "http://proxy.example:8080")])?.fetching.proxies.has_application_proxy
     assert read_all([("HTTP_CLIENT_PROXIES", "http://a.example, http://b.example")])?.fetching.proxies.rotates

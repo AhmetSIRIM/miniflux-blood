@@ -57,6 +57,7 @@ What this program does differently from Miniflux in the parts that it covers, an
 | A password hash with line breaks inside of its salt is refused as broken. Miniflux skips them. | Neither program writes such a hash. | |
 | The program names itself in the `User-Agent` header. | It is not Miniflux. | |
 | Unix sockets in `LISTEN_ADDR`, TLS (`CERT_FILE`, `KEY_FILE`, `CERT_DOMAIN`), `LOG_FORMAT=json`, `LOG_DATE_TIME=1`, a file in `LOG_FILE`, and `DISABLE_HTTP_SERVICE=1` are refused at the start. | Not written yet. | |
+| The intervals between two refreshes are compared in minutes, as they are written. For extremely large ones, such as `SCHEDULER_ROUND_ROBIN_MAX_INTERVAL=200000000`, the result differs. | Nobody waits for that many minutes. | |
 | A `BASE_URL` is refused at the start if its path has a space, a brace, two slashes, a part that is `.` or `..`, or an escape that stands for the start of another one, such as `%2541`. | Miniflux crashes, does not find its own pages, or takes braces for any name. | |
 | A `BASE_URL` is also refused if its path has a control character, a backslash, a dot at the end of a part, or bytes that are no UTF-8. | The router of Blood does not take such a path, and a `str` of Blood only holds UTF-8. | |
 | A mistake in `BASE_URL` or `YOUTUBE_EMBED_URL_OVERRIDE` is reported in other words. In the second, an IPv6 address with a zone is a mistake too. | They name the part that is wrong, and not the whole address. | |

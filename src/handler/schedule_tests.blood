@@ -10,7 +10,7 @@ test "all feeds have the same interval unless a feed asks for a longer one" {
         assert interval(polling, 0, delay) == expected && interval(polling, 10_080, delay) == expected
     }
     assert interval(miniflux_blood.config.PollingSettings { min_interval: 1 }, 0, 0) == MINUTE_NS
-    assert interval(miniflux_blood.config.PollingSettings { min_interval: 30, max_interval: 20 }, 0, 0) == 20 * MINUTE_NS
+    assert interval(miniflux_blood.config.PollingSettings { min_interval: 20, max_interval: 20 }, 0, 0) == 20 * MINUTE_NS
 }
 
 test "a feed with many entries is refreshed more often if the settings say so" {

@@ -50,6 +50,13 @@ pub struct PollingSettings {
     pub factor: i64 = 1,
 }
 
+/// Fails if an interval is longer than its own limit. Miniflux looks at this last, after the settings for the database.
+pub fn PollingSettings.check(p: PollingSettings) fails { Failure } {
+    for (kind, least, most) in [("ROUND_ROBIN", p.min_interval, p.max_interval), ("ENTRY_FREQUENCY", p.min_entry_interval, p.max_entry_interval)] {
+        if least > most { fail Failure { message: "SCHEDULER_${kind}_MIN_INTERVAL must be less than or equal to SCHEDULER_${kind}_MAX_INTERVAL" } }
+    }
+}
+
 /// The settings for videos in the content of entries.
 pub struct VideoSettings {
     /// What comes before the number of a YouTube video in the address of its player.
