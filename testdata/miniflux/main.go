@@ -4,14 +4,18 @@
 //
 // Without an argument, or with an option of Miniflux such as -migrate, it does what
 // Miniflux does. With "migrate-to <version>" it stops at an older version of the
-// database.
+// database. With "entries" it applies rules to entries that are made up.
 package main
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net/url"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -21,10 +25,12 @@ import (
 	"miniflux.app/v2/internal/cli"
 	"miniflux.app/v2/internal/config"
 	"miniflux.app/v2/internal/database"
+	"miniflux.app/v2/internal/model"
 	"miniflux.app/v2/internal/reader/fetcher"
 	"miniflux.app/v2/internal/reader/parser"
-	"miniflux.app/v2/internal/reader/sanitizer"
-	"miniflux.app/v2/internal/reader/urlcleaner"
+	"miniflux.app/v2/internal/reader/processor"
+	"miniflux.app/v2/internal/reader/rewrite"
+	"miniflux.app/v2/internal/storage"
 )
 
 type enclosure struct {
@@ -75,8 +81,15 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "entries" {
+		if err := applyRules(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: miniflux [<address of a feed> | <option of Miniflux> | migrate-to <version>]")
+		fmt.Fprintln(os.Stderr, "usage: miniflux [<address of a feed> | <option of Miniflux> | migrate-to <version> | entries]")
 		os.Exit(2)
 	}
 	result, err := read(os.Args[1])
@@ -145,17 +158,8 @@ func read(address string) (*feed, error) {
 		TTLMinutes:  int64(source.TTL / time.Minute),
 		Entries:     []entry{},
 	}
-	// What follows is the part of processor.ProcessFeedEntries that cleans entries, with the settings of a new user and a
-	// new feed. Its filters, rewrite rules, scraper and reading time are left out.
-	feedURL, _ := url.Parse(source.FeedURL)
-	siteURL, _ := url.Parse(source.SiteURL)
+	process(source, newUser)
 	for _, item := range source.Entries {
-		entryURL, _ := url.Parse(item.URL)
-		if cleaned, err := urlcleaner.RemoveTrackingParameters(feedURL, siteURL, entryURL); err == nil {
-			item.URL = cleaned
-		}
-		item.Content = sanitizer.SanitizeHTML(item.URL, item.Content, &sanitizer.SanitizerOptions{OpenLinksInNewTab: true})
-
 		enclosures := []enclosure{}
 		for _, file := range item.Enclosures {
 			enclosures = append(enclosures, enclosure{file.URL, file.MimeType, file.Size})
@@ -175,4 +179,170 @@ func read(address string) (*feed, error) {
 		})
 	}
 	return result, nil
+}
+
+// newUser has the settings that matter for entries, as the database gives them to a new user.
+var newUser = map[string]driver.Value{
+	"show_reading_time":              true,
+	"default_reading_speed":          int64(265),
+	"cjk_reading_speed":              int64(500),
+	"open_external_links_in_new_tab": true,
+}
+
+// process does with the entries of a feed what Miniflux does before it stores them, without a database.
+func process(feed *model.Feed, user map[string]driver.Value) {
+	// The name of a rule that does not exist keeps the rules for the content of some sites away.
+	feed.RewriteRules = "none"
+	db := sql.OpenDB(storedUser(user))
+	defer db.Close()
+	processor.ProcessFeedEntries(storage.NewStorage(db), feed, 1, false)
+}
+
+// storedUser is a database that only has a user. Columns without a value are empty.
+type storedUser map[string]driver.Value
+
+func (u storedUser) Connect(context.Context) (driver.Conn, error) { return u, nil }
+func (u storedUser) Driver() driver.Driver                        { return nil }
+func (u storedUser) Begin() (driver.Tx, error)                    { return nil, errors.ErrUnsupported }
+func (u storedUser) Close() error                                 { return nil }
+
+func (u storedUser) Prepare(query string) (driver.Stmt, error) {
+	selected, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(query), "SELECT"), "FROM")
+	row := &row{}
+	for name := range strings.SplitSeq(selected, ",") {
+		row.columns = append(row.columns, strings.TrimSpace(name))
+	}
+	for _, name := range row.columns {
+		row.values = append(row.values, u[name])
+	}
+	if !strings.Contains(query, "always_open_external_links") {
+		// The question whether an entry is stored already, and for its reading time.
+		row.values = []driver.Value{int64(0)}
+		row.columns = row.columns[:1]
+	}
+	return row, nil
+}
+
+// row is the answer to every query.
+type row struct {
+	columns []string
+	values  []driver.Value
+	isRead  bool
+}
+
+func (r *row) Close() error                               { return nil }
+func (r *row) NumInput() int                              { return -1 }
+func (r *row) Exec([]driver.Value) (driver.Result, error) { return nil, errors.ErrUnsupported }
+func (r *row) Query([]driver.Value) (driver.Rows, error)  { return r, nil }
+func (r *row) Columns() []string                          { return r.columns }
+
+func (r *row) Next(values []driver.Value) error {
+	if r.isRead {
+		return io.EOF
+	}
+	r.isRead = true
+	for i, value := range r.values {
+		if value == nil {
+			value = ""
+			switch r.columns[i] {
+			case "id", "entries_per_page":
+				value = int64(1)
+			case "is_admin", "keyboard_shortcuts", "entry_swipe", "mark_read_on_view", "mark_read_on_media_player_completion", "always_open_external_links":
+				value = false
+			case "media_playback_rate":
+				value = 1.0
+			case "last_login_at":
+				value = time.Unix(0, 0)
+			}
+		}
+		values[i] = value
+	}
+	return nil
+}
+
+// entryCase has entries of a feed, and the settings of its user.
+type entryCase struct {
+	UserBlock       string      `json:"user_block_filter_entry_rules"`
+	UserKeep        string      `json:"user_keep_filter_entry_rules"`
+	FeedBlock       string      `json:"block_filter_entry_rules"`
+	FeedKeep        string      `json:"keep_filter_entry_rules"`
+	Blocklist       string      `json:"blocklist_rules"`
+	Keeplist        string      `json:"keeplist_rules"`
+	URLRewrite      string      `json:"url_rewrite_rules"`
+	ShowReadingTime bool        `json:"show_reading_time"`
+	ReadingSpeed    int64       `json:"default_reading_speed"`
+	CJKReadingSpeed int64       `json:"cjk_reading_speed"`
+	NewTab          bool        `json:"open_external_links_in_new_tab"`
+	FeedURL         string      `json:"feed_url"`
+	SiteURL         string      `json:"site_url"`
+	Entries         []caseEntry `json:"entries"`
+}
+
+// caseEntry is an entry with its date in seconds and nanoseconds since the start of 1970.
+type caseEntry struct {
+	Title       string   `json:"title"`
+	URL         string   `json:"url"`
+	CommentsURL string   `json:"comments_url"`
+	Content     string   `json:"content"`
+	Author      string   `json:"author"`
+	Tags        []string `json:"tags"`
+	Seconds     int64    `json:"seconds"`
+	Nanos       int64    `json:"nanos"`
+	ReadingTime int      `json:"reading_time"`
+}
+
+type entryResult struct {
+	IsValidURLRewrite bool        `json:"is_valid_url_rewrite"`
+	Entries           []caseEntry `json:"entries"`
+}
+
+// applyRules reads a case in each line, and writes its result as one.
+func applyRules(input io.Reader, output io.Writer) error {
+	options, err := config.NewConfigParser().ParseEnvironmentVariables()
+	if err != nil {
+		return err
+	}
+	config.Opts = options
+	decoder, encoder := json.NewDecoder(input), json.NewEncoder(output)
+	for {
+		var source entryCase
+		if err := decoder.Decode(&source); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		feed := &model.Feed{
+			FeedURL:               source.FeedURL,
+			SiteURL:               source.SiteURL,
+			BlockFilterEntryRules: source.FeedBlock,
+			KeepFilterEntryRules:  source.FeedKeep,
+			BlocklistRules:        source.Blocklist,
+			KeeplistRules:         source.Keeplist,
+			UrlRewriteRules:       source.URLRewrite,
+		}
+		for _, item := range source.Entries {
+			feed.Entries = append(feed.Entries, &model.Entry{
+				Title: item.Title, URL: item.URL, CommentsURL: item.CommentsURL, Content: item.Content, Author: item.Author,
+				Tags: item.Tags, Date: time.Unix(item.Seconds, item.Nanos).UTC(), ReadingTime: item.ReadingTime,
+			})
+		}
+		process(feed, map[string]driver.Value{
+			"block_filter_entry_rules":       source.UserBlock,
+			"keep_filter_entry_rules":        source.UserKeep,
+			"show_reading_time":              source.ShowReadingTime,
+			"default_reading_speed":          source.ReadingSpeed,
+			"cjk_reading_speed":              source.CJKReadingSpeed,
+			"open_external_links_in_new_tab": source.NewTab,
+		})
+		result := entryResult{IsValidURLRewrite: rewrite.IsValidURLRewriteRules(source.URLRewrite), Entries: []caseEntry{}}
+		for _, item := range feed.Entries {
+			result.Entries = append(result.Entries, caseEntry{
+				Title: item.Title, URL: item.URL, CommentsURL: item.CommentsURL, Content: item.Content, Author: item.Author,
+				Tags: append([]string{}, item.Tags...), Seconds: item.Date.Unix(), Nanos: int64(item.Date.Nanosecond()), ReadingTime: item.ReadingTime,
+			})
+		}
+		if err := encoder.Encode(result); err != nil {
+			return err
+		}
+	}
 }

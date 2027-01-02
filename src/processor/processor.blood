@@ -5,21 +5,51 @@
 /// Cleans the entries of a feed, as Miniflux does before it stores them.
 namespace miniflux_blood.processor
 
-/// Removes tracking from the addresses of the entries, and everything harmful from their content. Content that cannot be
-/// cleaned is left out, with a warning.
-pub fn process(mut feed: miniflux_blood.feed.Feed, move room: miniflux_blood.html.Room = miniflux_blood.html.Room {}) needs { std.sys.Stdio } {
+/// What a user can set for entries, for all feeds or for one of them.
+pub struct Settings {
+    pub rules: miniflux_blood.filter.RuleTexts = miniflux_blood.filter.RuleTexts {},
+    /// A rule such as `rewrite("^http:"|"https:")`.
+    pub address_rule: str = "",
+    pub opens_new_tab: bool = true,
+    pub shows_reading_time: bool = true,
+    /// In words per minute, and in characters for Chinese, Japanese and Korean.
+    pub reading_speed: i64 = 265,
+    pub cjk_reading_speed: i64 = 500,
+}
+
+/// Takes the entries out that the rules block. For the others, it removes tracking from their addresses and changes them
+/// with the rule for them, removes everything harmful from their content, and estimates their reading time if the feed does
+/// not give it. Content that cannot be cleaned is left out, with a warning.
+///
+/// The order of the entries turns around. Feeds start with the newest one, and Miniflux stores the oldest one first.
+pub fn process(mut feed: miniflux_blood.feed.Feed, settings: Settings = Settings {}, move room: miniflux_blood.html.Room = miniflux_blood.html.Room {})
+    needs { std.sys.Clock, std.sys.Stdio }
+{
     let feed_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(feed.feed_url)
     let site_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(feed.site_url)
-    for entry in mut feed.entries {
+    let rules = settings.rules.rules()
+    let address_rule = miniflux_blood.rewrite.AddressRule.parse(settings.address_rule)
+    let now = miniflux_blood.date.Moment.of(std.sys.Clock.wall())
+    let options = miniflux_blood.html.CleaningOptions { opens_new_tab: settings.opens_new_tab }
+    let entries: Vec<miniflux_blood.feed.Entry> = []
+    while true {
+        let .Ok(entry) = try feed.entries.pop() else { break }
+        if rules.blocks(entry, now) { continue }
         let entry_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(entry.url)
         if feed_url is .Some(feed_url) && site_url is .Some(site_url) && entry_url is .Some(entry_url) {
             entry.url = entry_url.without_tracking([feed_url.host_name(), site_url.host_name()])
         }
-        entry.content = miniflux_blood.html.sanitize(entry.url, entry.content, mut room) catch {
+        entry.url = address_rule.apply(entry.url)
+        entry.content = miniflux_blood.html.sanitize(entry.url, entry.content, mut room, options) catch {
             miniflux_blood.html.Unreadable { reason } => {
                 std.sys.Stdio.eprintln("the content of ${std.json.encode(entry.url)} is left out: $reason")
                 ""
             },
         }
+        if settings.shows_reading_time && entry.reading_time == 0 {
+            entry.reading_time = reading_time(entry.content, settings.reading_speed, settings.cjk_reading_speed)
+        }
+        entries.push(move entry)
     }
+    feed.entries = entries
 }

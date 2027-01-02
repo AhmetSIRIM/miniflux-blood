@@ -4,28 +4,28 @@
     {
       "author": "",
       "comments_url": "",
-      "content": "<p>予定表を作りました。ﾊﾝｶｸも使います。</p>",
-      "enclosures": [],
-      "hash": "5a5e2facfa9047d6d785fe54351ed7b618790a8d938ca34bb07ec93f72c940d8",
-      "language": "",
-      "published_at": "2006-01-01T15:04:05Z",
-      "reading_time": 0,
-      "tags": [],
-      "title": "ソースと能力 ①",
-      "url": "https://kitchen.example/1"
-    },
-    {
-      "author": "",
-      "comments_url": "",
       "content": "<p>続きは読めます。</p>",
       "enclosures": [],
       "hash": "f1fbf5c48ed24e12ef54300cd744edc92a5d479c364edc813dae5aebd4b024f2",
       "language": "",
       "published_at": "2006-01-02T15:04:05Z",
-      "reading_time": 0,
+      "reading_time": 1,
       "tags": [],
       "title": "壊れた 文字",
       "url": "https://kitchen.example/2"
+    },
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "<p>予定表を作りました。ﾊﾝｶｸも使います。</p>",
+      "enclosures": [],
+      "hash": "5a5e2facfa9047d6d785fe54351ed7b618790a8d938ca34bb07ec93f72c940d8",
+      "language": "",
+      "published_at": "2006-01-01T15:04:05Z",
+      "reading_time": 1,
+      "tags": [],
+      "title": "ソースと能力 ①",
+      "url": "https://kitchen.example/1"
     }
   ],
   "feed_url": "http://127.0.0.1:18080/feeds/shift_jis.xml",

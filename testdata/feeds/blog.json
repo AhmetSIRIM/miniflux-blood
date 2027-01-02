@@ -2,37 +2,6 @@
   "description": "Notes about <b>plants</b>",
   "entries": [
     {
-      "author": "Ada Green",
-      "comments_url": "https://garden.example/tomatoes#comments",
-      "content": "<p>Use a <strong>big</strong> pot &amp; water it often.</p>",
-      "enclosures": [],
-      "hash": "5dd2c2049246746f932590a04725d9f4ab68e46b730d0b3b1155a941bab20fbf",
-      "language": "en-gb",
-      "published_at": "2006-01-02T22:04:05Z",
-      "reading_time": 0,
-      "tags": [
-        "Balcony, small",
-        "Vegetables"
-      ],
-      "title": "Tomatoes <em>in</em> pots",
-      "url": "https://garden.example/tomatoes"
-    },
-    {
-      "author": "editor@garden.example (Ada Green)",
-      "comments_url": "",
-      "content": "Mint grows <i>everywhere</i>.",
-      "enclosures": [],
-      "hash": "092dec7105db3d376d67cc27f27095ab79b2d399a2a435811ca8f82dc132c177",
-      "language": "en-gb",
-      "published_at": "2006-02-02T13:00:00Z",
-      "reading_time": 0,
-      "tags": [
-        "Hobby"
-      ],
-      "title": "Mint grows everywhere.",
-      "url": "https://garden.example/herbs?kind=mint"
-    },
-    {
       "author": "editor@garden.example (Ada Green)",
       "comments_url": "",
       "content": "The feed gives no date for this one.",
@@ -46,12 +15,43 @@
       "hash": "1129ea8f89c87d2e6f38c962ae2b53b8e891b4fce2140b28c9d9b3a971ce9791",
       "language": "en-gb",
       "published_at": "now",
-      "reading_time": 0,
+      "reading_time": 1,
       "tags": [
         "Hobby"
       ],
       "title": "Soil <1>",
       "url": "https://garden.example/soil"
+    },
+    {
+      "author": "editor@garden.example (Ada Green)",
+      "comments_url": "",
+      "content": "Mint grows <i>everywhere</i>.",
+      "enclosures": [],
+      "hash": "092dec7105db3d376d67cc27f27095ab79b2d399a2a435811ca8f82dc132c177",
+      "language": "en-gb",
+      "published_at": "2006-02-02T13:00:00Z",
+      "reading_time": 1,
+      "tags": [
+        "Hobby"
+      ],
+      "title": "Mint grows everywhere.",
+      "url": "https://garden.example/herbs?kind=mint"
+    },
+    {
+      "author": "Ada Green",
+      "comments_url": "https://garden.example/tomatoes#comments",
+      "content": "<p>Use a <strong>big</strong> pot &amp; water it often.</p>",
+      "enclosures": [],
+      "hash": "5dd2c2049246746f932590a04725d9f4ab68e46b730d0b3b1155a941bab20fbf",
+      "language": "en-gb",
+      "published_at": "2006-01-02T22:04:05Z",
+      "reading_time": 1,
+      "tags": [
+        "Balcony, small",
+        "Vegetables"
+      ],
+      "title": "Tomatoes <em>in</em> pots",
+      "url": "https://garden.example/tomatoes"
     }
   ],
   "feed_url": "https://garden.example/feed.xml",

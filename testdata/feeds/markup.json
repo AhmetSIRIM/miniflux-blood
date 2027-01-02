@@ -4,15 +4,28 @@
     {
       "author": "",
       "comments_url": "",
-      "content": "\n<h2 id=\"start\">Start</h2>\n<p>A <a href=\"https://markup.example/other?x=2\" title=\"Say &#34;hi&#34;\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">link</a>, a <a href=\"#start\">jump</a>,\nand a <a href=\"mailto:writer@markup.example\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">letter</a>.</p>\n<figure><picture><source srcset=\"https://markup.example/wide.webp 2x, https://markup.example/small.webp\" type=\"image/webp\"><img src=\"https://markup.example/small.png\" width=\"20\" alt=\"A lamp\" loading=\"lazy\"></picture></figure>\n<pre><code class=\"language-go\">if a &lt; b &amp;&amp; c { return }</code></pre>\n<table><tr><td colspan=\"2\">One</td><th>Two</th></tr></table>\n<math><mfrac><mi>a</mi><mn>2</mn></mfrac></math>\n",
+      "content": "\n<b>Bold <i>both</i></b><i> slanted</i> <p>open <em>twice</em></p><p><em>again\nlost<table><tr><td>cell</td></tr></table></em></p><em>\n<ul><li>one</li><li>two</li></ul> &lt; &gt; &amp; © &amp;nope; </em>",
       "enclosures": [],
-      "hash": "30bd699b6b035d2e001fe0c38617a71d933b46d355181279147af5c1534641b1",
+      "hash": "9b285065363a806f8123802febf3c4d7d2f2890fb0e250d521acaed330c52b83",
       "language": "",
       "published_at": "now",
-      "reading_time": 0,
+      "reading_time": 1,
       "tags": [],
-      "title": "Harmless content",
-      "url": "https://markup.example/harmless?page=2&part=a+b"
+      "title": "Broken content",
+      "url": "https://markup.example/broken"
+    },
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "\n\n\nOne Two Three\n<img src=\"https://markup.example/x\" loading=\"lazy\">\n\n",
+      "enclosures": [],
+      "hash": "151cf6eb970edcd64ff26ecbd1bfe6fbdf7381df2478983861a0484aeb11ad88",
+      "language": "",
+      "published_at": "now",
+      "reading_time": 1,
+      "tags": [],
+      "title": "Harmful content",
+      "url": "https://markup.example/harmful"
     },
     {
       "author": "",
@@ -30,28 +43,15 @@
     {
       "author": "",
       "comments_url": "",
-      "content": "\n\n\nOne Two Three\n<img src=\"https://markup.example/x\" loading=\"lazy\">\n\n",
+      "content": "\n<h2 id=\"start\">Start</h2>\n<p>A <a href=\"https://markup.example/other?x=2\" title=\"Say &#34;hi&#34;\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">link</a>, a <a href=\"#start\">jump</a>,\nand a <a href=\"mailto:writer@markup.example\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" target=\"_blank\">letter</a>.</p>\n<figure><picture><source srcset=\"https://markup.example/wide.webp 2x, https://markup.example/small.webp\" type=\"image/webp\"><img src=\"https://markup.example/small.png\" width=\"20\" alt=\"A lamp\" loading=\"lazy\"></picture></figure>\n<pre><code class=\"language-go\">if a &lt; b &amp;&amp; c { return }</code></pre>\n<table><tr><td colspan=\"2\">One</td><th>Two</th></tr></table>\n<math><mfrac><mi>a</mi><mn>2</mn></mfrac></math>\n",
       "enclosures": [],
-      "hash": "151cf6eb970edcd64ff26ecbd1bfe6fbdf7381df2478983861a0484aeb11ad88",
+      "hash": "30bd699b6b035d2e001fe0c38617a71d933b46d355181279147af5c1534641b1",
       "language": "",
       "published_at": "now",
-      "reading_time": 0,
+      "reading_time": 1,
       "tags": [],
-      "title": "Harmful content",
-      "url": "https://markup.example/harmful"
-    },
-    {
-      "author": "",
-      "comments_url": "",
-      "content": "\n<b>Bold <i>both</i></b><i> slanted</i> <p>open <em>twice</em></p><p><em>again\nlost<table><tr><td>cell</td></tr></table></em></p><em>\n<ul><li>one</li><li>two</li></ul> &lt; &gt; &amp; © &amp;nope; </em>",
-      "enclosures": [],
-      "hash": "9b285065363a806f8123802febf3c4d7d2f2890fb0e250d521acaed330c52b83",
-      "language": "",
-      "published_at": "now",
-      "reading_time": 0,
-      "tags": [],
-      "title": "Broken content",
-      "url": "https://markup.example/broken"
+      "title": "Harmless content",
+      "url": "https://markup.example/harmless?page=2&part=a+b"
     }
   ],
   "feed_url": "http://127.0.0.1:18080/feeds/markup.xml",

@@ -5,32 +5,14 @@
       "author": "",
       "comments_url": "",
       "content": "",
-      "enclosures": [
-        {
-          "mime_type": "image/*",
-          "size": 0,
-          "url": "http://127.0.0.1:18080/1-small.jpg"
-        },
-        {
-          "mime_type": "image/jpeg",
-          "size": 5000,
-          "url": "http://127.0.0.1:18080/1-large.jpg"
-        },
-        {
-          "mime_type": "video/*",
-          "size": 0,
-          "url": "http://127.0.0.1:18080/1.mp4"
-        }
-      ],
-      "hash": "5a456383896d245bb53b62a232607ce971ecbdc8ca3c20a8a40154cb0685c8ac",
-      "language": "tr-tr",
-      "published_at": "2006-01-02T13:04:05.25Z",
+      "enclosures": [],
+      "hash": "2fa04dbafad976b08b4b9b8acc1c1aadd5cbf1a731fe44bdcec26fc641e21216",
+      "language": "",
+      "published_at": "now",
       "reading_time": 0,
-      "tags": [
-        "Sea"
-      ],
-      "title": "Harbour",
-      "url": "https://pictures.example/1"
+      "tags": [],
+      "title": "https://pictures.example/3",
+      "url": "https://pictures.example/3"
     },
     {
       "author": "",
@@ -60,14 +42,32 @@
       "author": "",
       "comments_url": "",
       "content": "",
-      "enclosures": [],
-      "hash": "2fa04dbafad976b08b4b9b8acc1c1aadd5cbf1a731fe44bdcec26fc641e21216",
-      "language": "",
-      "published_at": "now",
+      "enclosures": [
+        {
+          "mime_type": "image/*",
+          "size": 0,
+          "url": "http://127.0.0.1:18080/1-small.jpg"
+        },
+        {
+          "mime_type": "image/jpeg",
+          "size": 5000,
+          "url": "http://127.0.0.1:18080/1-large.jpg"
+        },
+        {
+          "mime_type": "video/*",
+          "size": 0,
+          "url": "http://127.0.0.1:18080/1.mp4"
+        }
+      ],
+      "hash": "5a456383896d245bb53b62a232607ce971ecbdc8ca3c20a8a40154cb0685c8ac",
+      "language": "tr-tr",
+      "published_at": "2006-01-02T13:04:05.25Z",
       "reading_time": 0,
-      "tags": [],
-      "title": "https://pictures.example/3",
-      "url": "https://pictures.example/3"
+      "tags": [
+        "Sea"
+      ],
+      "title": "Harbour",
+      "url": "https://pictures.example/1"
     }
   ],
   "feed_url": "http://127.0.0.1:18080/feeds/pictures.xml",

@@ -47,6 +47,18 @@ pub fn words(text: str) -> Vec<str> {
     out
 }
 
+/// Returns how many pieces the text has between spaces.
+pub fn count_words(text: str) -> u64 {
+    let count: u64 = 0
+    let was_space = true
+    for char in text.chars() {
+        let is_space = std.text.is_whitespace(char)
+        if was_space && !is_space { count += 1 }
+        was_space = is_space
+    }
+    count
+}
+
 priv fn first_not_space(text: [u8]) -> u64 {
     let at: u64 = 0
     while at < text.len() {

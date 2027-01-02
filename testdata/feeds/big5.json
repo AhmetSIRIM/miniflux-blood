@@ -4,28 +4,28 @@
     {
       "author": "",
       "comments_url": "",
-      "content": "<p>早上的霧很大，船都停在岸邊。</p>",
-      "enclosures": [],
-      "hash": "64314a6ce7179248c39b36dd592710067601a55de2aa6974000bd5c00c2a786c",
-      "language": "",
-      "published_at": "2006-01-01T15:04:05Z",
-      "reading_time": 0,
-      "tags": [],
-      "title": "渡輪與許功蓋",
-      "url": "https://harbor.example/1"
-    },
-    {
-      "author": "",
-      "comments_url": "",
       "content": "<p>一個字變成兩個字元。</p>",
       "enclosures": [],
       "hash": "197e743e0fbe502207d6e581676e5634ea5b1717fe391cfdfc3436382f31cd48",
       "language": "",
       "published_at": "2006-01-02T15:04:05Z",
-      "reading_time": 0,
+      "reading_time": 1,
       "tags": [],
       "title": "兩個字元 Ê̄ê̌",
       "url": "https://harbor.example/2"
+    },
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "<p>早上的霧很大，船都停在岸邊。</p>",
+      "enclosures": [],
+      "hash": "64314a6ce7179248c39b36dd592710067601a55de2aa6974000bd5c00c2a786c",
+      "language": "",
+      "published_at": "2006-01-01T15:04:05Z",
+      "reading_time": 1,
+      "tags": [],
+      "title": "渡輪與許功蓋",
+      "url": "https://harbor.example/1"
     }
   ],
   "feed_url": "http://127.0.0.1:18080/feeds/big5.xml",
