@@ -905,6 +905,9 @@ func compareWithBrokenDatabase(admin *sql.DB, sides []*side, count func(name, di
 			if _, err := admin.Exec("ALTER DATABASE " + name + " WITH ALLOW_CONNECTIONS " + answer); err != nil {
 				return err
 			}
+			// Our own connections would be ended too, and the next query would fail or not, depending on the time.
+			s.store.SetMaxIdleConns(0)
+			defer s.store.SetMaxIdleConns(2)
 			_, err := admin.Exec("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1", name)
 			return err
 		}
