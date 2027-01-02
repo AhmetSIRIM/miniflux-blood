@@ -12,9 +12,9 @@ namespace miniflux_blood.pattern
 // the syntax of Go. In the new pattern every class is a list of characters, so nothing in it has another meaning there.
 //
 // What this patch affects, side effects included: Every rule of a user that has a pattern. Looking for one takes time that
-// grows with the pattern times the text, as in Go. What stays different from Go: the package has smaller limits, so a
-// pattern that is very long, or that has many groups inside of each other, is not valid here. Every pattern that is valid
-// finds what it finds in Go.
+// grows with the pattern times the text, as in Go. What stays different from Go: the package has smaller limits, and they
+// count for the new pattern, in which a class such as `\pL` is long. So a large pattern, or one with many groups inside of each
+// other, can be refused here. Every pattern that is valid finds what it finds in Go.
 //
 // Remove this patch when Blood fixes: https://github.com/anomalyco/blood/issues/1623
 

@@ -90,5 +90,15 @@ test "a pattern that the package for patterns cannot take is not valid" {
     assert is_valid("${"(a|".repeat(30)}b${")".repeat(30)}")
     assert !is_valid("${"(a|".repeat(100)}b${")".repeat(100)}")
     assert !is_valid("a".repeat(1_100_000))
+    // The limit counts for the new pattern, in which every class is written out.
+    for (pattern, most) in [("a", MAX_BYTES), (" ", MAX_BYTES), (r"\.", MAX_BYTES / 2), ("(?i:a)", MAX_BYTES / 4)] {
+        assert is_valid(pattern.repeat(most)) && !is_valid(pattern.repeat(most + 1))
+    }
+    assert is_valid("\\pL".repeat(220)) && !is_valid("\\pL".repeat(230))
+    assert is_valid("\\pL{1000}".repeat(200)) && !is_valid("\\pL{1000}".repeat(230))
+    for (opening, inside, closing, most) in [("(a|", "b", ")", 31u64), ("(?:a", "b", ")*", 31), ("(a|", "\\b", ")", 30), ("(a|", "\\B", ")", 29)] {
+        assert is_valid("${opening.repeat(most)}$inside${closing.repeat(most)}")
+        assert !is_valid("${opening.repeat(most + 1)}$inside${closing.repeat(most + 1)}")
+    }
     assert !is_valid("[\\pL]".repeat(30_000)) && !is_valid("[\\pL\\PL]".repeat(2000))
 }

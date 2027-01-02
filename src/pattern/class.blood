@@ -62,13 +62,19 @@ priv fn text_of(ranges: [(u32, u32)]) -> str {
     if out == "" { r"[^\x{0}-\x{10ffff}]" } else { "[$out]" }
 }
 
-/// Writes a character so that it has no special meaning.
+/// The printable characters of ASCII that have a meaning in a pattern or in a class.
+priv const SPECIAL: str = r"\^$.|?*+()[]{}-&~#"
+
+/// Writes a character so that it has no special meaning, and as short as possible because a pattern can only have so many bytes.
 priv fn character_text(character: u32) -> str {
     let out = ""
-    if character >= 0xa0 || (character < 0x80 && std.text.is_ascii_alnum(character.to_u8())) { out.push_scalar(character) } else {
+    if character < ' ' || (character >= 0x7f && character < 0xa0) {
         out.push(r"\x{")
         out.push(std.text.fmt_hex_u64(character.to_u64(), 1))
         out.push("}")
+        return out
     }
+    if character < 0x80 && std.bytes.find_byte(SPECIAL, 0, SPECIAL.len(), character.to_u8()) < SPECIAL.len() { out.push("\\") }
+    out.push_scalar(character)
     out
 }
