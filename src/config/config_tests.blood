@@ -27,7 +27,7 @@ test "the path of BASE_URL has no slash at the end" {
 }
 
 test "a text that is no UTF-8 is refused, and not changed" {
-    for name in ["ADMIN_USERNAME", "ADMIN_PASSWORD", "ADMIN_PASSWORD_FILE", "BASE_URL", "MAINTENANCE_MESSAGE"] {
+    for name in ["ADMIN_USERNAME", "ADMIN_PASSWORD", "ADMIN_PASSWORD_FILE", "BASE_URL", "HTTP_CLIENT_USER_AGENT", "MAINTENANCE_MESSAGE"] {
         provide { std.sys.Env.Test, std.sys.Fs.Empty } {
             std.sys.Env.Test.set_bytes(name, b"pass\xffword")?
             let found = match try Config.from_environment() { .Ok(_) => "none", .Err(failure) => failure.message }
@@ -59,6 +59,8 @@ test "a wrong value is refused in the words of Miniflux" {
     for (name, value, expected) in [
         ("HTTP_SERVER_TIMEOUT", "0", "invalid value for key HTTP_SERVER_TIMEOUT: value must be greater or equal than 1"),
         ("HTTP_SERVER_TIMEOUT", "abc", "invalid value for key HTTP_SERVER_TIMEOUT: value must be an integer"),
+        ("HTTP_CLIENT_TIMEOUT", "0", "invalid value for key HTTP_CLIENT_TIMEOUT: value must be greater or equal than 1"),
+        ("HTTP_CLIENT_MAX_BODY_SIZE", "-1", "invalid value for key HTTP_CLIENT_MAX_BODY_SIZE: value must be greater or equal than 1"),
         ("HTTP_SERVER_MAX_BODY_SIZE", "0", "invalid value for key HTTP_SERVER_MAX_BODY_SIZE: value must be greater or equal than 1"),
         ("PORT", "65536", "invalid value for key PORT: value must be between 1 and 65535"),
         ("LOG_LEVEL", "loud", "invalid value for key LOG_LEVEL: value must be one of: debug, info, warning, error"),
@@ -71,5 +73,32 @@ test "what this server does not have is refused, and not ignored" {
     for (name, value) in [("CERT_DOMAIN", "example.com"), ("CERT_FILE", "/a"), ("KEY_FILE", "/a"), ("DISABLE_HTTP_SERVICE", "1"), ("LOG_DATE_TIME", "1"), ("LOG_FORMAT", "json"), ("LOG_FILE", "/a"), ("TRUSTED_REVERSE_PROXY_NETWORKS", "10.0.0.0/8"), ("AUTH_PROXY_HEADER", "X-User")] {
         assert refusal([(name.clone(), value.clone())]).contains(name)
         assert refusal([(name.clone(), value.clone())]).contains("not supported")
+    }
+}
+
+test "the settings for the requests to other servers have the units and defaults of Miniflux" {
+    let defaults = read_all([("HTTP_CLIENT_USER_AGENT", ""), ("HTTP_CLIENT_PROXY", ""), ("HTTP_CLIENT_PROXIES", "")])?
+    assert defaults.fetching.timeout_ms == 20_000 && defaults.fetching.max_bytes == 15_728_640 && defaults.fetching.user_agent.starts_with("Mozilla/5.0") && !defaults.allows_private_networks
+    assert !defaults.fetching.proxies.rotates && !defaults.fetching.proxies.has_application_proxy
+    let changed = read_all([("HTTP_CLIENT_TIMEOUT", "3"), ("HTTP_CLIENT_MAX_BODY_SIZE", "2"), ("HTTP_CLIENT_USER_AGENT", "reader"), ("FETCHER_ALLOW_PRIVATE_NETWORKS", "1")])?
+    assert changed.fetching.timeout_ms == 3000 && changed.fetching.max_bytes == 2_097_152 && changed.fetching.user_agent == "reader" && changed.allows_private_networks
+    assert read_all([("HTTP_CLIENT_TIMEOUT", "9223372036854775807")])?.fetching.timeout_ms == std.u64.MAX
+}
+
+test "a proxy in the settings is never forgotten, and a mistake in it does not show its password" {
+    assert read_all([("HTTP_CLIENT_PROXY", "http://proxy.example:8080")])?.fetching.proxies.has_application_proxy
+    assert read_all([("HTTP_CLIENT_PROXIES", "http://a.example, http://b.example")])?.fetching.proxies.rotates
+    for name in ["HTTP_CLIENT_PROXY", "HTTP_CLIENT_PROXIES"] {
+        for address in ["http://ada:secret@proxy.example:port", "http://ada:secret<@proxy.example", "http://ada:secret%zz@proxy.example", "http://ada:secret\u{1}@proxy.example", "://ada:secret@proxy.example"] {
+            let message = refusal([(name.clone(), address.clone())])
+            assert message != "none" && !message.contains("secret")
+        }
+    }
+    for name in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+        provide { std.sys.Env.Test, std.sys.Fs.Empty } {
+            std.sys.Env.Test.set(name, "http://proxy.example")
+            let proxies = Config.from_environment()?.fetching.proxies
+            assert proxies.takes_http == (name.ascii_lower_str() == "http_proxy") && proxies.takes_https == (name.ascii_lower_str() == "https_proxy")
+        }
     }
 }

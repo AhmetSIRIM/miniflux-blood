@@ -24,6 +24,27 @@ pub enum Need {
     Password,
 }
 
+/// What takes long after the login, and would keep the others waiting.
+@derive(Copy, Eq)
+pub enum LongWork {
+    /// Ask the server of a feed, which can take as long as it wants within the time for that.
+    Feed,
+    /// Check settings with many patterns.
+    Check,
+}
+
+/// A request of somebody who is logged in.
+pub struct Visit {
+    pub request: Request,
+    pub user: miniflux_blood.storage.User,
+    /// When the work on it began.
+    pub start: u64,
+    /// Whether the next request can come over the same connection, as far as that is known.
+    pub keeps_open: bool,
+}
+
+pub enum Entrance { Answered(Reply), In(Visit) }
+
 /// Returns the path without its escapes, to compare it with the one of a page. An escaped slash never counts as one.
 pub fn route_of(escaped_path: str) -> str {
     std.text.join([miniflux_blood.text.from_bytes(miniflux_blood.url.plain_path(segment) ?? []).replace("/", "%2F") for segment in escaped_path.split("/")], "/")
@@ -72,23 +93,44 @@ priv fn finished(request: Request, site: Site, start: u64, move reply: Reply) ->
     reply
 }
 
-/// Answers a request with this body that came at this time of the clock. It waits for the database if it has to, and before that for one
-/// of its connections, of which `free` counts those that nobody uses.
+/// Answers a request that came at this time of the clock, or logs its user in. It waits for the database if it has to, and
+/// before that for one of its connections, of which `free` counts those that nobody uses.
 ///
 /// The pool could also wait for one, but nothing can end that.
-pub fn answer(move request: Request, body: [u8], site: Site, came_at: u64, free: std.sync.Semaphore) -> Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+pub fn enter_page(move request: Request, body: [u8], site: Site, came_at: u64, free: std.sync.Semaphore) -> Entrance needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.tasks.Tasks } {
     let start = std.sys.Clock.now()
     // Without a length, Go only knows that the body is empty when it reads it.
     let keeps_open = request.can_skip(body.len) && !(request.expects_continue && request.is_chunked)
     let reply = match begin(mut request, site) {
         .Nothing(reply) => reply,
-        .Page | .Password => finished(request, site, start, miniflux_blood.api.answer(request, body, site, free, mut keeps_open)),
+        .Page | .Password => match miniflux_blood.api.log_in(request, site, free) {
+            .Ok(user) => return .In(Visit { request, user, start, keeps_open }),
+            .Err(reply) => finished(request, site, start, move reply),
+        },
         .Check => {
             let reply = readiness(came_at, free)
             if route_of(request.escaped_path) == "/healthcheck" { finished(request, site, start, move reply) } else { reply }
         },
     }
-    if !keeps_open { reply.set("Connection", "close") }
+    .Answered(closed_if(!keeps_open, move reply))
+}
+
+/// Answers a request of a user. It waits for a connection as `enter_page` does, and for a turn of the user
+/// before it works on a feed.
+pub fn answer_visit(move visit: Visit, body: [u8], site: Site, free: std.sync.Semaphore, turns: miniflux_blood.handler.Turns) -> Reply needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let Visit { request, user, start, keeps_open } = move visit
+    let reply = miniflux_blood.api.answer(request, body, site, user, free, turns, mut keeps_open)
+    closed_if(!keeps_open, finished(request, site, start, move reply))
+}
+
+/// Sends a user away because too many others wait.
+pub fn answer_overloaded(move visit: Visit, site: Site) -> Reply needs { std.Log, std.sys.Clock } {
+    let Visit { request, start, keeps_open, .. } = move visit
+    closed_if(!keeps_open, finished(request, site, start, miniflux_blood.api.overloaded(request)))
+}
+
+priv fn closed_if(closes: bool, move reply: Reply) -> Reply {
+    if closes { reply.set("Connection", "close") }
     reply
 }
 

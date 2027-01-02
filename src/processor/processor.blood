@@ -42,7 +42,7 @@ pub fn process(mut feed: miniflux_blood.feed.Feed, settings: Settings = Settings
         entry.url = address_rule.apply(entry.url)
         entry.content = miniflux_blood.html.sanitize(entry.url, entry.content, mut room, options) catch {
             miniflux_blood.html.Unreadable { reason } => {
-                std.sys.Stdio.eprintln("the content of ${std.json.encode(entry.url)} is left out: $reason")
+                std.sys.Stdio.eprintln("the content of ${std.json.encode(miniflux_blood.url.redacted(entry.url))} is left out: $reason")
                 ""
             },
         }

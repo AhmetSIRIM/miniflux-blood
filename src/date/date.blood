@@ -215,6 +215,8 @@ pub fn ZonedMoment.of_clock(text: str) -> Option<ZonedMoment> {
     .Some(ZonedMoment { moment, offset: 0 })
 }
 
+pub fn ZonedMoment.of(moment: Moment) -> ZonedMoment { ZonedMoment { moment, offset: 0 } }
+
 /// Takes what the clock shows as the time in the zone, or in the one of the computer without one. A time that the clock
 /// shows twice when it is set back is the one that Go takes.
 pub fn ZonedMoment.settle_in(mut at: ZonedMoment, zone: Option<time.TimeZone>) needs { std.sys.Clock } {
@@ -239,8 +241,11 @@ pub fn ZonedMoment.for_database(at: ZonedMoment) -> str {
     let shown = Moment { seconds: at.moment.seconds + at.offset, nanos: at.moment.nanos }.text()
     let size = at.offset.abs()
     let offset = "${if at.offset < 0 { "-" } else { "+" }}${padded(size / 3600, 2)}:${padded(size / 60 % 60, 2)}:${padded(size % 60, 2)}"
-    let clock = shown[0..shown.len() - 1]
-    if clock.starts_with("0000-") { "0001${clock[4..clock.len()]}$offset BC" } else { "$clock$offset" }
+    let is_negative = shown.starts_with("-")
+    let clock = shown[(if is_negative { 1 } else { 0 })..shown.len() - 1].clone()
+    let .Some((year, rest)) = miniflux_blood.text.cut(clock, "-") else { return "$clock$offset" }
+    let .Some(number): Option<i64> = try std.num.parse_i64(year) else { return "$clock$offset" }
+    if is_negative || number == 0 { "${padded(number + 1, 4)}-$rest$offset BC" } else { "$clock$offset" }
 }
 
 impl std.Json for ZonedMoment {

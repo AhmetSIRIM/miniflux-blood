@@ -35,6 +35,12 @@ pub fn category(user_id: i64, id: i64) -> Option<Category> needs { sql.Db, sql.p
     sql.query_opt<Category>(query, [sql.int(user_id), sql.int(id)]) catch { e => fail Failure { message: "store: unable to fetch category: ${miniflux_blood.database.reason(e, query)}" } }
 }
 
+/// Returns the category that comes first by its title, for a feed that names none.
+pub fn first_category(user_id: i64) -> Option<Category> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "SELECT id, user_id, title, hide_globally FROM categories WHERE user_id=$$1 ORDER BY title ASC LIMIT 1"
+    sql.query_opt<Category>(query, [sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to fetch category: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
 pub fn categories(user_id: i64) -> Vec<Category> needs { sql.Db, sql.pg.Pg } fails { Failure } {
     let query = "SELECT id, user_id, title, hide_globally FROM categories WHERE user_id=$$1 ORDER BY title ASC"
     sql.query_as<Category>(query, [sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to fetch categories: ${miniflux_blood.database.reason(e, query)}" } }

@@ -33,9 +33,18 @@ priv fn request(method: str, path: str, headers: Vec<(str, str)>) -> miniflux_bl
 /// The name "admin" and the password "password".
 priv const LOGIN: (str, str) = ("Authorization", "Basic YWRtaW46cGFzc3dvcmQ=")
 
+/// Logs in and answers, at once.
+priv fn answer_all(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply
+    needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
+    let turns = miniflux_blood.handler.Turns.new(1, 1, 0)
+    defer turns.release()
+    match log_in(request, site, free) { .Ok(user) => answer(request, body, site, user, free, turns, mut keeps_open), .Err(reply) => reply }
+}
+
 priv fn outcome(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
     let keeps_open = true
-    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Random.Fixed } { early_answer(request, site) ?? answer(request, [], site, std.sync.Semaphore.new(1), mut keeps_open) }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Random.Fixed } { early_answer(request, site) ?? answer_all(request, [], site, std.sync.Semaphore.new(1), mut keeps_open) }
 }
 
 test "a browser may ask from every website" {
@@ -145,7 +154,7 @@ priv fn outcome_of(method: str, path: str, body: str, is_admin: bool, move rows:
     for found in move rows { sql.RecorderCtrl.push_rows(found) }
     let asked = request(method, path, [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
     let keeps_open = true
-    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } { early_answer(asked, site([])) ?? answer(asked, std.bytes.of_str(body), site([]), std.sync.Semaphore.new(1), mut keeps_open) }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.sys.Fs.Empty } { early_answer(asked, site([])) ?? answer_all(asked, std.bytes.of_str(body), site([]), std.sync.Semaphore.new(1), mut keeps_open) }
 }
 
 test "a user without rights learns nothing about the others" {
@@ -185,7 +194,7 @@ priv layer SaboteurRandom(free: std.sync.Semaphore): std.sys.Random {
 
 /// The status after a request that needs a new hash. The database first gives the caller, and then these rows.
 priv fn status_with_hash(method: str, path: str, body: str, move found: sql.Rows, free: view std.sync.Semaphore) -> u16 {
-    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Clock.Fixed, std.sys.Fs.Empty, SaboteurRandom(free) } {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Clock.Fixed, std.sys.Fs.Empty, SaboteurRandom(free), http.Client.Stub(http.ClientStubConfig.empty()) } {
         sql.RecorderCtrl.push_rows(row_of_user(1, true))
         sql.RecorderCtrl.push_rows(found)
         sql.RecorderCtrl.push_begin(1)
@@ -194,7 +203,7 @@ priv fn status_with_hash(method: str, path: str, body: str, move found: sql.Rows
         sql.RecorderCtrl.push_commit_ok()
         let asked = request(method, path, [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
         let keeps_open = true
-        answer(asked, std.bytes.of_str(body), site([]), free, mut keeps_open).status
+        answer_all(asked, std.bytes.of_str(body), site([]), free, mut keeps_open).status
     }
 }
 
@@ -207,7 +216,7 @@ test "nobody waits for a connection while a password is hashed" {
 test "another method for a page is answered with those that it has" {
     for (path, allowed) in [("/v1/users", "GET, HEAD, POST"), ("/v1/users/1", "DELETE, GET, HEAD, PUT"), ("/v1/users/1/mark-all-as-read", "PUT"), ("/v1/api-keys/1", "DELETE"),
         ("/v1/categories", "GET, HEAD, POST"), ("/v1/categories/1", "DELETE, PUT"), ("/v1/categories/1/mark-all-as-read", "PUT"),
-        ("/v1/categories/1/feeds", "GET, HEAD"), ("/v1/feeds", "GET, HEAD"), ("/v1/feeds/1", "DELETE, GET, HEAD, PUT"), ("/v1/feeds/counters", "DELETE, GET, HEAD, PUT"), ("/v1/feeds/1/mark-all-as-read", "PUT"),
+        ("/v1/categories/1/feeds", "GET, HEAD"), ("/v1/feeds", "GET, HEAD, POST"), ("/v1/feeds/1", "DELETE, GET, HEAD, PUT"), ("/v1/feeds/counters", "DELETE, GET, HEAD, PUT"), ("/v1/feeds/1/mark-all-as-read", "PUT"),
         ("/v1/feeds/1/icon", "GET, HEAD"), ("/v1/icons/1", "GET, HEAD")] {
         provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
             let reply = outcome_of("PATCH", path, "", true, [])
@@ -220,7 +229,7 @@ test "another method for a page is answered with those that it has" {
 test "only pages that read a body refuse one that is too long" {
     for (method, path, refuses) in [("POST", "/v1/users", true), ("PUT", "/v1/users/1", true), ("POST", "/v1/api-keys", true), ("GET", "/v1/users", false), ("PUT", "/v1/users/1/mark-all-as-read", false),
         ("POST", "/v1/categories", true), ("PUT", "/v1/categories/1", true), ("GET", "/v1/categories", false), ("DELETE", "/v1/categories/1", false), ("PUT", "/v1/categories/1/mark-all-as-read", false),
-        ("PUT", "/v1/feeds/1", true), ("PUT", "/v1/feeds/counters", true), ("GET", "/v1/feeds/1", false), ("DELETE", "/v1/feeds/1", false), ("PUT", "/v1/feeds/1/mark-all-as-read", false), ("PUT", "/v1/feeds/refresh", false)] {
+        ("POST", "/v1/feeds", true), ("GET", "/v1/feeds", false), ("PUT", "/v1/feeds/1", true), ("PUT", "/v1/feeds/counters", true), ("GET", "/v1/feeds/1", false), ("DELETE", "/v1/feeds/1", false), ("PUT", "/v1/feeds/1/mark-all-as-read", false), ("PUT", "/v1/feeds/refresh", false)] {
         provide { std.Log.Null } {
             let asked = request(method, path, [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
             asked.body_length = 1_048_577
@@ -233,13 +242,13 @@ test "only pages that read a body refuse one that is too long" {
 
 /// The answer to a body for a new key, and whether the connection stays open.
 priv fn outcome_of_body(body: str, is_announced: bool) -> (str, bool) {
-    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Random.Fixed } {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
         sql.RecorderCtrl.push_rows(row_of_user(1, true))
         for _ in 0..2 { sql.RecorderCtrl.push_exec(1) }
         let asked = request("POST", "/v1/api-keys", [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
         if is_announced { asked.body_length = body.len() } else { asked.is_chunked = true }
         let keeps_open = true
-        let reply = answer(asked, std.bytes.of_str(body), site([("HTTP_SERVER_MAX_BODY_SIZE", "1")]), std.sync.Semaphore.new(1), mut keeps_open)
+        let reply = answer_all(asked, std.bytes.of_str(body), site([("HTTP_SERVER_MAX_BODY_SIZE", "1")]), std.sync.Semaphore.new(1), mut keeps_open)
         (miniflux_blood.text.from_bytes(reply.body), keeps_open)
     }
 }
@@ -275,12 +284,12 @@ priv layer SaboteurFs(free: std.sync.Semaphore, unread: std.sync.Semaphore): std
 
 /// The answer to an administrator in Kathmandu when the database then gives these rows.
 priv fn text_in_kathmandu(path: str, move found: sql.Rows, free: view std.sync.Semaphore, unread: view std.sync.Semaphore) -> str needs { std.sys.Fs } {
-    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, SaboteurFs(free, unread) } {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, SaboteurFs(free, unread), http.Client.Stub(http.ClientStubConfig.empty()) } {
         sql.RecorderCtrl.push_rows(row_of_user(1, true, "Asia/Kathmandu"))
         for _ in 0..2 { sql.RecorderCtrl.push_exec(1) }
         sql.RecorderCtrl.push_rows(found)
         let keeps_open = true
-        miniflux_blood.text.from_bytes(answer(request("GET", path, [("X-Auth-Token", "key")]), [], site([]), free, mut keeps_open).body)
+        miniflux_blood.text.from_bytes(answer_all(request("GET", path, [("X-Auth-Token", "key")]), [], site([]), free, mut keeps_open).body)
     }
 }
 

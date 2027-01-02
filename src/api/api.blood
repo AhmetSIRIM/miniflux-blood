@@ -13,14 +13,14 @@ priv const VERSION: str = "2.3.7"
 priv enum Page {
     AllUsers, NewUser, OneUser, ChangedUser, RemovedUser, AllMarkedAsRead, CurrentUser, IntegrationsStatus, Version, ApiKeys, NewApiKey, RemovedApiKey,
     AllCategories, NewCategory, ChangedCategory, RemovedCategory, CategoryMarkedAsRead,
-    AllFeeds, FeedCounters, FeedsOfCategory, OneFeed, ChangedFeed, RemovedFeed, FeedMarkedAsRead, IconOfFeed, Icon,
+    AllFeeds, NewFeed, FeedCounters, FeedsOfCategory, OneFeed, ChangedFeed, RemovedFeed, FeedMarkedAsRead, IconOfFeed, Icon,
     /// One that Miniflux has. Without it here, another pattern would fit its path.
     Missing,
 }
 
 /// The pages with their methods. "{id}" stands for any text but none, so a path with a word in its place comes before it.
 /// A page for GET also answers HEAD.
-priv const PAGES: [(str, str, Page); 27] = [
+priv const PAGES: [(str, str, Page); 28] = [
     ("GET", "/v1/users", .AllUsers),
     ("POST", "/v1/users", .NewUser),
     ("GET", "/v1/users/{id}", .OneUser),
@@ -40,6 +40,7 @@ priv const PAGES: [(str, str, Page); 27] = [
     ("PUT", "/v1/categories/{id}/mark-all-as-read", .CategoryMarkedAsRead),
     ("GET", "/v1/categories/{id}/feeds", .FeedsOfCategory),
     ("GET", "/v1/feeds", .AllFeeds),
+    ("POST", "/v1/feeds", .NewFeed),
     ("GET", "/v1/feeds/counters", .FeedCounters),
     ("GET", "/v1/feeds/{id}", .OneFeed),
     ("PUT", "/v1/feeds/refresh", .Missing),
@@ -79,7 +80,7 @@ pub fn early_answer(request: miniflux_blood.server.Request, site: miniflux_blood
 
 /// Whether the page reads the body of the request.
 pub fn reads_body(request: miniflux_blood.server.Request) -> bool {
-    page_of(request.method, miniflux_blood.server.route_of(request.escaped_path)) is .Some(.NewUser | .ChangedUser | .NewApiKey | .NewCategory | .ChangedCategory | .ChangedFeed)
+    page_of(request.method, miniflux_blood.server.route_of(request.escaped_path)) is .Some(.NewUser | .ChangedUser | .NewApiKey | .NewCategory | .ChangedCategory | .NewFeed | .ChangedFeed)
 }
 
 priv fn page_of(asked: str, path: str) -> Option<Page> {
@@ -98,6 +99,17 @@ priv fn fits(path: str, pattern: str) -> bool {
     true
 }
 
+/// The largest body of settings whose check needs no worker for long requests.
+priv const SHORT_BODY: u64 = 4096
+
+/// What takes long in the answer to a request with a body of this length, or none.
+pub fn long_work(request: miniflux_blood.server.Request, body_length: u64) -> Option<miniflux_blood.server.LongWork> {
+    match page_of(request.method, miniflux_blood.server.route_of(request.escaped_path)) {
+        .Some(.NewFeed) => .Some(.Feed),
+        _ => if reads_body(request) && body_length > SHORT_BODY { .Some(.Check) } else { .None },
+    }
+}
+
 /// Whether the answer to a request that `early_answer` left takes long, because it compares or computes the hash of a
 /// password.
 pub fn needs_hash(request: miniflux_blood.server.Request) -> bool {
@@ -107,11 +119,9 @@ pub fn needs_hash(request: miniflux_blood.server.Request) -> bool {
 /// Whether the request has a password to check, and not a key.
 priv fn has_password(request: miniflux_blood.server.Request) -> bool { request.value("X-Auth-Token").len() == 0 }
 
-/// Answers a request with this body that `early_answer` left. It waits for one of the connections to the database that `free`
-/// counts. A page that reads the body changes `keeps_open`, which says whether the next request can come over the same connection.
-pub fn answer(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply
-    needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
-{
+/// Logs the user of a request in that `early_answer` left, or returns the answer if that does not work. It waits for one of
+/// the connections to the database that `free` counts.
+pub fn log_in(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, free: std.sync.Semaphore) -> Result<miniflux_blood.storage.User, miniflux_blood.server.Reply> needs { sql.Db, sql.pg.Pg, std.Log } {
     let login: Result<miniflux_blood.storage.User, miniflux_blood.server.Reply> = match attempt_of(request, !site.config.disables_local_auth) {
         .Key(token) => free.with_permit(1) { log_in_with_key(request, token) },
         .Password(username, password) => {
@@ -120,10 +130,20 @@ pub fn answer(request: miniflux_blood.server.Request, body: [u8], site: miniflux
         },
         .Hopeless(mistake) => .Err(refusal(request, mistake)),
     }
-    let reply = match move login {
-        .Ok(user) => page_for(request, body, site, user, free, mut keeps_open),
-        .Err(refusal) => refusal,
-    }
+    match move login { .Ok(user) => .Ok(user), .Err(reply) => .Err(with_common_headers(request, move reply)) }
+}
+
+/// Answers a request of this user with this body. It waits for a connection as `log_in` does. A page that reads the body
+/// changes `keeps_open`, which says whether the next request can come over the same connection.
+pub fn answer(
+    request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user: miniflux_blood.storage.User, free: std.sync.Semaphore, turns: miniflux_blood.handler.Turns, mut keeps_open: bool,
+) -> miniflux_blood.server.Reply needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    with_common_headers(request, page_for(request, body, site, user, free, turns, mut keeps_open))
+}
+
+pub fn overloaded(request: miniflux_blood.server.Request) -> miniflux_blood.server.Reply needs { std.Log } { with_common_headers(request, miniflux_blood.server.overloaded(request)) }
+
+priv fn with_common_headers(request: miniflux_blood.server.Request, move reply: miniflux_blood.server.Reply) -> miniflux_blood.server.Reply {
     // Miniflux sends it with every answer after this way to log in, also when that worked.
     if has_password(request) { ask_for_password(mut reply) }
     with_access_headers(reply)
@@ -138,8 +158,8 @@ priv fn with_access_headers(move reply: miniflux_blood.server.Reply) -> miniflux
 
 priv fn ask_for_password(mut reply: miniflux_blood.server.Reply) { reply.set("WWW-Authenticate", "Basic realm=\"Restricted\"") }
 
-priv fn page_for(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user: miniflux_blood.storage.User, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply
-    needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+priv fn page_for(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user: miniflux_blood.storage.User, free: std.sync.Semaphore, turns: miniflux_blood.handler.Turns, mut keeps_open: bool) -> miniflux_blood.server.Reply
+    needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
 {
     let path = miniflux_blood.server.route_of(request.escaped_path)
     let .Some(page) = page_of(request.method, path) else { return no_page(path) }
@@ -166,6 +186,7 @@ priv fn page_for(request: miniflux_blood.server.Request, body: [u8], site: minif
         .AllFeeds => all_feeds(request, user.id, free),
         .FeedCounters => feed_counters(request, user.id, free),
         .FeedsOfCategory => feeds_of_category(request, user.id, free),
+        .NewFeed => new_feed(request, body, site, user, free, turns, mut keeps_open),
         .ChangedFeed => changed_feed(request, body, site, user.id, free, mut keeps_open),
         .OneFeed => one_feed(request, user.id, free),
         .RemovedFeed => free.with_permit(1) { removed_feed(request, user.id) },

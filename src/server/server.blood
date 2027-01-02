@@ -24,9 +24,8 @@ priv const CLOSING: str = "X-Closing"
 /// connection instead of sending a large one.
 priv const MAX_MESSAGE: u64 = 0xffff_ffff
 
-/// How many checks of the database run at once, for each address. Another one waits, but not for longer than a check may
-/// take.
-priv const CHECKERS: u64 = 4
+/// The status that stands for no answer yet, when the request went to a line for long requests.
+priv const LATER: u16 = 0
 
 /// Each client needs an open file, and below this many a few of them can keep the others out.
 priv const FEW_FILES: u64 = 4096
@@ -171,36 +170,88 @@ priv fn run(servers: std.sync.Channel<http.BoundServer>, address: str, pool: sql
     needs { crypto.Crypto, std.Log, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
     fails { Failure }
 {
-    // Miniflux has no limit for the requests that it works on, but each of them waits for a connection to the database or
-    // for a processor, which checks a password. With both, as many passwords are checked at once as Miniflux does, and
-    // they do not take the place of a request that has a key.
-    let limit = http.WorkerPool.max_workers() / site.config.listen_addresses.len()
-    let processors = std.tasks.Tasks.width()
-    let count = std.num.min(pool.stats().max_size, std.u64.saturating_sub(limit, CHECKERS + processors) / 2)
-    let pages = workers(count)?
-    defer pages.release()
-    let passwords = workers(count + processors)?
-    defer passwords.release()
-    let checks = workers(CHECKERS)?
-    defer checks.release()
+    let crew = Crew.new(http.WorkerPool.max_workers() / site.config.listen_addresses.len(), pool.stats().max_size)?
+    defer crew.release()
     let answers: std.sync.Channel<http.OffloadResult<http.Outcome>> = std.sync.Channel.new(0)
     defer answers.close_drain { move _answer => () }
     let wake = std.sync.Mutex.new(http.OffloadWake.none())
     defer wake.into_inner().release()
+    run_crew(servers, address, pool, free, site, stop, waiting, crew, answers, wake)?
+}
+
+/// The workers of one server.
+priv struct Crew {
+    priv pages: http.WorkerPool,
+    priv passwords: http.WorkerPool,
+    /// For the checks of the database.
+    priv probes: http.WorkerPool,
+    /// Servers that are slow need no processor, and checks nothing else. So one of these must not wait for the other.
+    priv feeds: Line,
+    priv checks: Line,
+    /// For the work on new feeds before and after they are fetched.
+    priv turns: miniflux_blood.handler.Turns,
+}
+
+priv fn Crew.new(limit: u64, connections: u64) -> Crew needs { std.tasks.Tasks } fails { Failure } {
+    let processors = std.tasks.Tasks.width()
+    let counts = worker_counts(limit, connections, processors)
+    let pages = workers(counts.pages)?
+    errdefer pages.release()
+    let passwords = workers(counts.passwords)?
+    errdefer passwords.release()
+    Crew {
+        probes: workers(counts.probes)?, pages, passwords, feeds: Line.new(line_limits(counts.fetches, 4)), checks: Line.new(line_limits(counts.checks, 2)),
+        // Nobody waits for a turn but the workers of the line for feeds.
+        turns: miniflux_blood.handler.Turns.new(std.num.max(processors / 4, 2), counts.fetches, PATIENCE),
+    }
+}
+
+priv fn Crew.close(crew: Crew) {
+    crew.pages.close()
+    crew.passwords.close()
+    crew.probes.close()
+    crew.feeds.close()
+    crew.checks.close()
+}
+
+priv fn Crew.release(move crew: Crew) {
+    let Crew { pages, passwords, probes, feeds, checks, turns } = move crew
+    pages.release()
+    passwords.release()
+    probes.release()
+    feeds.release()
+    checks.release()
+    turns.release()
+}
+
+/// How many requests have no answer yet.
+priv fn Crew.in_flight(crew: Crew) -> u64 { crew.pages.in_flight() + crew.passwords.in_flight() + crew.probes.in_flight() + crew.feeds.in_flight() + crew.checks.in_flight() }
+
+priv fn run_crew(
+    servers: std.sync.Channel<http.BoundServer>, address: str, pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site, stop: Stop, waiting: std.sync.Mutex<miniflux_blood.log.Waiting>, crew: Crew,
+    answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>,
+)
+    needs { crypto.Crypto, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
+    fails { Failure }
+{
     let server = servers.recv() catch { std.sync.ChannelClosed { .. } => fail Failure { message: "HTTP server was taken twice" } }
-    provide { http.SseHub.None } {
-        provide { Work(pool, free, site) } {
+    let allow_private_ips = site.config.allows_private_networks
+    provide {
+        http.SseHub.None, http.DnsLookup, miniflux_blood.fetch.PublicLookup(allow_private_ips),
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips, max_idle_per_host: 0 }),
+    } {
+        provide { Work(pool, free, site, crew) } {
             scope {
-                let working = fork { pages.run() }
-                let comparing = fork { passwords.run() }
-                let checking = fork { checks.run() }
-                let mistake = take_requests(move server, pages, passwords, checks, answers, wake, site)
-                pages.close()
-                passwords.close()
-                checks.close()
+                let working = fork { crew.pages.run() }
+                let comparing = fork { crew.passwords.run() }
+                let probing = fork { crew.probes.run() }
+                let fetching = fork { run_line(crew.feeds, pool, free, crew.turns, site, answers, wake) }
+                let checking = fork { run_line(crew.checks, pool, free, crew.turns, site, answers, wake) }
+                let mistake = take_requests(move server, crew, answers, wake, site)
+                crew.close()
                 if mistake != "" { std.Log.error("HTTP server stopped: $mistake"); end(waiting, 1) }
                 let is_late = false
-                while pages.in_flight() + passwords.in_flight() + checks.in_flight() > 0 && !is_late {
+                while crew.in_flight() > 0 && !is_late {
                     std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => break }
                     is_late = std.sys.Clock.now() > stop.at.load(.Relaxed)
                 }
@@ -210,18 +261,68 @@ priv fn run(servers: std.sync.Channel<http.BoundServer>, address: str, pool: sql
                 let _ = stop.missing.fetch_sub(1, .AcqRel)
                 working.join_ok()
                 comparing.join_ok()
+                probing.join_ok()
+                fetching.join_ok()
                 checking.join_ok()
             }
         }
     }
 }
 
+/// Answers the requests of a line with all its workers until its end.
+priv fn run_line(line: Line, pool: sql.pg.Pool, free: std.sync.Semaphore, turns: miniflux_blood.handler.Turns, site: Site, answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>)
+    needs { crypto.Crypto, http.Client, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
+{
+    scope {
+        let leaving = fork { send_late_away(line, site, answers, wake) }
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..line.limits.workers { running.push(fork { work_on(line, pool, free, turns, site, answers, wake) }) }
+        for task in move running { task.join_ok() }
+        leaving.join_ok()
+    }
+}
+
+priv fn work_on(line: Line, pool: sql.pg.Pool, free: std.sync.Semaphore, turns: miniflux_blood.handler.Turns, site: Site, answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>)
+    needs { crypto.Crypto, http.Client, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+{
+    while line.next() is .Some(job) {
+        let Job { visit, body, connection, came_at } = move job
+        let user_id = visit.user.id
+        provide { miniflux_blood.database.LoggedDns, miniflux_blood.database.LoggedNet, miniflux_blood.database.LoggedTls } {
+            let reply = provide { sql.pg.Pooled(pool) } { answer_visit(move visit, body, site, free, turns) }
+            send(answers, wake, connection, in_time(move reply, came_at, site))
+        }
+        line.finish(user_id)
+    }
+}
+
+/// Answers those who wait for too long, until the end of the line.
+priv fn send_late_away(line: Line, site: Site, answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>) needs { std.Log, std.sys.Clock } {
+    while line.next_late() is .Some(job) {
+        let Job { visit, connection, came_at, .. } = move job
+        send(answers, wake, connection, in_time(answer_overloaded(move visit, site), came_at, site))
+        line.finish_late()
+    }
+}
+
+/// Gives an answer to the thread that writes to all clients.
+priv fn send(answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>, conn: http.ConnId, move value: http.Outcome) {
+    let _ = move answers.send(http.OffloadResult { conn, value: move value })
+    wake.with() { held => held.signal() }
+}
+
+/// Like Miniflux, this closes the connection without an answer that comes too late.
+priv fn in_time(move reply: Reply, came_at: u64, site: Site) -> http.Outcome needs { std.sys.Clock } {
+    let limit = std.u64.saturating_mul(site.config.timeout_seconds, 1_000_000_000)
+    if std.sys.Clock.now() - came_at > limit { .Abort } else { .Reply(response(move reply)) }
+}
+
 /// Runs until the server is told to stop, and returns why it stopped if it was not.
 priv fn take_requests(
-    move server: http.BoundServer, pages: http.WorkerPool, passwords: http.WorkerPool, checks: http.WorkerPool, answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>,
+    move server: http.BoundServer, crew: Crew, answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>,
     site: Site,
 ) -> str needs { http.SseHub, std.Log, std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    provide { Lanes(pages, passwords, checks, answers, wake, site) } {
+    provide { Lanes(crew, answers, wake, site) } {
         provide { Front(site), http.Ticker.None, http.PipeLane.None } {
             try { server.run()?; "" } catch {
                 std.sys.IoError { kind, .. } => kind.message(),
@@ -240,49 +341,53 @@ priv fn workers(count: u64) -> http.WorkerPool needs { std.tasks.Tasks } fails {
 
 /// Answers on the thread that reads what needs no database, and gives the rest to the workers. So a database that does not
 /// answer only stops those who ask for something from it. The checks of the database have workers of their own, because
-/// they have to notice that, and so do passwords, because checking them takes long.
-priv layer Lanes(pages: http.WorkerPool, passwords: http.WorkerPool, checks: http.WorkerPool, answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>, site: Site): http.WorkerLane
+/// they have to notice that, and so do passwords, because checking them takes long. Whoever needs more than that gets in a line
+/// after the login, so a wrong key or password cannot hold one up.
+priv layer Lanes(crew: Crew, answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>, site: Site): http.WorkerLane
     needs { http.SseHub, std.Log, std.sys.Clock }
 {
     fn is_active() -> bool { true }
-    fn is_closed() -> bool { provide { http.WorkerLane.FromPool(pages) } { http.WorkerLane.is_closed() } }
-    fn max_response_bytes() -> u64 { provide { http.WorkerLane.FromPool(pages) } { http.WorkerLane.max_response_bytes() } }
+    fn is_closed() -> bool { provide { http.WorkerLane.FromPool(crew.pages) } { http.WorkerLane.is_closed() } }
+    fn max_response_bytes() -> u64 { provide { http.WorkerLane.FromPool(crew.pages) } { http.WorkerLane.max_response_bytes() } }
     fn claim_reactor(reactor_id: u64, move mine: http.OffloadWake) -> bool {
         let for_pages = mine.share()
         let for_passwords = mine.share()
-        let for_checks = mine.share()
+        let for_probes = mine.share()
         wake.with() { held => std.mem.replace(mut held, move mine).release() }
-        let has_pages = provide { http.WorkerLane.FromPool(pages) } { http.WorkerLane.claim_reactor(reactor_id, move for_pages) }
-        let has_checks = provide { http.WorkerLane.FromPool(checks) } { http.WorkerLane.claim_reactor(reactor_id, move for_checks) }
-        let has_passwords = provide { http.WorkerLane.FromPool(passwords) } { http.WorkerLane.claim_reactor(reactor_id, move for_passwords) }
-        has_pages && has_passwords && has_checks
+        let has_pages = provide { http.WorkerLane.FromPool(crew.pages) } { http.WorkerLane.claim_reactor(reactor_id, move for_pages) }
+        let has_passwords = provide { http.WorkerLane.FromPool(crew.passwords) } { http.WorkerLane.claim_reactor(reactor_id, move for_passwords) }
+        let has_probes = provide { http.WorkerLane.FromPool(crew.probes) } { http.WorkerLane.claim_reactor(reactor_id, move for_probes) }
+        has_pages && has_passwords && has_probes
     }
     fn release_reactor(reactor_id: u64) {
-        provide { http.WorkerLane.FromPool(pages) } { http.WorkerLane.release_reactor(reactor_id) }
-        provide { http.WorkerLane.FromPool(passwords) } { http.WorkerLane.release_reactor(reactor_id) }
-        provide { http.WorkerLane.FromPool(checks) } { http.WorkerLane.release_reactor(reactor_id) }
+        provide { http.WorkerLane.FromPool(crew.pages) } { http.WorkerLane.release_reactor(reactor_id) }
+        provide { http.WorkerLane.FromPool(crew.passwords) } { http.WorkerLane.release_reactor(reactor_id) }
+        provide { http.WorkerLane.FromPool(crew.probes) } { http.WorkerLane.release_reactor(reactor_id) }
     }
     fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move request: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
         let asked = Request.of(request)
         match begin(mut asked, site) {
-            .Nothing(reply) => {
-                let _ = move answers.send(http.OffloadResult { conn, value: .Reply(response(move reply)) })
-                wake.with() { held => held.signal() }
-                .Ok(())
-            },
-            .Check => provide { http.WorkerLane.FromPool(checks) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move request, move body) },
-            .Page => provide { http.WorkerLane.FromPool(pages) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move request, move body) },
-            .Password => provide { http.WorkerLane.FromPool(passwords) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move request, move body) },
+            .Nothing(reply) => { send(answers, wake, conn, .Reply(response(move reply))); .Ok(()) },
+            .Check => provide { http.WorkerLane.FromPool(crew.probes) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move request, move body) },
+            .Page => provide { http.WorkerLane.FromPool(crew.pages) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move request, move body) },
+            .Password => provide { http.WorkerLane.FromPool(crew.passwords) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move request, move body) },
         }
     }
     fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
-        let count = provide { http.WorkerLane.FromPool(pages) } { http.WorkerLane.drain_into(reactor_id, mut out) }
-            + provide { http.WorkerLane.FromPool(passwords) } { http.WorkerLane.drain_into(reactor_id, mut out) }
-            + provide { http.WorkerLane.FromPool(checks) } { http.WorkerLane.drain_into(reactor_id, mut out) }
-        while (move answers.try_recv()) is .Ok(answer) { out.push(move answer); count += 1 }
+        let done: Vec<http.OffloadResult<http.Outcome>> = []
+        let _ = provide { http.WorkerLane.FromPool(crew.pages) } { http.WorkerLane.drain_into(reactor_id, mut done) }
+        let _ = provide { http.WorkerLane.FromPool(crew.passwords) } { http.WorkerLane.drain_into(reactor_id, mut done) }
+        let _ = provide { http.WorkerLane.FromPool(crew.probes) } { http.WorkerLane.drain_into(reactor_id, mut done) }
+        while (move answers.try_recv()) is .Ok(answer) { done.push(move answer) }
+        let count: u64 = 0
+        for answer in move done {
+            if answer.value is .Reply(reply) && reply.status == LATER { continue }
+            out.push(move answer)
+            count += 1
+        }
         count
     }
-    fn in_flight() -> u64 { pages.in_flight() + passwords.in_flight() + checks.in_flight() + answers.len() }
+    fn in_flight() -> u64 { crew.in_flight() + answers.len() }
 }
 
 /// Takes the requests. Nothing here may wait, because there is one thread for all clients.
@@ -323,8 +428,8 @@ priv layer Front(site: Site): http.Exchange needs { std.Log, std.sys.Clock } {
     }
 }
 
-priv layer Work(pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site): http.WorkerHandler
-    needs { crypto.Crypto, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
+priv layer Work(pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site, crew: Crew): http.WorkerHandler
+    needs { crypto.Crypto, http.Client, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
 {
     fn handle(meta: http.RequestMeta, mut request: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let asked = Request.of(request)
@@ -334,14 +439,21 @@ priv layer Work(pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site): http.W
         // This layer cannot need `sql.Db` as it should, because `http.WorkerHandler` is shared by several threads, and
         // `sql.Db` may not be shared.
         //
-        // What this patch affects, side effects included: Everything that answers a request is called from here.
+        // What this patch affects, side effects included: Everything that answers a request is called from here
+        // or from `work_on`, which does the same.
         //
         // Remove this patch when Blood fixes: https://github.com/anomalyco/blood/pull/14077
         provide { miniflux_blood.database.LoggedDns, miniflux_blood.database.LoggedNet, miniflux_blood.database.LoggedTls } {
-            let reply = provide { sql.pg.Pooled(pool) } { answer(move asked, request.body_bytes(), site, meta.start_ns, free) }
-            // Like Miniflux, this closes the connection without an answer that comes too late.
-            let limit = std.u64.saturating_mul(site.config.timeout_seconds, 1_000_000_000)
-            if std.sys.Clock.now() - meta.start_ns > limit { .Abort } else { .Reply(response(move reply)) }
+            let body = request.body_bytes()
+            let entrance = provide { sql.pg.Pooled(pool) } { enter_page(move asked, body, site, meta.start_ns, free) }
+            let visit = match move entrance { .Answered(reply) => return in_time(move reply, meta.start_ns, site), .In(visit) => visit }
+            let .Some(work) = miniflux_blood.api.long_work(visit.request, body.len) else {
+                let reply = provide { sql.pg.Pooled(pool) } { answer_visit(move visit, body, site, free, crew.turns) }
+                return in_time(move reply, meta.start_ns, site)
+            }
+            let job = Job { visit, body: body.to_vec(), connection: meta.conn_id, came_at: meta.start_ns }
+            let refused = match work { .Feed => crew.feeds.take(move job), .Check => crew.checks.take(move job) }
+            match move refused { .Some(job) => in_time(answer_overloaded(move job.visit, site), meta.start_ns, site), .None => .Reply(http.Response.empty(LATER)) }
         }
     }
 }

@@ -17,6 +17,10 @@ pub struct Config {
     pub disables_api: bool = false,
     pub disables_hsts: bool = false,
     pub disables_local_auth: bool = false,
+    /// Whether feeds can be on servers in private networks.
+    pub allows_private_networks: bool = false,
+    /// What holds for the requests to the servers of all feeds.
+    pub fetching: miniflux_blood.fetch.Settings = miniflux_blood.fetch.Settings {},
     pub is_https: bool = false,
     pub listen_addresses: Vec<str>,
     pub log_level: std.log.Level = .Info,
@@ -46,12 +50,16 @@ pub fn Config.from_environment() -> Config needs { std.sys.Env, std.sys.Fs } fai
         if is_text(name) && !std.bytes.is_valid_utf8(entry.value) { fail Failure { message: "the environment variable $name is no UTF-8 text" } }
         variables.push((miniflux_blood.text.from_bytes(entry.key), miniflux_blood.text.from_bytes(entry.value)))
     }
-    config_of(variables)?
+    let config = config_of(variables)?
+    let proxies = miniflux_blood.fetch.Proxies.from_environment()
+    config.fetching.proxies.takes_http = proxies.takes_http
+    config.fetching.proxies.takes_https = proxies.takes_https
+    config
 }
 
 /// Whether the program would use this setting with other characters in it if it were no UTF-8.
 priv fn is_text(name: str) -> bool {
-    name is "ADMIN_PASSWORD" | "ADMIN_PASSWORD_FILE" | "ADMIN_USERNAME" | "ADMIN_USERNAME_FILE" | "BASE_URL" | "MAINTENANCE_MESSAGE"
+    name is "ADMIN_PASSWORD" | "ADMIN_PASSWORD_FILE" | "ADMIN_USERNAME" | "ADMIN_USERNAME_FILE" | "BASE_URL" | "HTTP_CLIENT_USER_AGENT" | "MAINTENANCE_MESSAGE"
 }
 
 /// Reads the variables in the order that the environment has them, because Miniflux reports the first mistake.
@@ -76,7 +84,23 @@ priv fn read(mut config: Config, mut rest: Rest, name: str, value: str) needs { 
         "DISABLE_API" => config.disables_api = is_on(name, value, config.disables_api)?,
         "DISABLE_HSTS" => config.disables_hsts = is_on(name, value, config.disables_hsts)?,
         "DISABLE_LOCAL_AUTH" => config.disables_local_auth = is_on(name, value, config.disables_local_auth)?,
+        "FETCHER_ALLOW_PRIVATE_NETWORKS" => config.allows_private_networks = is_on(name, value, config.allows_private_networks)?,
+        // No proxy is used yet, so there is nothing that this allows.
+        "FETCHER_ALLOW_PRIVATE_FEED_PROXY" => { let _ = is_on(name, value, false)? },
         "HTTPS" => config.is_https = is_on(name, value, config.is_https)?,
+        "HTTP_CLIENT_MAX_BODY_SIZE" => config.fetching.max_bytes = std.u64.saturating_mul(at_least_one(name, value)?, 1024 * 1024),
+        "HTTP_CLIENT_PROXIES" => {
+            if value == "" { return }
+            let proxies = list(value)
+            for proxy in proxies { check_proxy(proxy, "unable to initialize proxy rotator: invalid proxy URL")? }
+            config.fetching.proxies.rotates = proxies.len() > 0
+        },
+        "HTTP_CLIENT_PROXY" => if value != "" {
+            check_proxy(value, "invalid URL for key $name")?
+            config.fetching.proxies.has_application_proxy = true
+        },
+        "HTTP_CLIENT_TIMEOUT" => config.fetching.timeout_ms = std.u64.saturating_mul(at_least_one(name, value)?, 1000),
+        "HTTP_CLIENT_USER_AGENT" => config.fetching.user_agent = text(value, config.fetching.user_agent),
         "HTTP_SERVER_MAX_BODY_SIZE" => config.max_body = std.u64.saturating_mul(at_least_one(name, value)?, 1024 * 1024),
         "HTTP_SERVER_TIMEOUT" => config.timeout_seconds = at_least_one(name, value)?,
         "LISTEN_ADDR" => config.listen_addresses = if value == "" { config.listen_addresses.clone() } else { list(value) },
@@ -143,6 +167,12 @@ priv fn is_routed(path: str) -> bool {
     for byte in std.bytes.of_str(path) { if byte < ' ' || byte == 0x7f || byte == '\\' { return false } }
     for segment in path.split("/") { if segment.ends_with(".") { return false } }
     true
+}
+
+/// Fails if the address of a proxy is malformed. What is wrong with it can only be said with a part of it, which can have
+/// a password.
+priv fn check_proxy(address: str, message: str) fails { Failure } {
+    let _ = miniflux_blood.url.Url.parse(address) catch { miniflux_blood.url.Malformed { .. } => fail Failure { message: "$message: the address is malformed" } }
 }
 
 priv fn invalid(name: str, reason: str) -> Failure { Failure { message: "invalid value for key $name: $reason" } }

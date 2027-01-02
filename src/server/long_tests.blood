@@ -1,0 +1,87 @@
+namespace miniflux_blood.server
+
+priv fn user(id: i64) -> miniflux_blood.storage.User {
+    miniflux_blood.storage.User {
+        id, username: "", theme: "", language: "", timezone: "", entry_direction: "", entry_order: "", stylesheet: "", custom_js: "", external_font_hosts: "", google_id: "", openid_connect_id: "", entries_per_page: 100,
+        gesture_nav: "", last_login_at: .None, display_mode: "", default_reading_speed: 265, cjk_reading_speed: 500, default_home_page: "", categories_sorting_order: "", media_playback_rate: "1",
+        block_filter_entry_rules: "", keep_filter_entry_rules: "", mark_read_on_view: true, mark_read_on_media_player_completion: false, always_open_external_links: false, open_external_links_in_new_tab: true,
+        keyboard_shortcuts: true, show_reading_time: true, entry_swipe: true, is_admin: false,
+    }
+}
+
+/// A request of this user, with a number to know it by.
+priv fn job(user_id: i64, came_at: u64) -> Job {
+    Job { visit: Visit { request: request("POST", "/v1/feeds", []), user: user(user_id), start: 0, keeps_open: true }, body: [], connection: http.ConnId { slot: 0, gen: 0 }, came_at }
+}
+
+priv const FEW: LineLimits = LineLimits { workers: 4, workers_per_user: 2, waiting: 4, waiting_per_user: 3, patience: 30 }
+
+/// Takes the next request and returns when it came. There has to be one.
+priv fn next_came_at(line: view Line) -> u64 { if line.next() is .Some(job) { job.came_at } else { std.u64.MAX } }
+
+test "a user does not get all workers, and the others do not wait for them" {
+    let line = Line.new(FEW)
+    defer line.release()
+    for at in 1u64..=3 { assert line.take(job(1, at)) is .None }
+    assert line.take(job(2, 4)) is .None
+    assert next_came_at(line) == 1 && next_came_at(line) == 2 && next_came_at(line) == 4
+    line.finish(1)
+    assert next_came_at(line) == 3
+}
+
+test "only so many wait, and a user does not get all places" {
+    let line = Line.new(FEW)
+    defer line.release()
+    for at in 1u64..=3 { assert line.take(job(1, at)) is .None }
+    assert line.take(job(1, 4)) is .Some(_)
+    assert line.take(job(2, 5)) is .None
+    assert line.take(job(3, 6)) is .Some(_)
+    assert line.in_flight() == 4
+    // Somebody who is worked on does not wait.
+    assert next_came_at(line) == 1
+    assert line.take(job(3, 7)) is .None
+    assert line.in_flight() == 5
+    line.finish(1)
+    assert line.in_flight() == 4
+}
+
+test "whoever waits for too long is sent away" {
+    provide { std.sys.Clock.Test } {
+        let line = Line.new(FEW)
+        defer line.release()
+        assert line.take(job(1, 0)) is .None && line.take(job(2, 10)) is .None
+        std.sys.Clock.TestControl.advance(std.time.nanos(30))
+        assert line.next_late() is .Some(job) && job.came_at == 0
+        line.finish_late()
+        assert line.in_flight() == 1 && next_came_at(line) == 10
+    }
+}
+
+test "who waits at the end still gets a turn, but nobody else" {
+    provide { std.sys.Clock.Test } {
+        let line = Line.new(FEW)
+        defer line.release()
+        assert line.take(job(1, 1)) is .None
+        line.close()
+        assert line.take(job(1, 2)) is .Some(_)
+        assert next_came_at(line) == 1
+        assert line.next() is .None && line.next_late() is .None
+    }
+}
+
+/// One for each kind of request, and the two that send others away.
+priv const LEAST: u64 = 7
+
+test "all workers together are not more than there may be" {
+    for limit in 0u64..=300 {
+        for connections in [1u64, 20, 1000] {
+            for processors in [1u64, 2, 14, 128] {
+                let counts = worker_counts(limit, connections, processors)
+                assert counts.pages + counts.passwords + counts.probes + counts.fetches + counts.checks + 2 <= std.num.max(limit, LEAST)
+                assert std.num.min(counts.pages, std.num.min(counts.probes, std.num.min(counts.fetches, counts.checks))) > 0 && counts.passwords >= counts.pages
+            }
+        }
+    }
+    let usual = worker_counts(190, 20, 14)
+    assert usual.pages == 20 && usual.passwords == 34 && usual.fetches == 16 && usual.checks == 7
+}
