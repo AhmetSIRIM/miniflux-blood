@@ -69,6 +69,7 @@ func main() {
 	seed := flag.Uint64("seed", 1, "decides how the copies are damaged")
 	database := flag.String("database", "", "the address of a PostgreSQL server: compare the programs as servers there, and not the feeds")
 	port := flag.Int("port", 18081, "the first of the ports in a row for the servers")
+	part := flag.String("part", allParts, "with -database, compare only this part: "+strings.Join(parts, ", "))
 	rules := flag.Bool("rules", false, "compare the rules for entries, and not the feeds")
 	update := flag.Bool("update", false, "store what Miniflux reads from the samples as the expected results")
 	flag.Parse()
@@ -76,7 +77,7 @@ func main() {
 		log.Fatal("compare: -ours and -theirs are needed")
 	}
 	if *database != "" {
-		if err := compareServers(*ours, *theirs, *database, *port); err != nil {
+		if err := compareServers(*ours, *theirs, *database, *port, *part); err != nil {
 			log.Fatal("compare: ", err)
 		}
 		return

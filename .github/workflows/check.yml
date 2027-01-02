@@ -44,10 +44,10 @@ jobs:
       # Damages documents in many ways, which are the same in every run. A failure names the seed that repeats it.
       - run: blood test -k damaged --seeds 2000
 
-  compare:
-    name: Compare with Miniflux
+  compare-programs:
+    name: Compare feeds, rules and databases
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,6 +67,42 @@ jobs:
       - run: go run ./cmd/compare -ours build/comparison -theirs build/miniflux -rules
       - run: scripts/start-postgres.sh >> "${GITHUB_ENV}"
       - run: go run ./cmd/compare-database -ours build/miniflux_blood -theirs build/miniflux
-      - run: go run ./cmd/compare -ours build/miniflux_blood -theirs build/miniflux -database "${DATABASE_URL}"
       # The comparison before has removed its databases, so the one of DATABASE_URL is still empty.
       - run: TEST_DATABASE_URL="${DATABASE_URL}" scripts/test-api.sh "${RUNNER_TEMP}/miniflux" build/miniflux_blood
+
+  compare-servers:
+    name: Compare servers (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [requests, new-feeds, refreshes]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: blood pkg fetch
+      - run: blood build -o build/miniflux_blood
+      - run: scripts/build-miniflux.sh "${RUNNER_TEMP}/miniflux" build/miniflux
+      - run: scripts/start-postgres.sh >> "${GITHUB_ENV}"
+      - run: go run ./cmd/compare -ours build/miniflux_blood -theirs build/miniflux -database "${DATABASE_URL}" -part "${PART}"
+        env:
+          PART: ${{ matrix.part }}
+
+  # One name for all comparisons, which a pull request needs. It also has to fail if one of them did not run.
+  compare:
+    name: Compare with Miniflux
+    if: always()
+    needs: [compare-programs, compare-servers]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${PROGRAMS}" = success && test "${SERVERS}" = success
+        env:
+          PROGRAMS: ${{ needs.compare-programs.result }}
+          SERVERS: ${{ needs.compare-servers.result }}

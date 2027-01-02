@@ -46,7 +46,7 @@ The database comparison needs the same two programs, `psql`, `pg_dump`, and a Po
 DATABASE_URL=postgres://ada:secret@localhost/postgres?sslmode=disable go run ./cmd/compare-database -ours build/miniflux_blood -theirs build/miniflux
 ```
 
-With `-database`, `cmd/compare` compares the servers. It makes two databases with names that start with `w_srv_compare_`, and removes them. A difference that is known has its reason in `cmd/compare/requests.go`, and the command also fails if it is gone. The tests of Miniflux need an empty database:
+With `-database`, `cmd/compare` compares the servers. It makes two databases with names that start with `w_srv_compare_`, and removes them. A difference that is known has its reason in `cmd/compare/requests.go`, and the command also fails if it is gone. With `-part`, it compares only one of its parts, and each of them runs in a job of its own for a pull request. The tests of Miniflux need an empty database:
 
 ```sh
 go run ./cmd/compare -ours build/miniflux_blood -theirs build/miniflux -database "postgres://ada:secret@localhost/postgres?sslmode=disable"

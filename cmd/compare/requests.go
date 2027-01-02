@@ -203,7 +203,7 @@ var refusals = []refusedStart{
 	{variables: []string{"CERT_FILE=/none", "KEY_FILE=/none"}, differs: "TLS is refused before its files are read"},
 }
 
-func settings(server *feedServer) []setting {
+func settings() []setting {
 	key, password := "X-Auth-Token: "+apiKey, "Authorization: "+basic(adminName, adminPassword)
 	agent := "User-Agent: compare \"1\" = é"
 	var defaults []exchange
@@ -401,7 +401,7 @@ func settings(server *feedServer) []setting {
 		return out
 	}
 
-	all := []setting{
+	return []setting{
 		{name: "defaults", exchanges: append(defaults, forwarded()...)},
 		{name: "HTTPS", variables: []string{"HTTPS=1"}, exchanges: forwarded()},
 		{name: "HTTPS without HSTS", variables: []string{"HTTPS=1", "DISABLE_HSTS=1"}, exchanges: forwarded()},
@@ -519,5 +519,4 @@ func settings(server *feedServer) []setting {
 			{name: "wrong", request: get("/v1/me", "Authorization: "+basic("a b\"", "x"), agent)}, {name: "liveness", request: get("/liveness")},
 		}},
 	}
-	return slices.Concat(all, server.settings(), server.refreshes())
 }

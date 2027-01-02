@@ -88,8 +88,30 @@ const (
 	stylesheetPart = "a > b { content: \"<&>\\\u2028\u2029\b\f\x01\x7f é 👋\"; }\n\t"
 )
 
+// The parts of the comparison of the servers, which take about the same time.
+const (
+	allParts      = "all"
+	requestsPart  = "requests"
+	newFeedsPart  = "new-feeds"
+	refreshesPart = "refreshes"
+)
+
+var parts = []string{requestsPart, newFeedsPart, refreshesPart}
+
 // compareServers starts both programs as servers, each on a database of its own, and sends the same requests to them.
-func compareServers(ours, theirs, database string, port int) error {
+//
+// Each part has all that it needs, so that the parts can run on different computers.
+func compareServers(ours, theirs, database string, port int, part string) error {
+	if part != allParts && !slices.Contains(parts, part) {
+		return fmt.Errorf("-part is none of %s", strings.Join(parts, ", "))
+	}
+	isIn := func(name string) bool {
+		// No job would run it.
+		if !slices.Contains(parts, name) {
+			panic("the list of parts does not have " + name)
+		}
+		return part == allParts || part == name
+	}
 	sides := []*side{
 		{name: "miniflux", program: theirs, address: fmt.Sprintf("127.0.0.1:%d", port)},
 		{name: "ours", program: ours, address: fmt.Sprintf("127.0.0.1:%d", port+1)},
@@ -146,19 +168,30 @@ func compareServers(ours, theirs, database string, port int) error {
 		}
 	}
 
-	taken, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
-	}
-	defer taken.Close()
-	for _, refusal := range append(refusals, refusedStart{variables: []string{"LISTEN_ADDR=" + taken.Addr().String()}}) {
-		lines, err := compareRefusals(sides, refusal)
+	if isIn(requestsPart) {
+		taken, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return err
 		}
-		count("start with "+strings.Join(refusal.variables, " "), refusal.differs, lines)
+		defer taken.Close()
+		for _, refusal := range append(refusals, refusedStart{variables: []string{"LISTEN_ADDR=" + taken.Addr().String()}}) {
+			lines, err := compareRefusals(sides, refusal)
+			if err != nil {
+				return err
+			}
+			count("start with "+strings.Join(refusal.variables, " "), refusal.differs, lines)
+		}
 	}
-	for _, setting := range settings(feeds) {
+	var all []setting
+	for _, group := range []struct {
+		part     string
+		settings func() []setting
+	}{{requestsPart, settings}, {newFeedsPart, feeds.settings}, {refreshesPart, feeds.refreshes}} {
+		if isIn(group.part) {
+			all = append(all, group.settings()...)
+		}
+	}
+	for _, setting := range all {
 		for _, s := range sides {
 			if err := s.start(setting.variables); err != nil {
 				return fmt.Errorf("%s: %w", setting.name, err)
@@ -238,31 +271,33 @@ func compareServers(ours, theirs, database string, port int) error {
 			}
 		}
 	}
-	if err := compareLateAnswers(sides, count); err != nil {
-		return err
+	if isIn(requestsPart) {
+		for _, compare := range []func([]*side, func(name, differs string, lines []string)) error{compareLateAnswers, compareHalfRequests} {
+			if err := compare(sides, count); err != nil {
+				return err
+			}
+		}
+		if err := compareFewFiles(sides, files, count); err != nil {
+			return err
+		}
+		for _, s := range sides {
+			if err := checkMemory(s); err != nil {
+				return err
+			}
+		}
+		for _, check := range []func(*side) error{checkEarlyAnswers, checkClients, checkLogins, checkSlowReader, checkMissingReader} {
+			if err := check(sides[1]); err != nil {
+				return err
+			}
+		}
 	}
-	if err := compareHalfRequests(sides, count); err != nil {
-		return err
-	}
-	if err := compareFewFiles(sides, files, count); err != nil {
-		return err
-	}
-	for _, s := range sides {
-		if err := checkMemory(s); err != nil {
+	if isIn(newFeedsPart) {
+		if err := checkNewFeeds(sides[1], feeds); err != nil {
 			return err
 		}
 	}
-	if err := checkEarlyAnswers(sides[1]); err != nil {
-		return err
-	}
-	if err := checkNewFeeds(sides[1], feeds); err != nil {
-		return err
-	}
-	if err := checkRefreshes(sides[1], feeds); err != nil {
-		return err
-	}
-	for _, check := range []func(*side) error{checkClients, checkLogins, checkSlowReader, checkMissingReader} {
-		if err := check(sides[1]); err != nil {
+	if isIn(refreshesPart) {
+		if err := checkRefreshes(sides[1], feeds); err != nil {
 			return err
 		}
 	}
