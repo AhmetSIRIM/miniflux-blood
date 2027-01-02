@@ -112,11 +112,11 @@ func changes() []exchange {
 	}
 	admin, nobody := "X-Auth-Token: "+apiKey, "X-Auth-Token: key of nobody"
 	all := func(name, method, path, body string) {
-		for who, key := range map[string]string{"administrator": admin, "user": nobody} {
+		for _, sender := range [][2]string{{"administrator", admin}, {"user", nobody}} {
 			if body == "" {
-				add(name+" as "+who, bare(method, path, key))
+				add(name+" as "+sender[0], bare(method, path, sender[1]))
 			} else {
-				add(name+" as "+who, send(method, path, body, key))
+				add(name+" as "+sender[0], send(method, path, body, sender[1]))
 			}
 		}
 	}
