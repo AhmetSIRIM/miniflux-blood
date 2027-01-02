@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"html"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -484,43 +486,62 @@ func repeatedFeed(start, entry, end string, count int) []byte {
 	return append(out, end...)
 }
 
-// feedInParts is a feed whose entries get so long with the address of their site that our program does not keep all of them
-// at once. Every third entry has the same id as the one before it.
+// feedInParts is a feed whose entries get so long with what it says about itself that our program does not keep all of them
+// at once. It says all of that only behind its entries.
 func feedInParts(format, word string) []byte {
 	start, entry, end := "", "", ""
 	switch format {
 	case "RSS":
-		start = "<rss><channel><title>parts</title><link>SITE</link>"
+		start = "<rss><channel>"
 		entry = "<item><guid>ID</guid><link>NUMBER</link><title>WORD NUMBER</title><description>TEXT</description></item>"
-		end = "</channel></rss>"
+		end = "<title>parts</title><link>SITE</link><language>fr</language><managingEditor>Ada</managingEditor><category>b</category><category>a</category><ttl>90</ttl></channel></rss>"
 	case "RDF":
 		// The address is the only id of an entry.
-		start = `<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><channel><title>parts</title><link>SITE</link></channel>`
+		start = `<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:d="http://purl.org/dc/elements/1.1/">`
 		entry = "<item><link>ID</link><title>WORD NUMBER</title><description>TEXT</description></item>"
-		end = "</r:RDF>"
+		end = "<channel><title>parts</title><link>SITE</link><d:creator>Ada</d:creator><d:language>fr</d:language></channel></r:RDF>"
 	case "Atom 1.0":
-		start = `<feed xmlns="http://www.w3.org/2005/Atom"><title>parts</title><link rel="alternate" href="SITE"/>`
+		start = `<feed xmlns="http://www.w3.org/2005/Atom" xml:lang="fr">`
 		entry = `<entry><id>ID</id><link href="NUMBER"/><title>WORD NUMBER</title><content>TEXT</content></entry>`
-		end = "</feed>"
+		end = `<title>parts</title><link rel="alternate" href="SITE"/><author><name>Ada</name></author><category term="b"/><category term="a"/></feed>`
 	case "Atom 0.3":
-		start = `<feed version="0.3" xmlns="http://purl.org/atom/ns#"><title>parts</title><link rel="alternate" href="SITE"/>`
+		start = `<feed version="0.3" xmlns="http://purl.org/atom/ns#" xml:lang="fr">`
 		entry = `<entry><id>ID</id><link rel="alternate" href="NUMBER"/><title>WORD NUMBER</title><content>TEXT</content></entry>`
-		end = "</feed>"
+		end = `<title>parts</title><link rel="alternate" href="SITE"/><author><name>Ada</name></author></feed>`
 	case "JSON":
-		start = `{"version":"https://jsonfeed.org/version/1","title":"parts","home_page_url":"SITE","items":[{"id":"first"}`
+		start = `{"version":"https://jsonfeed.org/version/1","items":[{"id":"first"}`
 		entry = `,{"id":"ID","url":"NUMBER","title":"WORD NUMBER","content_text":"TEXT"}`
-		end = "]}"
+		end = `],"title":"parts","home_page_url":"SITE","language":"fr","authors":[{"name":"Ada"}]}`
 	}
-	out := []byte(strings.Replace(start, "SITE", "https://site.example/"+strings.Repeat("long/", 14_000), 1))
-	entry = strings.NewReplacer("WORD", word, "TEXT", strings.Repeat("some words ", 1000)).Replace(entry)
-	for number := range 900 {
-		id := number
-		if number%3 == 2 {
-			id--
-		}
-		out = append(out, strings.NewReplacer("ID", strconv.Itoa(id), "NUMBER", strconv.Itoa(number)).Replace(entry)...)
+	entry = strings.NewReplacer("WORD", word, "TEXT", textInParts).Replace(entry)
+	return repeatedFeed(start, entry, strings.Replace(end, "SITE", siteInParts, 1), entriesInParts)
+}
+
+var siteInParts, textInParts = "https://site.example/" + strings.Repeat("long/", 14_000), strings.Repeat("some words ", 1000)
+
+const entriesInParts = 900
+
+var largestPart = regexp.MustCompile(`const MAX_PART_BYTES: u64 = (\d+) \* 1024 \* 1024\n`)
+
+// checkParts makes sure that feedInParts is too large for a single part of our program.
+func checkParts() error {
+	source, err := os.ReadFile("src/handler/reading.blood")
+	if err != nil {
+		return err
 	}
-	return append(out, end...)
+	match := largestPart.FindSubmatch(source)
+	if match == nil {
+		return errors.New("the size of a part is not in src/handler/reading.blood")
+	}
+	most, err := strconv.Atoi(string(match[1]))
+	if err != nil {
+		return err
+	}
+	// Each entry has the address of the site in its own.
+	if size := entriesInParts * (len(siteInParts) + len(textInParts)); size <= most<<20 {
+		return fmt.Errorf("the feeds in parts only have %d bytes, and a part up to %d MiB", size, most)
+	}
+	return nil
 }
 
 // samples returns requests for the sample feeds and for damaged copies of them.

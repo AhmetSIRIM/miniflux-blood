@@ -114,6 +114,9 @@ func compareServers(ours, theirs, database string, port int) error {
 		return err
 	}
 
+	if err := checkParts(); err != nil {
+		return err
+	}
 	feeds, err := serveFeeds(port+2, port+3)
 	if err != nil {
 		return err
