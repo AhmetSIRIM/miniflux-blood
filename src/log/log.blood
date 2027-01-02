@@ -155,9 +155,9 @@ priv fn shortened(text: str) -> str {
 
 /// Returns the text in quotes if it would not read as one word.
 priv fn word(text: str) -> str {
-    let is_plain = text != ""
-    for char in text.chars() { if needs_quotes(char) { is_plain = false } }
-    if is_plain { text.clone() } else { quoted(text) }
+    if text == "" { return quoted(text) }
+    for char in text.chars() { if needs_quotes(char) { return quoted(text) } }
+    text.clone()
 }
 
 /// Go leaves out 0x7f here, and only escapes it if something else needs the quotes.
