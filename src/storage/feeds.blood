@@ -1,0 +1,330 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Reads and writes the feeds. The queries are those of Miniflux, and each of them only finds what belongs to the user.
+namespace miniflux_blood.storage
+
+/// The columns of a feed in the order that the API shows them.
+@derive(sql.Row, std.Json)
+pub struct FeedValues {
+    pub id: i64,
+    pub user_id: i64,
+    pub feed_url: str,
+    pub site_url: str,
+    pub title: str,
+    pub description: str,
+    pub language: str,
+    pub checked_at: miniflux_blood.date.ZonedMoment,
+    pub next_check_at: miniflux_blood.date.ZonedMoment,
+    pub etag_header: str,
+    pub last_modified_header: str,
+    @sql.Row(column: "parsing_error_msg") pub parsing_error_message: str,
+    pub parsing_error_count: i64,
+    pub scraper_rules: str,
+    pub rewrite_rules: str,
+    pub blocklist_rules: str,
+    pub keeplist_rules: str,
+    pub block_filter_entry_rules: str,
+    pub keep_filter_entry_rules: str,
+    @sql.Row(column: "url_rewrite_rules") pub urlrewrite_rules: str,
+    pub user_agent: str,
+    pub cookie: str,
+    pub username: str,
+    pub password: str,
+    pub disabled: bool,
+    pub no_media_player: bool,
+    pub ignore_http_cache: bool,
+    pub allow_self_signed_certificates: bool,
+    pub fetch_via_proxy: bool,
+    pub hide_globally: bool,
+    pub disable_http2: bool,
+    pub pushover_enabled: bool,
+    pub ntfy_enabled: bool,
+    pub crawler: bool,
+    pub ignore_entry_updates: bool,
+    pub apprise_service_urls: str,
+    pub webhook_url: str,
+    pub ntfy_priority: i64,
+    pub ntfy_topic: str,
+    pub gotify_enabled: bool,
+    pub gotify_token: str,
+    pub pushover_priority: i64,
+    pub proxy_url: str,
+}
+
+/// The icon of a feed, or zero and an empty text if it has none.
+@derive(std.Json)
+pub struct FeedIcon { pub feed_id: i64, pub icon_id: i64, pub external_icon_id: str }
+
+/// A feed as the API shows it. It holds the secrets of its user, so no text for the log may be made of it.
+@derive(std.Json)
+pub struct Feed { @std.Json(flatten) pub values: FeedValues, pub category: Category, pub icon: FeedIcon }
+
+/// A feed whose times are not yet in the zone of its user.
+pub struct StoredFeed { priv feed: Feed, priv timezone: str }
+
+/// What the other tables have about a feed.
+@derive(sql.Row)
+priv struct FeedLinks {
+    priv category_id: i64, priv category_title: str, priv category_hidden: bool, priv icon_id: Option<i64>, priv external_id: Option<str>, priv timezone: str,
+}
+
+impl sql.Row for StoredFeed {
+    fn columns() -> Vec<str> {
+        let names = sql.Row.columns<FeedValues>()
+        names.append_move(sql.Row.columns<FeedLinks>())
+        names
+    }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        let size = sql.Row.columns<FeedValues>().len()
+        let values: FeedValues = sql.Row.from_indexed(r, map[0..size])?
+        let links: FeedLinks = sql.Row.from_indexed(r, map[size..map.len])?
+        let category = Category { id: links.category_id, title: links.category_title, user_id: values.user_id, hide_globally: links.category_hidden }
+        let icon = match (links.icon_id, links.external_id) {
+            (.Some(icon_id), .Some(external_icon_id)) => FeedIcon { feed_id: values.id, icon_id, external_icon_id },
+            _ => FeedIcon { feed_id: values.id, icon_id: 0, external_icon_id: "" },
+        }
+        StoredFeed { feed: Feed { values, category, icon }, timezone: links.timezone }
+    }
+}
+
+/// Puts the times of feeds of one user into the time zone of that user. This reads a file, so nobody should wait for the
+/// connection to the database meanwhile.
+pub fn in_zone_of_user(move stored: Vec<StoredFeed>) -> Vec<Feed> needs { std.sys.Clock, std.sys.Fs } {
+    let feeds: Vec<Feed> = []
+    if stored.len() == 0 { return feeds }
+    let zone = miniflux_blood.date.zone(stored[0].timezone)
+    for StoredFeed { feed, .. } in move stored {
+        feed.values.checked_at.settle_in(zone)
+        feed.values.next_check_at.settle_in(zone)
+        feeds.push(move feed)
+    }
+    feeds
+}
+
+/// Fails if the JSON of the feed cannot have its times.
+pub fn Feed.check_times(feed: Feed) fails { Failure } {
+    if !feed.values.checked_at.is_writable() || !feed.values.next_check_at.is_writable() {
+        fail Failure { message: "json: error calling MarshalJSON for type *time.Time: year outside of range [0,9999]" }
+    }
+}
+
+/// Two columns have names here that are not in the query of Miniflux, which reads the columns by their place.
+priv const FEEDS: str = r"
+		SELECT
+			f.id,
+			f.feed_url,
+			f.site_url,
+			f.title,
+			f.description,
+			f.language,
+			f.etag_header,
+			f.last_modified_header,
+			f.user_id,
+			f.checked_at at time zone u.timezone AS checked_at,
+			f.next_check_at at time zone u.timezone AS next_check_at,
+			f.parsing_error_count,
+			f.parsing_error_msg,
+			f.scraper_rules,
+			f.rewrite_rules,
+			f.url_rewrite_rules,
+			f.blocklist_rules,
+			f.keeplist_rules,
+			f.block_filter_entry_rules,
+			f.keep_filter_entry_rules,
+			f.crawler,
+			f.user_agent,
+			f.cookie,
+			f.username,
+			f.password,
+			f.ignore_http_cache,
+			f.allow_self_signed_certificates,
+			f.fetch_via_proxy,
+			f.disabled,
+			f.no_media_player,
+			f.hide_globally,
+			f.category_id,
+			c.title as category_title,
+			c.hide_globally as category_hidden,
+			fi.icon_id,
+			i.external_id,
+			u.timezone,
+			f.apprise_service_urls,
+			f.webhook_url,
+			f.disable_http2,
+			f.ntfy_enabled,
+			f.ntfy_priority,
+			f.ntfy_topic,
+			f.pushover_enabled,
+			f.pushover_priority,
+			f.proxy_url,
+			f.ignore_entry_updates,
+			f.gotify_enabled,
+			f.gotify_token
+		FROM
+			feeds f
+		LEFT JOIN
+			categories c ON c.id=f.category_id
+		LEFT JOIN
+			feed_icons fi ON fi.feed_id=f.id
+		LEFT JOIN
+			icons i ON i.id=fi.icon_id
+		LEFT JOIN
+			users u ON u.id=f.user_id
+		WHERE "
+
+priv const BY_ERRORS: str = r#"
+		 ORDER BY "parsing_error_count" DESC, lower(f.title) ASC
+	"#
+
+pub fn feeds(user_id: i64) -> Vec<StoredFeed> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    select_feeds("${FEEDS}f.user_id = $$1$BY_ERRORS", [sql.int(user_id)])?
+}
+
+priv fn select_feeds(query: str, arguments: [sql.Val]) -> Vec<StoredFeed> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    sql.query_as<StoredFeed>(query, arguments) catch { e => fail Failure { message: "store: unable to fetch feeds: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
+pub fn feed(user_id: i64, id: i64) -> Vec<StoredFeed> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    select_feeds("${FEEDS}f.user_id = $$1 AND f.id = $$2\n\t\t LIMIT 1\n\t", [sql.int(user_id), sql.int(id)]) catch {
+        Failure { message } => fail Failure { message: "store: unable to fetch feed #$id: $message" },
+    }
+}
+
+/// How many entries of each feed are read and unread, by the id of the feed. Feeds without entries are not there.
+@derive(std.Json)
+pub struct FeedCounters { pub reads: std.BTreeMap<str, i64>, pub unreads: std.BTreeMap<str, i64> }
+
+@derive(sql.Row)
+priv struct FeedCount { priv feed_id: i64, priv status: str, priv count: i64 }
+
+pub fn feed_counters(user_id: i64) -> FeedCounters needs { sql.Db, sql.pg.Pg } fails { Failure } { count_entries("", "", [sql.int(user_id), sql.text("read"), sql.text("unread")])? }
+
+priv fn count_entries(join: str, condition: str, arguments: [sql.Val]) -> FeedCounters needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "
+		SELECT
+			e.feed_id,
+			e.status,
+			count(*)
+		FROM
+			entries e
+		$join
+		WHERE
+			e.user_id = $$1 AND e.status IN ($$2, $$3)$condition
+		GROUP BY
+			e.feed_id, e.status
+	"
+    let counts = sql.query_as<FeedCount>(query, arguments) catch { e => fail Failure { message: "store: unable to fetch feed counts: ${miniflux_blood.database.reason(e, query)}" } }
+    let counters = FeedCounters { reads: std.BTreeMap.new(), unreads: std.BTreeMap.new() }
+    for entry in counts { if entry.status == "read" { counters.reads.insert("${entry.feed_id}", entry.count) } else { counters.unreads.insert("${entry.feed_id}", entry.count) } }
+    counters
+}
+
+/// Returns the feeds of a category. First those with the most failures, then those with the most unread entries; disabled
+/// ones are last.
+pub fn feeds_of_category(user_id: i64, category_id: i64) -> Vec<StoredFeed> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let counters = count_entries("INNER JOIN feeds f ON f.id=e.feed_id", " AND f.category_id = $$4", [sql.int(user_id), sql.text("read"), sql.text("unread"), sql.int(category_id)])?
+    let feeds = select_feeds("${FEEDS}f.user_id = $$1 AND f.category_id = $$2$BY_ERRORS", [sql.int(user_id), sql.int(category_id)])?
+    feeds.sort_by { a, b => order(a.feed.values, b.feed.values, counters.unreads) }
+    feeds
+}
+
+priv fn order(a: FeedValues, b: FeedValues, unreads: std.BTreeMap<str, i64>) -> Ordering {
+    a.disabled.cmp(b.disabled).then(b.parsing_error_count.cmp(a.parsing_error_count)).then_with() {
+        (unreads.get_cloned("${b.id}") ?? 0).cmp(unreads.get_cloned("${a.id}") ?? 0).then(a.title.cmp(b.title))
+    }
+}
+
+pub fn has_feed(user_id: i64, id: i64) -> bool needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "SELECT true FROM feeds WHERE user_id=$$1 AND id=$$2 LIMIT 1"
+    let found = sql.scalar_opt<bool>(query, [sql.int(user_id), sql.int(id)]) catch { e => fail Failure { message: "store: unable to check if feed exists: ${miniflux_blood.database.reason(e, query)}" } }
+    found is .Some(_)
+}
+
+/// Whether another feed of the user has the address. Like Miniflux, this takes a failure for a no; the database refuses the
+/// same one.
+pub fn has_another_feed(user_id: i64, id: i64, feed_url: str) -> bool needs { sql.Db } {
+    let found = try sql.scalar_opt<bool>("SELECT true FROM feeds WHERE id <> $$1 AND user_id=$$2 AND feed_url=$$3 LIMIT 1", [sql.int(id), sql.int(user_id), sql.text(feed_url)])
+    found is .Ok(.Some(_))
+}
+
+/// Writes all that a feed has in its own table. Like Miniflux, this does not notice if the feed is gone meanwhile.
+pub fn update_feed(feed: Feed) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let values: view FeedValues = feed.values
+    let arguments = [
+        sql.text(values.feed_url), sql.text(values.site_url), sql.text(values.title), sql.int(feed.category.id),
+        sql.text(values.etag_header), sql.text(values.last_modified_header), sql.text(values.checked_at.for_database()),
+        sql.text(values.parsing_error_message), sql.int(values.parsing_error_count), sql.text(values.scraper_rules),
+        sql.text(values.rewrite_rules), sql.text(values.blocklist_rules), sql.text(values.keeplist_rules),
+        sql.text(values.block_filter_entry_rules), sql.text(values.keep_filter_entry_rules), sql.bool(values.crawler),
+        sql.text(values.user_agent), sql.text(values.cookie), sql.text(values.username), sql.text(values.password),
+        sql.bool(values.disabled), sql.text(values.next_check_at.for_database()), sql.bool(values.ignore_http_cache),
+        sql.bool(values.allow_self_signed_certificates), sql.bool(values.fetch_via_proxy), sql.bool(values.hide_globally),
+        sql.text(values.urlrewrite_rules), sql.bool(values.no_media_player), sql.text(values.apprise_service_urls),
+        sql.text(values.webhook_url), sql.bool(values.disable_http2), sql.text(values.description),
+        sql.bool(values.ntfy_enabled), sql.int(values.ntfy_priority), sql.text(values.ntfy_topic),
+        sql.bool(values.pushover_enabled), sql.int(values.pushover_priority), sql.text(values.proxy_url),
+        sql.bool(values.ignore_entry_updates), sql.text(values.language), sql.bool(values.gotify_enabled),
+        sql.text(values.gotify_token), sql.int(values.id), sql.int(values.user_id),
+    ]
+    let _ = sql.exec(UPDATE, arguments) catch {
+        e => fail Failure { message: "store: unable to update feed #${values.id}: ${miniflux_blood.database.reason(e, UPDATE)}" },
+    }
+}
+
+priv const UPDATE: str = r"
+		UPDATE
+			feeds
+		SET
+			feed_url=$1,
+			site_url=$2,
+			title=$3,
+			category_id=$4,
+			etag_header=$5,
+			last_modified_header=$6,
+			checked_at=$7,
+			parsing_error_msg=$8,
+			parsing_error_count=$9,
+			scraper_rules=$10,
+			rewrite_rules=$11,
+			blocklist_rules=$12,
+			keeplist_rules=$13,
+			block_filter_entry_rules=$14,
+			keep_filter_entry_rules=$15,
+			crawler=$16,
+			user_agent=$17,
+			cookie=$18,
+			username=$19,
+			password=$20,
+			disabled=$21,
+			next_check_at=$22,
+			ignore_http_cache=$23,
+			allow_self_signed_certificates=$24,
+			fetch_via_proxy=$25,
+			hide_globally=$26,
+			url_rewrite_rules=$27,
+			no_media_player=$28,
+			apprise_service_urls=$29,
+			webhook_url=$30,
+			disable_http2=$31,
+			description=$32,
+			ntfy_enabled=$33,
+			ntfy_priority=$34,
+			ntfy_topic=$35,
+			pushover_enabled=$36,
+			pushover_priority=$37,
+			proxy_url=$38,
+			ignore_entry_updates=$39,
+			language=$40,
+			gotify_enabled=$41,
+			gotify_token=$42
+		WHERE
+			id=$43 AND user_id=$44
+	"
+
+/// Removes a feed. The database removes its entries.
+pub fn remove_feed(user_id: i64, id: i64) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "DELETE FROM feeds WHERE id=$$1 AND user_id=$$2"
+    let _ = sql.exec(query, [sql.int(id), sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to delete feed #$id: ${miniflux_blood.database.reason(e, query)}" } }
+}

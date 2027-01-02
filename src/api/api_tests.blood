@@ -206,7 +206,9 @@ test "nobody waits for a connection while a password is hashed" {
 
 test "another method for a page is answered with those that it has" {
     for (path, allowed) in [("/v1/users", "GET, HEAD, POST"), ("/v1/users/1", "DELETE, GET, HEAD, PUT"), ("/v1/users/1/mark-all-as-read", "PUT"), ("/v1/api-keys/1", "DELETE"),
-        ("/v1/categories", "GET, HEAD, POST"), ("/v1/categories/1", "DELETE, PUT"), ("/v1/categories/1/mark-all-as-read", "PUT")] {
+        ("/v1/categories", "GET, HEAD, POST"), ("/v1/categories/1", "DELETE, PUT"), ("/v1/categories/1/mark-all-as-read", "PUT"),
+        ("/v1/categories/1/feeds", "GET, HEAD"), ("/v1/feeds", "GET, HEAD"), ("/v1/feeds/1", "DELETE, GET, HEAD, PUT"), ("/v1/feeds/counters", "DELETE, GET, HEAD, PUT"), ("/v1/feeds/1/mark-all-as-read", "PUT"),
+        ("/v1/feeds/1/icon", "GET, HEAD"), ("/v1/icons/1", "GET, HEAD")] {
         provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
             let reply = outcome_of("PATCH", path, "", true, [])
             assert reply.status == 405
@@ -217,7 +219,8 @@ test "another method for a page is answered with those that it has" {
 
 test "only pages that read a body refuse one that is too long" {
     for (method, path, refuses) in [("POST", "/v1/users", true), ("PUT", "/v1/users/1", true), ("POST", "/v1/api-keys", true), ("GET", "/v1/users", false), ("PUT", "/v1/users/1/mark-all-as-read", false),
-        ("POST", "/v1/categories", true), ("PUT", "/v1/categories/1", true), ("GET", "/v1/categories", false), ("DELETE", "/v1/categories/1", false), ("PUT", "/v1/categories/1/mark-all-as-read", false)] {
+        ("POST", "/v1/categories", true), ("PUT", "/v1/categories/1", true), ("GET", "/v1/categories", false), ("DELETE", "/v1/categories/1", false), ("PUT", "/v1/categories/1/mark-all-as-read", false),
+        ("PUT", "/v1/feeds/1", true), ("PUT", "/v1/feeds/counters", true), ("GET", "/v1/feeds/1", false), ("DELETE", "/v1/feeds/1", false), ("PUT", "/v1/feeds/1/mark-all-as-read", false), ("PUT", "/v1/feeds/refresh", false)] {
         provide { std.Log.Null } {
             let asked = request(method, path, [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
             asked.body_length = 1_048_577
@@ -270,8 +273,8 @@ priv layer SaboteurFs(free: std.sync.Semaphore, unread: std.sync.Semaphore): std
     ..
 }
 
-/// The answer to an administrator in Kathmandu when the database then gives these users.
-priv fn users_with(path: str, move found: sql.Rows, free: view std.sync.Semaphore, unread: view std.sync.Semaphore) -> str needs { std.sys.Fs } {
+/// The answer to an administrator in Kathmandu when the database then gives these rows.
+priv fn text_in_kathmandu(path: str, move found: sql.Rows, free: view std.sync.Semaphore, unread: view std.sync.Semaphore) -> str needs { std.sys.Fs } {
     provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, SaboteurFs(free, unread) } {
         sql.RecorderCtrl.push_rows(row_of_user(1, true, "Asia/Kathmandu"))
         for _ in 0..2 { sql.RecorderCtrl.push_exec(1) }
@@ -286,8 +289,14 @@ test "the time zone is read once, and nobody waits for a connection meanwhile" {
         for (path, count) in [("/v1/users", 3u64), ("/v1/users/2", 1)] {
             let rows = row_of_user(2, false, "UTC", sql.text("2024-07-01 21:30:00+00"))
             for _ in 1..count { rows.items.push(rows.items[0].clone()) }
-            let text = users_with(path, rows, std.sync.Semaphore.new(1), std.sync.Semaphore.new(1))
+            let text = text_in_kathmandu(path, rows, std.sync.Semaphore.new(1), std.sync.Semaphore.new(1))
             assert text.split("2024-07-02T03:15:00+05:45").len() == count + 1
+        }
+        for (path, count) in [("/v1/feeds", 3u64), ("/v1/feeds/7", 1)] {
+            let rows = row_of_feed(7, "Asia/Kathmandu")
+            for _ in 1..count { rows.items.push(rows.items[0].clone()) }
+            let text = text_in_kathmandu(path, rows, std.sync.Semaphore.new(1), std.sync.Semaphore.new(1))
+            assert text.split("\"checked_at\":\"2024-07-01T21:30:00.5+05:45\"").len() == count + 1
         }
     }
 }

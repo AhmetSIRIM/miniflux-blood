@@ -20,15 +20,17 @@ var tables = []string{
 	`SELECT to_jsonb(i) FROM integrations i ORDER BY user_id`,
 	`SELECT to_jsonb(s) FROM web_sessions s WHERE user_id IS NOT NULL ORDER BY id`,
 	`SELECT to_jsonb(e) || jsonb_build_object('published_at', CASE WHEN published_at BETWEEN now() - interval '1 day' AND now() + interval '1 day' THEN 'near' ELSE published_at::text END, 'changed_at', CASE WHEN changed_at >= '{started}' THEN 'now' WHEN changed_at >= '{created}' THEN 'earlier' ELSE changed_at::text END) FROM entries e ORDER BY id`,
-	`SELECT jsonb_build_array(id, user_id, category_id, title) FROM feeds ORDER BY id`,
+	`SELECT to_jsonb(f) || jsonb_build_object('checked_at', CASE WHEN checked_at BETWEEN '{created}' AND now() THEN 'recent' ELSE checked_at::text END, 'next_check_at', CASE WHEN next_check_at BETWEEN '{created}' AND now() THEN 'recent' ELSE next_check_at::text END) FROM feeds f ORDER BY id`,
+	`SELECT to_jsonb(i) || jsonb_build_object('content', CASE WHEN length(content) < 100 THEN md5(content) ELSE length(content) || ' bytes' END) FROM icons i ORDER BY id`,
+	`SELECT to_jsonb(fi) FROM feed_icons fi ORDER BY feed_id, icon_id`,
 }
 
 // prepared are rows that no request can make yet.
 var prepared = []string{
 	"INSERT INTO categories (user_id, title) VALUES (2, 'All')",
 	"INSERT INTO integrations (user_id) VALUES (2)",
-	`INSERT INTO feeds (user_id, category_id, title, feed_url, site_url, checked_at)
-		SELECT user_id, id, 'feed of ' || user_id, 'https://example.org/' || user_id, 'https://example.org/', '2025-01-02' FROM categories WHERE title = 'All' AND user_id < 3`,
+	`INSERT INTO feeds (user_id, category_id, title, feed_url, site_url, checked_at, next_check_at)
+		SELECT user_id, id, 'feed of ' || user_id, 'https://example.org/' || user_id, 'https://example.org/', '2025-01-02', '2025-01-02' FROM categories WHERE title = 'All' AND user_id < 3`,
 	`INSERT INTO entries (user_id, feed_id, hash, published_at, title, url, status, changed_at, created_at)
 		SELECT user_id, id, n || '', '2025-01-02', 'entry ' || n, 'https://example.org/' || n, (CASE WHEN n = 3 THEN 'read' ELSE 'unread' END)::entry_status, '2025-01-02', '2025-01-02'
 		FROM feeds, generate_series(1, 4) n`,
@@ -212,7 +214,7 @@ func longSettings() []exchange {
 	const limit = 1 << 20
 	admin := "X-Auth-Token: " + apiKey
 	out := []exchange{}
-	for _, page := range []struct{ method, path string }{{"PUT", "/v1/users/1"}, {"POST", "/v1/users"}, {"POST", "/v1/api-keys"}, {"POST", "/v1/categories"}, {"PUT", "/v1/categories/1"}} {
+	for _, page := range []struct{ method, path string }{{"PUT", "/v1/users/1"}, {"POST", "/v1/users"}, {"POST", "/v1/api-keys"}, {"POST", "/v1/categories"}, {"PUT", "/v1/categories/1"}, {"PUT", "/v1/feeds/8003"}} {
 		name := page.method + " " + page.path
 		out = append(out,
 			exchange{name: name + " slightly below the limit", request: send(page.method, page.path, padded(limit-1), admin)},

@@ -9,7 +9,7 @@ namespace miniflux_blood.json_input
 
 /// What a field holds, in the words of Go that a message has for it.
 @derive(Copy)
-pub enum Kind { Text, Flag, Whole, Fraction }
+pub enum Kind { Text, Flag, Whole, LongWhole, Fraction }
 
 /// A field that a page reads. With `has_null`, null takes away what came before it under the same name. Without it, null
 /// changes nothing.
@@ -70,7 +70,7 @@ priv fn named(wanted: [Field], name: str) -> Option<Field> {
     .None
 }
 
-priv fn go_type(kind: Kind) -> str { match kind { .Text => "string", .Flag => "bool", .Whole => "int", .Fraction => "float64" } }
+priv fn go_type(kind: Kind) -> str { match kind { .Text => "string", .Flag => "bool", .Whole => "int", .LongWhole => "int64", .Fraction => "float64" } }
 
 priv fn kind_at(body: [u8], at: u64) -> str {
     match body[at] { '"' => "string", '{' => "object", '[' => "array", 't' | 'f' => "bool", 'n' => "null", _ => "number" }
@@ -82,9 +82,9 @@ priv fn value_of(written: [u8], kind: Kind) -> Result<Value, str> {
     match kind {
         .Text => if found == "string" { return .Ok(.Text(unescaped(written[1..written.len - 1]))) },
         .Flag => if found == "bool" { return .Ok(.Flag(written[0] == 't')) },
-        .Whole | .Fraction => if found == "number" {
+        .Whole | .LongWhole | .Fraction => if found == "number" {
             let digits = miniflux_blood.text.from_bytes(written)
-            let number = if kind is .Whole { whole(digits) } else { fraction(digits) }
+            let number = if kind is .Fraction { fraction(digits) } else { whole(digits) }
             return match number { .Some(value) => .Ok(value), .None => .Err("number $digits") }
         },
     }

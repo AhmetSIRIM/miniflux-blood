@@ -6,8 +6,8 @@ feeds, use the original.
 
 The reference is [Miniflux 2.3.7](https://github.com/miniflux/v2/tree/2.3.7). So far it reads one feed in RSS, Atom or
 JSON Feed, migrates the database, and serves the beginning of the REST API: the health checks, the login, the users, the
-API keys, the categories, whether a service for saved entries is on, and the version. Feeds and entries are not there
-yet, also not those of a category, and there are no web pages.
+API keys, the categories, the feeds in the database with their icons, whether a service for saved entries is on, and the
+version. It cannot add or refresh a feed yet, entries are not there, and there are no web pages.
 
 ```sh
 blood pkg fetch
@@ -38,6 +38,10 @@ curl -u ada:secret123 http://127.0.0.1:8080/v1/me
 
 It has no TLS, so put it behind a proxy that has if others can reach it.
 
+After many large answers at the same time, such as lists of thousands of feeds, the server keeps a lot of memory for the
+next ones. On Linux with glibc, `MALLOC_MMAP_THRESHOLD_=131072` in the environment makes that less. What it does to the
+speed is not measured.
+
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `DATABASE_URL` | The database, as a URL or as pairs such as `user=ada dbname=miniflux`. `PGPASSWORD` and the other variables of PostgreSQL fill in what it leaves out. | the one of Miniflux |
@@ -65,4 +69,6 @@ It has no TLS, so put it behind a proxy that has if others can reach it.
 [Apache 2.0](LICENSE), the license of Miniflux. Files translated from Miniflux, which is copyright The Miniflux
 Authors, say so at the top. Files that follow the standard library of Go or its `golang.org/x` modules carry its
 notice, and its [BSD license](LICENSES/BSD-3-Clause.txt) is here as well. The same goes for files that follow
-[lib/pq](https://github.com/lib/pq), the PostgreSQL client of Miniflux, and its [MIT license](LICENSES/MIT.txt).
+[lib/pq](https://github.com/lib/pq), the PostgreSQL client of Miniflux, and its [MIT license](LICENSES/MIT.txt),
+and for files that follow [cascadia](https://github.com/andybalholm/cascadia), which reads the CSS selectors of
+Miniflux, and its [BSD license](LICENSES/BSD-2-Clause.txt).

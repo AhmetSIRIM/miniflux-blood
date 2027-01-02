@@ -44,23 +44,18 @@ priv enum DateRule {
 }
 
 /// Tells for each entry whether the rules keep it out. What blocks an entry counts before what keeps it. As soon as there is a
-/// rule that keeps entries, all others are out. A pattern with a mistake is ignored, with a warning.
+/// rule that keeps entries, all others are out. A pattern with a mistake is ignored, with a warning if an entry needs it.
 pub fn RuleTexts.blocked(t: RuleTexts, entries: [miniflux_blood.feed.Entry], now: miniflux_blood.date.Moment) -> Vec<bool> needs { std.sys.Stdio } {
     // Each rule looks at all entries before the next one, so that its pattern is not needed again after that.
     let patterns = ReadyPatterns {}
     let blocked: Vec<bool> = [false for _ in entries]
     for rule in rules_in([t.user_block.clone(), t.feed_block.clone()]) { rule.mark(mut blocked, entries, now, mut patterns) }
+    if t.blocklist != "" { let _ = patterns.mark(t.blocklist, mut blocked, entries, is_anywhere) }
     let kept = blocked.clone()
     let keeping = rules_in([t.user_keep.clone(), t.feed_keep.clone()])
     for rule in keeping { rule.mark(mut kept, entries, now, mut patterns) }
-    let kept_by_list = blocked.clone()
-    if t.blocklist != "" { let _ = patterns.mark(t.blocklist, mut blocked, entries, is_anywhere) }
-    let has_keeplist = t.keeplist != "" && patterns.mark(t.keeplist, mut kept_by_list, entries, is_anywhere)
-    if keeping.len() == 0 {
-        // A list that is missing or has a mistake keeps everything.
-        if !has_keeplist { return blocked }
-        kept = kept_by_list
-    }
+    // Without such rules, the old list counts. If it is missing or has a mistake, it keeps everything.
+    if keeping.len() == 0 && !(t.keeplist != "" && patterns.mark(t.keeplist, mut kept, entries, is_anywhere)) { return blocked }
     for i in 0..entries.len() { blocked[i] = blocked[i] || !kept[i] }
     blocked
 }
@@ -110,6 +105,9 @@ priv fn rule(field: str, value: str) -> Rule {
     }
     .Field(wanted, value.clone())
 }
+
+/// Whether the text says which dates a rule takes, such as "before:2024-01-31" or "max-age:30d".
+pub fn is_date_rule(text: str) -> bool { date_rule(text) is .Some(_) }
 
 priv fn date_rule(text: str) -> Option<DateRule> {
     if text == "future" { return .Some(.Future) }

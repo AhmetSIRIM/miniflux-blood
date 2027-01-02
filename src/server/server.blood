@@ -20,7 +20,8 @@ priv const MAX_HEADERS: u64 = 500
 /// Stands for the header "Connection" between `response` and `on_send`, because Blood only takes that one in the second.
 priv const CLOSING: str = "X-Closing"
 
-/// The largest request that Blood can hold.
+/// The largest request that Blood can hold. An answer may have the same size, and without this setting Blood closes the
+/// connection instead of sending a large one.
 priv const MAX_MESSAGE: u64 = 0xffff_ffff
 
 /// How many checks of the database run at once, for each address. Another one waits, but not for longer than a check may
@@ -232,7 +233,7 @@ priv fn take_requests(
 }
 
 priv fn workers(count: u64) -> http.WorkerPool needs { std.tasks.Tasks } fails { Failure } {
-    http.WorkerPool.new(http.WorkerConfig { workers: std.num.max(count, 1), offload: http.OffloadOptions { max_in_flight: std.u32.MAX.to_u64() } }) catch {
+    http.WorkerPool.new(http.WorkerConfig { workers: std.num.max(count, 1), max_response_bytes: MAX_MESSAGE, offload: http.OffloadOptions { max_in_flight: std.u32.MAX.to_u64() } }) catch {
         http.WorkerLimitExceeded { limit, .. } => fail Failure { message: "HTTP server failed to start: there are only $limit threads" },
     }
 }

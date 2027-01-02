@@ -1,0 +1,34 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// The icons of feeds.
+namespace miniflux_blood.api
+
+@derive(std.Json)
+priv struct IconData { priv id: i64, priv mime_type: str, priv data: str }
+
+priv fn icon_of_feed(request: miniflux_blood.server.Request, user_id: i64, free: std.sync.Semaphore) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    let id = id_in(request)
+    if id == 0 { return miniflux_blood.server.bad_request(request, "invalid feed ID") }
+    let found = free.with_permit(1) { try miniflux_blood.storage.icon_of_feed(user_id, id) }
+    icon_reply(request, move found)
+}
+
+priv fn icon(request: miniflux_blood.server.Request, user_id: i64, free: std.sync.Semaphore) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    let id = id_in(request)
+    if id == 0 { return miniflux_blood.server.bad_request(request, "invalid icon ID") }
+    let found = free.with_permit(1) { try miniflux_blood.storage.icon(user_id, id) }
+    icon_reply(request, move found)
+}
+
+priv fn icon_reply(request: miniflux_blood.server.Request, move found: Result<Option<miniflux_blood.storage.Icon>, miniflux_blood.storage.Failure>) -> miniflux_blood.server.Reply needs { std.Log } {
+    match move found {
+        .Ok(.Some(icon)) => {
+            let data = "${icon.mime_type};base64,${std.enc.base64_str(icon.content, .Standard)}"
+            miniflux_blood.server.json(request, 200, miniflux_blood.json_output.encode(IconData { id: icon.id, mime_type: icon.mime_type, data }))
+        },
+        .Ok(.None) => miniflux_blood.server.not_found(request),
+        .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+    }
+}

@@ -1,0 +1,223 @@
+namespace miniflux_blood.api
+
+/// A feed with an icon as the database gives it. Each text is the name of its column.
+priv fn row_of_feed(id: i64, timezone: str = "UTC") -> sql.Rows {
+    let (columns, items): (Vec<str>, Vec<sql.Val>) = ([], [])
+    for name in [
+        "feed_url", "site_url", "title", "description", "language", "etag_header", "last_modified_header", "parsing_error_msg", "scraper_rules", "rewrite_rules", "url_rewrite_rules", "blocklist_rules", "keeplist_rules",
+        "block_filter_entry_rules", "keep_filter_entry_rules", "user_agent", "cookie", "username", "password", "category_title", "external_id", "apprise_service_urls", "webhook_url", "ntfy_topic", "proxy_url", "gotify_token",
+    ] { columns.push(name.clone()); items.push(sql.text(name)) }
+    for name in [
+        "crawler", "ignore_http_cache", "allow_self_signed_certificates", "fetch_via_proxy", "disabled", "no_media_player", "hide_globally", "category_hidden", "disable_http2", "ntfy_enabled", "pushover_enabled", "ignore_entry_updates", "gotify_enabled",
+    ] { columns.push(name.clone()); items.push(sql.bool(true)) }
+    for (name, value) in [("user_id", 1i64), ("id", id), ("parsing_error_count", 4), ("category_id", 11), ("icon_id", 12), ("ntfy_priority", 5), ("pushover_priority", -2)] { columns.push(name.clone()); items.push(sql.int(value)) }
+    for (name, value) in [("checked_at", "2024-07-01 21:30:00.5"), ("next_check_at", "2024-07-02 00:00:00"), ("timezone", timezone.clone())] { columns.push(name.clone()); items.push(sql.text(value)) }
+    sql.Rows { columns, items: [sql.Record { vals: items }] }
+}
+
+/// The same row with another value in one of its columns.
+priv fn changed(move rows: sql.Rows, name: str, value: sql.Val) -> sql.Rows {
+    for at in 0..rows.columns.len() { if rows.columns[at] == name { rows.items[0].vals[at] = value.clone() } }
+    rows
+}
+
+test "a feed or an icon of somebody else is one that does not exist, whatever the body says" {
+    for (method, path, body) in [
+        ("GET", "/v1/feeds/7", ""), ("PUT", "/v1/feeds/7", "{}"), ("PUT", "/v1/feeds/7", r#"{"title":"","category_id":99}"#), ("DELETE", "/v1/feeds/7", ""), ("PUT", "/v1/feeds/7/mark-all-as-read", ""),
+        ("GET", "/v1/feeds/7/icon", ""), ("GET", "/v1/icons/7", ""), ("GET", "/v1/categories/7/feeds", ""),
+    ] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+            // An administrator has no more rights here.
+            assert outcome_of(method, path, body, true, [no_rows()]).status == 404
+            assert sql.RecorderCtrl.call_count() == QUERIES_OF_LOGIN + 1
+            assert last_values() == [sql.int(1), sql.int(7)]
+        }
+    }
+}
+
+test "no feed and no icon has a number that is none" {
+    for (method, path, mistake) in [
+        ("GET", "/v1/feeds/0", "invalid feed ID"), ("PUT", "/v1/feeds/-1", "invalid feed ID"), ("DELETE", "/v1/feeds/x", "invalid feed ID"), ("PUT", "/v1/feeds/1x/mark-all-as-read", "invalid feed ID"),
+        ("GET", "/v1/feeds/0/icon", "invalid feed ID"), ("GET", "/v1/icons/0", "invalid icon ID"), ("GET", "/v1/categories/0/feeds", "invalid category ID"),
+    ] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+            let reply = outcome_of(method, path, "{", true, [])
+            assert reply.status == 400
+            assert miniflux_blood.text.from_bytes(reply.body).contains(mistake)
+            assert sql.RecorderCtrl.call_count() == QUERIES_OF_LOGIN
+        }
+    }
+}
+
+test "a feed without an icon still says so" {
+    for (name, icon) in [("none", r#""icon":{"feed_id":7,"icon_id":12,"external_icon_id":"external_id"}}"#), ("icon_id", r#""icon":{"feed_id":7,"icon_id":0,"external_icon_id":""}}"#), ("external_id", r#""icon":{"feed_id":7,"icon_id":0,"external_icon_id":""}}"#)] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+            let reply = outcome_of("GET", "/v1/feeds/7", "", false, [changed(row_of_feed(7), name, sql.null())])
+            assert reply.status == 200
+            assert miniflux_blood.text.from_bytes(reply.body).ends_with("\"category\":{\"id\":11,\"title\":\"category_title\",\"user_id\":1,\"hide_globally\":true},$icon")
+        }
+    }
+}
+
+test "lists and counters that are empty are not null" {
+    for (path, rows, expected) in [("/v1/feeds", 1u64, "[]"), ("/v1/feeds/counters", 1, r#"{"reads":{},"unreads":{}}"#), ("/v1/categories/7/feeds", 2, "[]")] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+            let found: Vec<sql.Rows> = if rows == 2 { [row_of_category(7, "a", false)] } else { [] }
+            for _ in 0..rows { found.push(no_rows()) }
+            assert miniflux_blood.text.from_bytes(outcome_of("GET", path, "", false, move found).body) == expected
+        }
+    }
+}
+
+test "counters are sorted by the text of the number" {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+        let items: Vec<sql.Record> = []
+        for (id, status) in [(9i64, "unread"), (10, "unread"), (10, "read"), (100, "unread")] { items.push(sql.Record { vals: [sql.int(id), sql.text(status), sql.int(id * 2)] }) }
+        let reply = outcome_of("GET", "/v1/feeds/counters", "", false, [sql.Rows { columns: ["feed_id", "status", "count"], items }])
+        assert miniflux_blood.text.from_bytes(reply.body) == r#"{"reads":{"10":20},"unreads":{"10":20,"100":200,"9":18}}"#
+    }
+}
+
+test "feeds of a category with mistakes and with unread entries come first, and disabled ones last" {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+        let counts: Vec<sql.Record> = []
+        for (id, count) in [(3i64, 5i64), (4, 50), (6, 5)] { counts.push(sql.Record { vals: [sql.int(id), sql.text("unread"), sql.int(count)] }) }
+        let feeds = sql.Rows { columns: [], items: [] }
+        for (id, title, errors, disabled) in [(1i64, "a", 9i64, true), (2, "a", 0, false), (3, "b", 0, false), (4, "z", 0, false), (5, "a", 1, false), (6, "B", 0, false)] {
+            let row = changed(changed(changed(row_of_feed(id), "title", sql.text(title)), "parsing_error_count", sql.int(errors)), "disabled", sql.bool(disabled))
+            feeds.columns = row.columns.clone()
+            feeds.items.push(row.items[0].clone())
+        }
+        let reply = outcome_of("GET", "/v1/categories/7/feeds", "", false, [row_of_category(7, "a", false), sql.Rows { columns: ["feed_id", "status", "count"], items: counts }, feeds])
+        let text = miniflux_blood.text.from_bytes(reply.body)
+        let ids: Vec<str> = []
+        for part in text.split("{\"id\":")[1..] { if miniflux_blood.text.cut(part, ",\"user_id\":1,\"feed_url\"") is .Some((id, _)) { ids.push(id) } }
+        assert ids == ["5", "4", "6", "3", "2", "1"]
+    }
+}
+
+/// The answer to a change of a feed, which has the same row before and after it.
+priv fn outcome_of_change(body: str, move between: Vec<sql.Rows>) -> miniflux_blood.server.Reply needs { sql.Db, sql.RecorderCtrl, sql.pg.Pg, std.Log, std.sys.Random } {
+    let rows: Vec<sql.Rows> = [row_of_feed(7)]
+    rows.append_move(between)
+    rows.push(row_of_feed(7))
+    sql.RecorderCtrl.push_exec(1)
+    outcome_of("PUT", "/v1/feeds/7", body, false, move rows)
+}
+
+/// The values of the query that writes a feed.
+priv fn written_values() -> Vec<sql.Val> needs { sql.RecorderCtrl } {
+    for call in sql.RecorderCtrl.calls() { if call is .Exec { sql, params } && sql.contains("gotify_token=") { return params.clone() } }
+    []
+}
+
+test "the change of a feed keeps what is not in the body" {
+    let untouched: Vec<sql.Val> = []
+    for (body, at, value) in [
+        ("{}", 0u64, sql.text("feed_url")), (r#"{"title":null,"category_id":null,"crawler":null}"#, 0, sql.text("feed_url")), (r#"{"description":""}"#, 31, sql.text("description")), (r#"{"description":"new"}"#, 31, sql.text("new")),
+        (r#"{"title":"new"}"#, 2, sql.text("new")), (r#"{"cookie":""}"#, 17, sql.text("")), (r#"{"proxy_url":""}"#, 37, sql.text("")), (r#"{"crawler":false}"#, 15, sql.bool(false)), (r#"{"disable_http2":false}"#, 30, sql.bool(false)),
+    ] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+            assert outcome_of_change(body, []).status == 201
+            let values = written_values()
+            assert values.len() == 44
+            if untouched == [] { untouched = values.clone() }
+            let expected = untouched.clone()
+            expected[at] = value.clone()
+            assert values == expected
+            // The last failure no longer counts, and the feed stays with its user.
+            assert values[7..9] == [sql.text(""), sql.int(0)]
+            assert values[42..44] == [sql.int(7), sql.int(1)]
+        }
+    }
+}
+
+test "a feed only moves to a category of its user" {
+    for (found, status) in [(no_rows(), 400u16), (sql.Rows { columns: ["true"], items: [sql.Record { vals: [sql.bool(true)] }] }, 201)] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+            let reply = outcome_of_change(r#"{"category_id":99}"#, [found.clone()])
+            assert reply.status == status
+            let values = written_values()
+            if status == 201 { assert values[3] == sql.int(99) } else { assert values == [] }
+        }
+    }
+}
+
+test "the first mistake in the change of a feed counts, and changes nothing" {
+    let bad = r#""proxy_url":"x","keep_filter_entry_rules":"x","block_filter_entry_rules":"x","urlrewrite_rules":"x","scraper_rules":"<","rewrite_rules":"x","keeplist_rules":"(","blocklist_rules":"(","title":"","site_url":"x","feed_url":"x""#
+    let fields = bad.split(",")
+    for (count, mistake) in [
+        (11u64, "Invalid feed URL."), (10, "Invalid site URL."), (9, "The feed title cannot be empty."), (8, "The block list rule is invalid."), (7, "The keep list rule is invalid."), (6, "Unknown rewrite rule"), (5, "The scraper rule is not a valid CSS selector"),
+        (4, "The URL rewrite rule is invalid"), (3, "Invalid Block rule"), (2, "Invalid Keep rule"), (1, "Invalid proxy URL."),
+    ] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+            let reply = outcome_of_change("{${std.text.join([field.clone() for field in fields[0..count]], ",")}}", [])
+            assert reply.status == 400
+            assert miniflux_blood.text.from_bytes(reply.body).contains(mistake)
+            assert written_values() == []
+        }
+    }
+}
+
+test "rules and a proxy can be taken away" {
+    for (field, at) in [("scraper_rules", 9u64), ("rewrite_rules", 10), ("blocklist_rules", 11), ("keeplist_rules", 12), ("block_filter_entry_rules", 13), ("keep_filter_entry_rules", 14), ("urlrewrite_rules", 26), ("proxy_url", 37)] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+            assert outcome_of_change("{\"$field\":\"\"}", []).status == 201
+            assert written_values()[at] == sql.text("")
+        }
+    }
+}
+
+test "the address of another feed is taken" {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+        let reply = outcome_of_change(r#"{"feed_url":"https://example.org/"}"#, [sql.Rows { columns: ["true"], items: [sql.Record { vals: [sql.bool(true)] }] }])
+        assert reply.status == 400
+        assert miniflux_blood.text.from_bytes(reply.body).contains("This feed already exists.")
+        assert last_values() == [sql.int(7), sql.int(1), sql.text("https://example.org/")]
+    }
+}
+
+test "a feed that is gone after its change is null" {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+        sql.RecorderCtrl.push_exec(0)
+        let reply = outcome_of("PUT", "/v1/feeds/7", "{}", false, [row_of_feed(7), no_rows()])
+        assert reply.status == 201
+        assert miniflux_blood.text.from_bytes(reply.body) == "null"
+    }
+}
+
+test "a failure shows none of the secrets of a feed" {
+    for body in ["{", "{}", r#"{"password":"new secret","cookie":"new secret","proxy_url":"new secret"}"#, r#"{"password":"new secret","username":1}"#, r#"{"feed_url":"https://ada:secret@example.org/"}"#] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Sim, std.sys.Random.Fixed } {
+            let rows = row_of_feed(7)
+            for name in ["username", "password", "cookie", "proxy_url", "gotify_token", "webhook_url", "apprise_service_urls"] { rows = changed(rows, name, sql.text("old secret")) }
+            rows = changed(rows, "feed_url", sql.text("https://ada:secret@example.org/feed"))
+            sql.RecorderCtrl.push_exec(1)
+            sql.RecorderCtrl.push_exec(1)
+            sql.RecorderCtrl.push_exec_err(.Connection)
+            let reply = outcome_of("PUT", "/v1/feeds/7", body, false, [rows])
+            assert reply.status >= 400
+            assert !miniflux_blood.text.from_bytes(reply.body).contains("secret")
+            for record in std.sim.Log.records() { assert !"$record".contains("secret") }
+        }
+    }
+}
+
+test "only entries from before the request are marked as read in a feed" {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Sim, std.sys.Random.Fixed } {
+        sql.RecorderCtrl.push_exec(1)
+        assert outcome_of("PUT", "/v1/feeds/7/mark-all-as-read", "", false, [sql.Rows { columns: ["true"], items: [sql.Record { vals: [sql.bool(true)] }] }]).status == 204
+        assert last_values().contains(sql.text("1970-01-01T00:00:00Z"))
+        let records = std.sim.Log.records()
+        assert "${records[records.len() - 1]}".contains("Marked feed entries as read")
+    }
+}
+
+test "the bytes of an icon are in its JSON" {
+    for path in ["/v1/icons/3", "/v1/feeds/7/icon"] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+            let row = sql.Rows { columns: ["id", "mime_type", "content", "external_id"], items: [sql.Record { vals: [sql.int(3), sql.text("image/png"), sql.bytes([0xfb, 0xff, 0x00, 0x10]), sql.text("x")] }] }
+            assert miniflux_blood.text.from_bytes(outcome_of("GET", path, "", false, [row]).body) == r#"{"id":3,"mime_type":"image/png","data":"image/png;base64,+/8AEA=="}"#
+        }
+    }
+}

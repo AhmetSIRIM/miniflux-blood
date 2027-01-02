@@ -13,10 +13,14 @@ priv const VERSION: str = "2.3.7"
 priv enum Page {
     AllUsers, NewUser, OneUser, ChangedUser, RemovedUser, AllMarkedAsRead, CurrentUser, IntegrationsStatus, Version, ApiKeys, NewApiKey, RemovedApiKey,
     AllCategories, NewCategory, ChangedCategory, RemovedCategory, CategoryMarkedAsRead,
+    AllFeeds, FeedCounters, FeedsOfCategory, OneFeed, ChangedFeed, RemovedFeed, FeedMarkedAsRead, IconOfFeed, Icon,
+    /// One that Miniflux has. Without it here, another pattern would fit its path.
+    Missing,
 }
 
-/// The pages with their methods. "{id}" stands for any text but none. A page for GET also answers HEAD.
-priv const PAGES: [(str, str, Page); 17] = [
+/// The pages with their methods. "{id}" stands for any text but none, so a path with a word in its place comes before it.
+/// A page for GET also answers HEAD.
+priv const PAGES: [(str, str, Page); 27] = [
     ("GET", "/v1/users", .AllUsers),
     ("POST", "/v1/users", .NewUser),
     ("GET", "/v1/users/{id}", .OneUser),
@@ -34,6 +38,16 @@ priv const PAGES: [(str, str, Page); 17] = [
     ("PUT", "/v1/categories/{id}", .ChangedCategory),
     ("DELETE", "/v1/categories/{id}", .RemovedCategory),
     ("PUT", "/v1/categories/{id}/mark-all-as-read", .CategoryMarkedAsRead),
+    ("GET", "/v1/categories/{id}/feeds", .FeedsOfCategory),
+    ("GET", "/v1/feeds", .AllFeeds),
+    ("GET", "/v1/feeds/counters", .FeedCounters),
+    ("GET", "/v1/feeds/{id}", .OneFeed),
+    ("PUT", "/v1/feeds/refresh", .Missing),
+    ("PUT", "/v1/feeds/{id}", .ChangedFeed),
+    ("DELETE", "/v1/feeds/{id}", .RemovedFeed),
+    ("PUT", "/v1/feeds/{id}/mark-all-as-read", .FeedMarkedAsRead),
+    ("GET", "/v1/feeds/{id}/icon", .IconOfFeed),
+    ("GET", "/v1/icons/{id}", .Icon),
 ]
 
 /// The largest body of settings. HTTP_SERVER_MAX_BODY_SIZE has room for a file with many feeds, which is more than a wrong
@@ -65,10 +79,16 @@ pub fn early_answer(request: miniflux_blood.server.Request, site: miniflux_blood
 
 /// Whether the page reads the body of the request.
 pub fn reads_body(request: miniflux_blood.server.Request) -> bool {
-    let path = miniflux_blood.server.route_of(request.escaped_path)
-    for (method, pattern, page) in PAGES { if page is .NewUser | .ChangedUser | .NewApiKey | .NewCategory | .ChangedCategory && request.method == method && fits(path, pattern) { return true } }
-    false
+    page_of(request.method, miniflux_blood.server.route_of(request.escaped_path)) is .Some(.NewUser | .ChangedUser | .NewApiKey | .NewCategory | .ChangedCategory | .ChangedFeed)
 }
+
+priv fn page_of(asked: str, path: str) -> Option<Page> {
+    for (method, pattern, page) in PAGES { if answers(method, asked) && fits(path, pattern) { return .Some(page) } }
+    .None
+}
+
+/// Whether a page for the method also answers the one of the request.
+priv fn answers(method: str, asked: str) -> bool { asked == method || (asked == "HEAD" && method == "GET") }
 
 priv fn fits(path: str, pattern: str) -> bool {
     let given = path.split("/")
@@ -122,36 +142,47 @@ priv fn page_for(request: miniflux_blood.server.Request, body: [u8], site: minif
     needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
 {
     let path = miniflux_blood.server.route_of(request.escaped_path)
-    let allowed: Vec<str> = []
-    for (method, pattern, page) in PAGES {
-        if !fits(path, pattern) { continue }
-        if request.method == method || (request.method == "HEAD" && method == "GET") {
-            return match page {
-                .Version => version(request, site),
-                .CurrentUser => free.with_permit(1) { current_user(request, user.id) },
-                .AllUsers => all_users(request, user, free),
-                .OneUser => one_user(request, user, free),
-                // Those with a body read it, and can compute the hash of a password. Nobody should wait for a connection meanwhile.
-                .NewUser => new_user(request, body, site, user, free, mut keeps_open),
-                .ChangedUser => changed_user(request, body, site, user, free, mut keeps_open),
-                .RemovedUser => free.with_permit(1) { removed_user(request, user) },
-                .AllMarkedAsRead => free.with_permit(1) { all_marked_as_read(request, user.id) },
-                .IntegrationsStatus => free.with_permit(1) { integrations_status(request, user.id) },
-                .ApiKeys => free.with_permit(1) { api_keys(request, user.id) },
-                .NewApiKey => new_api_key(request, body, site, user.id, free, mut keeps_open),
-                .RemovedApiKey => free.with_permit(1) { removed_api_key(request, user.id) },
-                .AllCategories => free.with_permit(1) { all_categories(request, user.id) },
-                .NewCategory => new_category(request, body, site, user.id, free, mut keeps_open),
-                .ChangedCategory => changed_category(request, body, site, user.id, free, mut keeps_open),
-                .RemovedCategory => free.with_permit(1) { removed_category(request, user.id) },
-                .CategoryMarkedAsRead => free.with_permit(1) { category_marked_as_read(request, user.id) },
-            }
-        }
-        allowed.push(method.clone())
-        if method == "GET" { allowed.push("HEAD") }
+    let .Some(page) = page_of(request.method, path) else { return no_page(path) }
+    match page {
+        .Version => version(request, site),
+        .CurrentUser => free.with_permit(1) { current_user(request, user.id) },
+        .AllUsers => all_users(request, user, free),
+        .OneUser => one_user(request, user, free),
+        // Those with a body read it, and can compute the hash of a password. Nobody should wait for a connection meanwhile.
+        .NewUser => new_user(request, body, site, user, free, mut keeps_open),
+        .ChangedUser => changed_user(request, body, site, user, free, mut keeps_open),
+        .RemovedUser => free.with_permit(1) { removed_user(request, user) },
+        .AllMarkedAsRead => free.with_permit(1) { all_marked_as_read(request, user.id) },
+        .IntegrationsStatus => free.with_permit(1) { integrations_status(request, user.id) },
+        .ApiKeys => free.with_permit(1) { api_keys(request, user.id) },
+        .NewApiKey => new_api_key(request, body, site, user.id, free, mut keeps_open),
+        .RemovedApiKey => free.with_permit(1) { removed_api_key(request, user.id) },
+        .AllCategories => free.with_permit(1) { all_categories(request, user.id) },
+        .NewCategory => new_category(request, body, site, user.id, free, mut keeps_open),
+        .ChangedCategory => changed_category(request, body, site, user.id, free, mut keeps_open),
+        .RemovedCategory => free.with_permit(1) { removed_category(request, user.id) },
+        .CategoryMarkedAsRead => free.with_permit(1) { category_marked_as_read(request, user.id) },
+        // These only need a connection for a part of their work.
+        .AllFeeds => all_feeds(request, user.id, free),
+        .FeedCounters => feed_counters(request, user.id, free),
+        .FeedsOfCategory => feeds_of_category(request, user.id, free),
+        .ChangedFeed => changed_feed(request, body, site, user.id, free, mut keeps_open),
+        .OneFeed => one_feed(request, user.id, free),
+        .RemovedFeed => free.with_permit(1) { removed_feed(request, user.id) },
+        .FeedMarkedAsRead => free.with_permit(1) { feed_marked_as_read(request, user.id) },
+        .IconOfFeed => icon_of_feed(request, user.id, free),
+        .Icon => icon(request, user.id, free),
+        .Missing => miniflux_blood.server.plain(404, "404 page not found"),
     }
+}
+
+/// Answers a request for a path that has no page for its method.
+priv fn no_page(path: str) -> miniflux_blood.server.Reply {
+    let allowed: Vec<str> = []
+    for (method, pattern, _) in PAGES { if fits(path, pattern) { allowed.push(method.clone()); if method == "GET" { allowed.push("HEAD") } } }
     if allowed.len() == 0 { return miniflux_blood.server.plain(404, "404 page not found") }
     allowed.sort()
+    allowed.dedup()
     let reply = miniflux_blood.server.plain(405, "Method Not Allowed")
     reply.set("Allow", std.text.join(allowed, ", "))
     reply

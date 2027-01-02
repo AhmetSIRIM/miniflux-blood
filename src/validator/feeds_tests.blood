@@ -1,0 +1,19 @@
+namespace miniflux_blood.validator
+
+test "rules to rewrite entries that Miniflux knows" {
+    for rules in [
+        "", "nl2br", "nl2br, add_image_title", "nl2br(\"ignored\")", r#"remove(".ads, #id > p:not(.a)")"#, r#"replace("a"|"b"),replace_title("(?i)a"|"$1")"#, r#"base64_decode(".x")"#, "nl2br /* a comment */",
+    ] { assert mistake_in_rewrite_rules(rules) is .None }
+}
+
+test "the first rule with a mistake is named" {
+    for (rules, mistake) in [
+        ("nl2br, other", "'other'"), ("remove", "'remove'"), (r#"remove("a >")"#, "'remove'"), (r#"replace("a")"#, "'replace'"), (r#"replace("("|"b")"#, "error parsing regexp"),
+        (r#"other, remove("a"#, "literal not terminated"), ("'ab'", "invalid char literal"), ("é٣ß", "'é٣ß'"), ("x٣²", "'x٣'"),
+    ] { assert (mistake_in_rewrite_rules(rules) ?? "").contains(mistake) }
+}
+
+test "a proxy has a scheme that Miniflux knows, and a host" {
+    for text in ["http://proxy.example:8080", "https://user:secret@proxy.example", "socks5://127.0.0.1:1080", "socks5h://proxy.example"] { assert is_proxy(text) }
+    for text in ["socks4://proxy.example", "SOCKS5://proxy.example", "http://", "http:///x", "https://user:secret@", "proxy.example:80", "http://[::1", "http://proxy.example/%zz"] { assert !is_proxy(text) }
+}
