@@ -272,6 +272,8 @@ func checkMemory(s *side) error {
 	const clients, limit = 20, 50 << 20
 	// settingsSize is what our program takes for settings.
 	const settingsSize = 1 << 20
+	// skippedSize is what Go reads of a body without an answer that needs it.
+	const skippedSize = 1 << 18
 	const kind, wrongKey = "Content-Type: application/json", "X-Auth-Token: wrong"
 	// All are without their ends, so that the program goes on waiting for them.
 	announced := func(path string, size int, header string) string {
@@ -285,6 +287,10 @@ func checkMemory(s *side) error {
 	for _, asked := range []struct{ name, request string }{
 		{"no login", announced("/v1/me", bodySize, "X-Other: none")},
 		{"no login, page with a body", announced("/v1/users", bodySize, "X-Other: none")},
+		{"check of the database", announced("/readyz", bodySize, "X-Other: none")},
+		{"check of the database, short body", announced("/readyz", skippedSize, "X-Other: none")},
+		{"check of the database, large pieces", inPieces("/readyz", large)},
+		{"check of the database, small pieces", inPieces("/%72eadyz", small)},
 		{"no login that can work", announced("/v1/api-keys", bodySize, "Authorization: Basic wrong")},
 		{"wrong key", announced("/v1/me", bodySize, wrongKey)},
 		{"wrong key, page with a body", announced("/v1/api-keys", bodySize, wrongKey)},

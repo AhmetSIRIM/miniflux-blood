@@ -33,6 +33,8 @@ import (
 type exchange struct {
 	name    string
 	request string
+	// later is the rest of the request. It follows after the status 100, or after a pause without an answer.
+	later string
 	// ends says that the client sends nothing more, and only waits.
 	ends bool
 	// differs says why the programs do not agree. They must not agree then, so that docs/differences.md stays right.
@@ -377,12 +379,15 @@ type answer struct {
 	body   string
 }
 
+// pause is long enough for a server to read what came before it.
+const pause = 300 * time.Millisecond
+
 func (s *side) ask(method, request string) (answer, error) {
-	return s.askAndEnd(method, request, false)
+	return s.askAndEnd(method, exchange{request: request})
 }
 
-// askAndEnd also closes its side of the connection if the request ends.
-func (s *side) askAndEnd(method, request string, ends bool) (answer, error) {
+// askAndEnd also sends the rest of the request, and closes its side of the connection if the request ends.
+func (s *side) askAndEnd(method string, exchange exchange) (answer, error) {
 	connection, err := net.DialTimeout("tcp", s.address, patience)
 	if err != nil {
 		return answer{}, err
@@ -390,15 +395,30 @@ func (s *side) askAndEnd(method, request string, ends bool) (answer, error) {
 	defer connection.Close()
 	connection.SetDeadline(time.Now().Add(patience))
 	// A server can answer and close before it has read everything, so this can fail without harm.
+	continues := make(chan bool, 1)
 	go func() {
-		io.WriteString(connection, strings.ReplaceAll(request, "{token}", s.token))
-		if ends {
+		io.WriteString(connection, strings.ReplaceAll(exchange.request, "{token}", s.token))
+		if exchange.later != "" {
+			select {
+			case <-continues:
+			case <-time.After(pause):
+			}
+			io.WriteString(connection, exchange.later)
+		}
+		if exchange.ends {
 			connection.(*net.TCPConn).CloseWrite()
 		}
 	}()
 	start := time.Now()
-	response, err := http.ReadResponse(bufio.NewReader(connection), &http.Request{Method: method})
-	if ends && errors.Is(err, io.ErrUnexpectedEOF) {
+	var received bytes.Buffer
+	reader := bufio.NewReader(io.TeeReader(connection, &received))
+	response, err := http.ReadResponse(reader, &http.Request{Method: method})
+	asksForBody := err == nil && response.StatusCode == http.StatusContinue
+	if asksForBody {
+		continues <- true
+		response, err = http.ReadResponse(reader, &http.Request{Method: method})
+	}
+	if exchange.ends && errors.Is(err, io.ErrUnexpectedEOF) {
 		// The connection is closed without an answer.
 		return answer{header: http.Header{}}, nil
 	}
@@ -411,8 +431,13 @@ func (s *side) askAndEnd(method, request string, ends bool) (answer, error) {
 		return answer{}, fmt.Errorf("%s: %w", s.name, err)
 	}
 	got := answer{status: response.StatusCode, header: response.Header}
-	if response.Close {
-		got.header.Set("Connection", "close")
+	// The package takes this header away, and does not say that HTTP/1.0 had none.
+	if found := connectionHeader.FindSubmatch(received.Bytes()); found != nil {
+		got.header.Set("Connection", string(found[1]))
+	}
+	got.header.Set("Protocol", response.Proto)
+	if asksForBody {
+		got.header.Set("Continue", "sent")
 	}
 	// Go sends longer bodies in chunks. Either way has to name the right length.
 	if method != "HEAD" && (len(response.TransferEncoding) > 0 || response.ContentLength == int64(len(body))) && len(body) > 0 {
@@ -454,6 +479,8 @@ func unpacked(encoding string, body []byte) (string, error) {
 var (
 	times    = regexp.MustCompile(`"(last_login_at|last_used_at|created_at)":"([^"]{19}[.0-9]*)([^"]*)"`)
 	newToken = regexp.MustCompile(`"token":"([0-9a-f]{64})"`)
+	// connectionHeader finds the line in the last head. The one before it, with the status 100, has no headers.
+	connectionHeader = regexp.MustCompile(`^(?:HTTP/1.1 100 Continue\r\n\r\n)?(?:[^\r]+\r\n)+?Connection: ([^\r]*)\r\n`)
 	// The program itself decides these, so they only have to be there.
 	buildFacts = regexp.MustCompile(`"(commit|build_date|go_version|compiler)":"[^"]+"`)
 )
@@ -478,11 +505,11 @@ func (a *answer) markTimes(start time.Time) {
 
 func compareAnswers(sides []*side, exchange exchange) ([]string, error) {
 	method, _, _ := strings.Cut(exchange.request, " ")
-	expected, err := sides[0].askAndEnd(method, exchange.request, exchange.ends)
+	expected, err := sides[0].askAndEnd(method, exchange)
 	if err != nil {
 		return nil, err
 	}
-	actual, err := sides[1].askAndEnd(method, exchange.request, exchange.ends)
+	actual, err := sides[1].askAndEnd(method, exchange)
 	if err != nil {
 		return nil, err
 	}

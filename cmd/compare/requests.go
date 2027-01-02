@@ -30,7 +30,11 @@ const (
 	patternSize = "the size of a pattern that is nearly too large is counted in another way"
 	wideNumber  = "a number that is too large for its column is compared with it, and is not a mistake"
 	unreadBody  = "a body that says that it is longer than what Go skips is refused before the login if no page reads it"
-	manyPieces  = "Go stops to read at the end of a piece, and Blood does not show the pieces"
+	partsRead   = "how much Go reads of a body before it answers depends on its buffers and on the pieces"
+	textsRead   = "the text of a mistake has what Go had read by then"
+	checkBody   = "the checks of the database take no body"
+	earlyBody   = "the HTTP server of Blood asks for the body before the login is checked"
+	oldProtocol = "the HTTP server of Blood always answers with HTTP/1.1, and says that it closes the connection"
 	tooLong     = "a body that says that it is too long is refused before it is read, and before the login"
 )
 
@@ -40,7 +44,12 @@ var limits = map[string]limit{
 	redirected:  {parts: []string{"Content-Length"}},
 	numberZone:  {parts: []string{"body"}},
 	ownZone:     {parts: []string{"body"}},
-	manyPieces:  {parts: []string{"Connection"}},
+	partsRead:   {parts: []string{"Connection"}},
+	textsRead: {parts: []string{"body"}, line: func(expected, actual string) bool {
+		return strings.HasPrefix(expected, `level=WARN msg="Bad Request" error="invalid escape sequence `) && strings.HasPrefix(actual, `level=WARN msg="Bad Request" error="invalid escape sequence `)
+	}},
+	earlyBody:   {parts: []string{"Continue"}},
+	oldProtocol: {parts: []string{"Connection", "Protocol"}},
 	oddBytes:    {line: isLineWithBytes},
 	oddName:     {parts: []string{"body"}, line: isLineWithBytes},
 	longValue: {line: func(expected, actual string) bool {
@@ -251,7 +260,8 @@ func settings() []setting {
 		odd("GET "+path, get(path), webPages)
 	}
 	add("absolute address", bare("GET", "http://localhost/v1/me", password))
-	add("HTTP/1.0", "GET /v1/me HTTP/1.0\r\n"+password+"\r\n\r\n")
+	odd("HTTP/1.0", "GET /v1/me HTTP/1.0\r\n"+password+"\r\n\r\n", oldProtocol)
+	odd("HTTP/1.0, connection kept", "GET /v1/me HTTP/1.0\r\nConnection: keep-alive\r\n"+password+"\r\n\r\n", oldProtocol)
 	add("chunked body", "POST /v1/me HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"+password+"\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
 	add("body that Go skips", withBody("POST", "/v1/me", 1<<18, password))
 	odd("body that Go does not skip", withBody("POST", "/v1/me", 1<<18+1, password), unreadBody)
@@ -332,7 +342,7 @@ func settings() []setting {
 		// The limit is 1 MiB for both, as in the setting "changes".
 		{name: "bodies", variables: []string{"HTTP_SERVER_MAX_BODY_SIZE=1"}, prepared: []string{
 			"INSERT INTO api_keys (user_id, token_hash, description) VALUES (4, sha256('key of slow'), 'slow')",
-		}, exchanges: bodies()},
+		}, exchanges: slices.Concat(withoutLogin(""), continued(), bodies())},
 		// A program only notices this for its next connections.
 		{name: "before another time zone of the database", prepared: []string{
 			"DO $$BEGIN EXECUTE format('ALTER DATABASE %I SET timezone TO 5', current_database()); END$$",
@@ -340,6 +350,7 @@ func settings() []setting {
 			"DELETE FROM api_keys WHERE description = 'padded'",
 		}},
 		{name: "a number as the time zone of the database", exchanges: []exchange{
+			{name: "users", request: get("/v1/users", key), differs: numberZone},
 			{name: "user", request: get("/v1/users/4", key), differs: numberZone},
 			{name: "user by name", request: get("/v1/users/slow", key)},
 		}},
@@ -351,7 +362,7 @@ func settings() []setting {
 			{name: "a known one again", request: send("PUT", "/v1/users/1", `{"timezone":"Asia/Kathmandu"}`, key)},
 			{name: "user in the known one", request: get("/v1/users/4", key)},
 		}},
-		{name: "base path", variables: []string{"BASE_URL=https://example.org/mini/flux/"}, exchanges: []exchange{
+		{name: "base path", variables: []string{"BASE_URL=https://example.org/mini/flux/"}, exchanges: append([]exchange{
 			{name: "healthcheck", request: get("/mini/flux/healthcheck")},
 			{name: "healthcheck at the root", request: get("/healthcheck")},
 			{name: "liveness", request: get("/liveness")},
@@ -373,7 +384,7 @@ func settings() []setting {
 			{name: "escaped rest", request: get("/mini/flux/v1/m%65", key)},
 			{name: "two slashes", request: get("/mini//flux/v1/me", key)},
 			{name: "dots", request: get("/mini/flux/../flux/v1/me", key)},
-		}},
+		}, withoutLogin("/mini/flux")...)},
 		{name: "maintenance", variables: []string{"MAINTENANCE_MODE=1"}, exchanges: []exchange{
 			{name: "API", request: get("/v1/me")}, {name: "nothing", request: get("/nothing")}, {name: "HEAD", request: bare("HEAD", "/v1/me")},
 			{name: "healthcheck", request: get("/healthcheck")}, {name: "readyz", request: get("/readyz")}, {name: "two slashes", request: get("//v1/me")},

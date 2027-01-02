@@ -155,7 +155,8 @@ pub fn bytes_needed(body: [u8]) -> u64 {
     }
 }
 
-/// For how many bytes Go has made room when it has this many. It tries to read as many.
+/// For about how many bytes Go has made room when it has this many. It tries to read as many, but how many it gets also
+/// depends on its other buffers and on how the body arrives.
 pub fn room_for(count: u64) -> u64 {
     let size = FIRST_PART
     while size < count { size *= 2 }
