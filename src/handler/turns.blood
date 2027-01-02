@@ -2,7 +2,7 @@ namespace miniflux_blood.handler
 
 /// The processors for the work on feeds: to check the settings of a new one, and to read and clean what was fetched.
 ///
-/// A user has one turn at a time, so whoever sends many feeds only waits for them alone. Miniflux has no such limit.
+/// A user has one turn at a time, so whoever sends many feeds only waits for them alone.
 pub struct Turns {
     /// How many users work at once.
     priv most: u64,

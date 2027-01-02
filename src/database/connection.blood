@@ -29,7 +29,7 @@ pub fn connect(settings: Settings) -> sql.pg.Pool
     config.max_size = settings.max_connections
     config.min_idle = settings.min_connections
     config.max_lifetime_ns = std.u64.saturating_mul(settings.lifetime_minutes, 60_000_000_000)
-    // Miniflux waits for a free connection without a limit.
+    // As in Miniflux, whoever needs a connection waits until one is free.
     config.acquire_timeout_ms = std.u64.MAX
     let pool = match server.roots {
         .Some(roots) => try sql.pg.Pool.open_with_roots(config, roots.clone()),
