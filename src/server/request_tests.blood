@@ -33,3 +33,16 @@ test "header lines are read as they came" {
     assert [header.name.clone() for header in headers] == ["A", "X-Many", "x-many", "X-Many"]
     assert [miniflux_blood.text.from_bytes(header.value) for header in headers] == ["1", "two", "", "\u{e9}:"]
 }
+
+test "what Go skips of a body that no page reads" {
+    let asked = request("PUT", "/", [])
+    for (rest, is_chunked, expects_continue, expected) in [
+        (SKIPPED_BODY - 1, false, false, true), (SKIPPED_BODY, false, false, false), (SKIPPED_BODY, true, false, true), (SKIPPED_BODY + 1, true, false, false),
+        (0, false, true, true), (1, false, true, false), (1, true, true, false),
+    ] {
+        asked.body_length = if is_chunked { 0 } else { rest }
+        asked.is_chunked = is_chunked
+        asked.expects_continue = expects_continue
+        assert asked.can_skip(rest) == expected
+    }
+}

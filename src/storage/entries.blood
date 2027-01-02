@@ -1,0 +1,11 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.storage
+
+pub fn mark_all_as_read(user_id: i64) needs { sql.Db, sql.pg.Pg, std.Log } fails { Failure } {
+    let query = "UPDATE entries SET status=$$1, changed_at=now() WHERE user_id=$$2 AND status=$$3"
+    let count = sql.exec(query, [sql.text("read"), sql.int(user_id), sql.text("unread")]) catch { e => fail Failure { message: "store: unable to mark all entries as read: ${miniflux_blood.database.reason(e, query)}" } }
+    std.Log.debug("Marked all entries as read", [.Int("user_id", user_id), .Int("nb_entries", count)])
+}

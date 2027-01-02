@@ -8,32 +8,95 @@ namespace miniflux_blood.api
 /// The version of Miniflux whose API this is. Clients decide with it what they can ask for.
 priv const VERSION: str = "2.3.7"
 
-/// Answers a request for a path below "/v1/" if that needs no database: what browsers ask first, and a login that cannot
-/// work.
+/// What a request can ask for.
+@derive(Copy)
+priv enum Page {
+    AllUsers, NewUser, OneUser, ChangedUser, RemovedUser, AllMarkedAsRead, CurrentUser, IntegrationsStatus, Version, ApiKeys, NewApiKey, RemovedApiKey,
+}
+
+/// The pages with their methods. "{id}" stands for any text but none. A page for GET also answers HEAD.
+priv const PAGES: [(str, str, Page); 12] = [
+    ("GET", "/v1/users", .AllUsers),
+    ("POST", "/v1/users", .NewUser),
+    ("GET", "/v1/users/{id}", .OneUser),
+    ("PUT", "/v1/users/{id}", .ChangedUser),
+    ("DELETE", "/v1/users/{id}", .RemovedUser),
+    ("PUT", "/v1/users/{id}/mark-all-as-read", .AllMarkedAsRead),
+    ("GET", "/v1/me", .CurrentUser),
+    ("GET", "/v1/integrations/status", .IntegrationsStatus),
+    ("GET", "/v1/version", .Version),
+    ("GET", "/v1/api-keys", .ApiKeys),
+    ("POST", "/v1/api-keys", .NewApiKey),
+    ("DELETE", "/v1/api-keys/{id}", .RemovedApiKey),
+]
+
+/// The largest body of settings. HTTP_SERVER_MAX_BODY_SIZE has room for a file with many feeds, which is more than a wrong
+/// key may fill the memory with. No setting needs that much. This limit is our own.
+priv const MAX_SETTINGS_BODY: u64 = 1_048_576
+
+/// How long the body of a request can be, for the pages that read one.
+pub fn body_limit(config: miniflux_blood.config.Config) -> u64 { std.num.min(config.max_body, MAX_SETTINGS_BODY) }
+
+/// What a body that is longer than `body_limit` gets.
+priv const TOO_LARGE: str = "http: request body too large"
+
+/// Answers a request for a path below "/v1/" if that needs no database: what browsers ask first, a login that cannot
+/// work, and a body that is too long.
 pub fn early_answer(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site) -> Option<miniflux_blood.server.Reply> needs { std.Log } {
     if request.method == "OPTIONS" {
         let reply = with_access_headers(miniflux_blood.server.empty(204))
         reply.set("Access-Control-Max-Age", "3600")
         return .Some(reply)
     }
-    let .Hopeless(mistake) = attempt_of(request, !site.config.disables_local_auth) else { return .None }
-    let reply = refusal(request, mistake)
-    ask_for_password(mut reply)
+    let reply = match attempt_of(request, !site.config.disables_local_auth) {
+        .Hopeless(mistake) => refusal(request, mistake),
+        // The other pages do not look at the body, so its length is no reason to refuse them.
+        _ => if request.body_length > body_limit(site.config) && reads_body(request) { miniflux_blood.server.bad_request(request, TOO_LARGE) } else { return .None },
+    }
+    if has_password(request) { ask_for_password(mut reply) }
     .Some(with_access_headers(reply))
 }
 
-/// Whether a request that `early_answer` left has a password to check, and not a key.
-pub fn has_password(request: miniflux_blood.server.Request) -> bool { request.value("X-Auth-Token").len() == 0 }
+/// Whether the page reads the body of the request.
+pub fn reads_body(request: miniflux_blood.server.Request) -> bool {
+    let path = miniflux_blood.server.route_of(request.escaped_path)
+    for (method, pattern, page) in PAGES { if page is .NewUser | .ChangedUser | .NewApiKey && request.method == method && fits(path, pattern) { return true } }
+    false
+}
 
-/// Answers a request that `early_answer` left. It waits for one of the connections to the database that `free` counts.
-pub fn answer(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, free: std.sync.Semaphore) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
-    let reply = match attempt_of(request, !site.config.disables_local_auth) {
-        .Key(token) => free.with_permit(1) { page_for(request, site, log_in_with_key(request, token)) },
+priv fn fits(path: str, pattern: str) -> bool {
+    let given = path.split("/")
+    let wanted = pattern.split("/")
+    if given.len() != wanted.len() { return false }
+    for at in 0..wanted.len() { if if wanted[at] == "{id}" { given[at] == "" } else { given[at] != wanted[at] } { return false } }
+    true
+}
+
+/// Whether the answer to a request that `early_answer` left takes long, because it compares or computes the hash of a
+/// password.
+pub fn needs_hash(request: miniflux_blood.server.Request) -> bool {
+    has_password(request) || (reads_body(request) && miniflux_blood.server.route_of(request.escaped_path).starts_with("/v1/users"))
+}
+
+/// Whether the request has a password to check, and not a key.
+priv fn has_password(request: miniflux_blood.server.Request) -> bool { request.value("X-Auth-Token").len() == 0 }
+
+/// Answers a request with this body that `early_answer` left. It waits for one of the connections to the database that `free`
+/// counts. A page that reads the body changes `keeps_open`, which says whether the next request can come over the same connection.
+pub fn answer(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply
+    needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Fs, std.sys.Random }
+{
+    let login: Result<miniflux_blood.storage.User, miniflux_blood.server.Reply> = match attempt_of(request, !site.config.disables_local_auth) {
+        .Key(token) => free.with_permit(1) { log_in_with_key(request, token) },
         .Password(username, password) => {
             note_missing_key(request)
-            if is_right(username, password, free) { free.with_permit(1) { page_for(request, site, log_in_with_name(request, username)) } } else { refused(request, WRONG_PASSWORD, username) }
+            if is_right(username, password, free) { free.with_permit(1) { log_in_with_name(request, username) } } else { .Err(refused(request, WRONG_PASSWORD, username)) }
         },
-        .Hopeless(mistake) => refusal(request, mistake),
+        .Hopeless(mistake) => .Err(refusal(request, mistake)),
+    }
+    let reply = match move login {
+        .Ok(user) => page_for(request, body, site, user, free, mut keeps_open),
+        .Err(refusal) => refusal,
     }
     // Miniflux sends it with every answer after this way to log in, also when that worked.
     if has_password(request) { ask_for_password(mut reply) }
@@ -49,26 +112,65 @@ priv fn with_access_headers(move reply: miniflux_blood.server.Reply) -> miniflux
 
 priv fn ask_for_password(mut reply: miniflux_blood.server.Reply) { reply.set("WWW-Authenticate", "Basic realm=\"Restricted\"") }
 
-priv fn page_for(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, move login: Result<i64, miniflux_blood.server.Reply>) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
-    match move login { .Ok(user_id) => page(request, site, user_id), .Err(refusal) => refusal }
-}
-
-priv fn page(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
-    let name = miniflux_blood.server.route_of(request.escaped_path)
-    if name != "/v1/me" && name != "/v1/version" { return miniflux_blood.server.plain(404, "404 page not found") }
-    if request.method != "GET" && request.method != "HEAD" {
-        let reply = miniflux_blood.server.plain(405, "Method Not Allowed")
-        reply.set("Allow", "GET, HEAD")
-        return reply
+priv fn page_for(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user: miniflux_blood.storage.User, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply
+    needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Fs, std.sys.Random }
+{
+    let path = miniflux_blood.server.route_of(request.escaped_path)
+    let allowed: Vec<str> = []
+    for (method, pattern, page) in PAGES {
+        if !fits(path, pattern) { continue }
+        if request.method == method || (request.method == "HEAD" && method == "GET") {
+            return match page {
+                .Version => version(request, site),
+                .CurrentUser => free.with_permit(1) { current_user(request, user.id) },
+                .AllUsers => all_users(request, user, free),
+                .OneUser => one_user(request, user, free),
+                // Those with a body read it, and can compute the hash of a password. Nobody should wait for a connection meanwhile.
+                .NewUser => new_user(request, body, site, user, free, mut keeps_open),
+                .ChangedUser => changed_user(request, body, site, user, free, mut keeps_open),
+                .RemovedUser => free.with_permit(1) { removed_user(request, user) },
+                .AllMarkedAsRead => free.with_permit(1) { all_marked_as_read(request, user.id) },
+                .IntegrationsStatus => free.with_permit(1) { integrations_status(request, user.id) },
+                .ApiKeys => free.with_permit(1) { api_keys(request, user.id) },
+                .NewApiKey => new_api_key(request, body, site, user.id, free, mut keeps_open),
+                .RemovedApiKey => free.with_permit(1) { removed_api_key(request, user.id) },
+            }
+        }
+        allowed.push(method.clone())
+        if method == "GET" { allowed.push("HEAD") }
     }
-    if name == "/v1/version" { version(request, site) } else { current_user(request, user_id) }
+    if allowed.len() == 0 { return miniflux_blood.server.plain(404, "404 page not found") }
+    allowed.sort()
+    let reply = miniflux_blood.server.plain(405, "Method Not Allowed")
+    reply.set("Allow", std.text.join(allowed, ", "))
+    reply
 }
 
-priv fn current_user(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
-    match try miniflux_blood.storage.user_by_id(user_id) {
-        .Ok(.Some(user)) => miniflux_blood.server.json(request, 200, miniflux_blood.json_output.encode(user)),
-        .Ok(.None) => miniflux_blood.server.not_found(request),
-        .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+/// Returns what stands for "{id}" in the path, which can be any bytes.
+priv fn part_of(request: miniflux_blood.server.Request) -> Vec<u8> { miniflux_blood.url.plain_path(request.escaped_path.split("/")[3]) ?? [] }
+
+/// The same as the number of a row, or 0 if it cannot be one.
+priv fn id_in(request: miniflux_blood.server.Request) -> i64 {
+    std.num.max(miniflux_blood.text.integer(miniflux_blood.text.from_bytes(part_of(request))) ?? 0, 0)
+}
+
+/// Reads the body as JSON, or returns why that is not possible. Afterwards `keeps_open` says what it should for a body that
+/// was read in part.
+priv fn fields_of(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, type_name: str, wanted: [miniflux_blood.json_input.Field], mut keeps_open: bool) -> Result<miniflux_blood.json_input.Fields, miniflux_blood.server.Reply>
+    needs { std.Log }
+{
+    if !miniflux_blood.json_input.is_json(request.value("Content-Type")) {
+        return .Err(miniflux_blood.server.unsupported_type(request, "the Content-Type header must be \"application/json\""))
+    }
+    let limit = std.num.min(body.len, body_limit(site.config))
+    let needed = miniflux_blood.json_input.bytes_needed(body[0..limit])
+    let room = miniflux_blood.json_input.room_for(needed)
+    let is_cut = body.len > limit
+    keeps_open = !(is_cut && room > limit) && request.can_skip(body.len - std.num.min(room, body.len))
+    if is_cut && needed > limit { return .Err(miniflux_blood.server.bad_request(request, TOO_LARGE)) }
+    match try miniflux_blood.json_input.read(body[0..limit], type_name, wanted) {
+        .Ok(fields) => .Ok(fields),
+        .Err(mistake) => .Err(miniflux_blood.server.bad_request(request, mistake.message)),
     }
 }
 

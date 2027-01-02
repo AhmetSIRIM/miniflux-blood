@@ -1,0 +1,95 @@
+namespace miniflux_blood.json_input
+
+priv fn sample(body: [u8]) -> Fields fails { Refused } {
+    read(body, "Sample", [
+        Field { name: "name", kind: .Text, has_null: true }, Field { name: "kind", kind: .Text }, Field { name: "count", kind: .Whole, has_null: true },
+        Field { name: "speed", kind: .Fraction, has_null: true }, Field { name: "is_on", kind: .Flag, has_null: true },
+    ])?
+}
+
+/// Why the body is refused.
+priv fn reason(body: [u8]) -> str { try { let _ = sample(body)?; "" } catch { Refused { message, .. } => message } }
+
+test "a field keeps the last value, and its name has no case" {
+    let fields = sample(r#" {"NAME": "a", "na\u006de": "b", "other": [{"name": [1]}], "count": -7, "Speed": 15e-1, "is_on": true} and more"#)?
+    assert fields.text("name") == .Some("b")
+    assert fields.whole("count") == .Some(-7)
+    assert fields.fraction("speed") == .Some(1.5)
+    assert fields.flag("is_on") == .Some(true)
+    assert fields.text("kind") is .None
+    assert sample(std.bytes.of_str("{\"\u{212a}ind\": \"c\", \"i\u{17f}_on\": false}"))?.text("kind") == .Some("c")
+}
+
+test "null takes a value away only where the field can have null" {
+    let fields = sample(r#"{"name": "a", "name": null, "kind": "b", "kind": null}"#)?
+    assert fields.text("name") is .None
+    assert fields.text("kind") == .Some("b")
+    assert sample("null")?.text("kind") is .None
+}
+
+test "broken characters become replacement characters" {
+    assert sample(b"{\"name\": \"\xffa\xe2\x82\"}")?.text("name") == .Some("\u{fffd}a\u{fffd}\u{fffd}")
+    assert sample(r#"{"name": "\ud83c\udf19\ud83c\u0041\udf19\b\/"}"#)?.text("name") == .Some("\u{1f319}\u{fffd}A\u{fffd}\u{8}/")
+}
+
+// The messages are those of Go 1.27.
+test "the message for a value that does not fit" {
+    for (body, message) in [
+        (r#"{"Kind": 4}"#, "json: cannot unmarshal number into Go struct field Sample.Kind of type string"),
+        (r#"{"name": ["a"], "kind": 4}"#, "json: cannot unmarshal array into Go struct field Sample.name of type string"),
+        (r#"{"count": "1"}"#, "json: cannot unmarshal string into Go struct field Sample.count of type int"),
+        (r#"{"count": 1.0}"#, "json: cannot unmarshal number 1.0 into Go struct field Sample.count of type int"),
+        (r#"{"count": 9223372036854775808}"#, "json: cannot unmarshal number 9223372036854775808 into Go struct field Sample.count of type int"),
+        (r#"{"speed": 1e999}"#, "json: cannot unmarshal number 1e999 into Go struct field Sample.speed of type float64"),
+        (r#"{"is_on": {}}"#, "json: cannot unmarshal object into Go struct field Sample.is_on of type bool"),
+        (r#"{"name": true}"#, "json: cannot unmarshal bool into Go struct field Sample.name of type string"),
+        ("[]", "json: cannot unmarshal array into Go value of type model.Sample"),
+    ] { assert reason(body) == message }
+}
+
+test "the message for a mistake in the syntax" {
+    for (body, message) in [
+        (" \n", "EOF"), ("{\"a\": ", "unexpected EOF"), ("{\"a\": \"", "unexpected EOF"), ("-", "unexpected EOF"), ("tru", "unexpected EOF"),
+        (", 1", "invalid character ',' looking for beginning of value"),
+        ("{\"kind\": 4,}", "invalid character '}' looking for beginning of object key string"),
+        ("{\"a\" 1}", "invalid character '1' after object key"),
+        ("{\"a\": 01}", "invalid character '1' after object key:value pair"),
+        ("[1 2]", "invalid character '2' after array element"),
+        ("{\"a\": nul}", "invalid character '}' in literal null (expecting 'l')"),
+        ("{\"a\": 1.e}", "invalid character 'e' in numeric literal"),
+        ("\"\n\"", r"invalid character '\n' in string"),
+        ("'", r"invalid character '\'' looking for beginning of value"),
+        ("\u{e9}", "invalid character '\u{e9}' looking for beginning of value"),
+        (r#""\x""#, r"invalid escape sequence `\x` in string"),
+        (r#""\u12 45""#, "invalid escape sequence \"\\\\u12 4\" in string"),
+    ] { assert reason(body) == message }
+    assert reason(b"\xff") == r"invalid character '\xff' looking for beginning of value"
+    assert reason(b"\"\\\xff\"") == "invalid escape sequence \"\\\\\\xff\" in string"
+}
+
+test "a message only has what Go has read" {
+    let spaces = " ".repeat(63)
+    assert reason("$spaces\u{e9}") == r"invalid character '\xc3' looking for beginning of value"
+    assert reason("${" ".repeat(59)}\"\\u1\"  ") == "invalid escape sequence `\\u1\"` in string"
+}
+
+test "Go reads on until it knows where the value ends" {
+    for (body, needed) in [
+        ("", 1u64), ("  ", 3), ("{} ", 2), (" \"a\" x", 4), ("null1", 4), ("12", 3), ("12 3", 3), ("{\"a\": [1", 9), ("x  ", 1), ("{\"a\": tru}", 10), ("\"\\x\"  ", 3), ("\"\\u12x4\"  ", 7), ("\"a\nb\"", 3),
+    ] { assert bytes_needed(body) == needed }
+    for (count, room) in [(1u64, 64u64), (64, 64), (65, 128), (1_048_576, 1_048_576), (1_048_577, 2_097_152)] { assert room_for(count) == room }
+}
+
+test "brackets can be 10000 deep" {
+    let brackets = "${"[".repeat(9999)}${"]".repeat(9999)}"
+    assert reason("{\"a\": $brackets}") == ""
+    assert reason("{\"a\": [$brackets]}") == "exceeded max depth"
+}
+
+test "the header for JSON" {
+    for header in [
+        "application/json", " Application/JSON ; charset=utf-8", "application/json;", "application/json; charset", "application/json; a=b c; a=d", "application/json;a=\"\\\"\";A=\"\\\"\"",
+        "appl\u{130}cation/json", "application/json;a=\"b", "application/json;a=b;a", "\u{a0}application/json\u{2003}",
+    ] { assert is_json(header) }
+    for header in ["", "text/json", "application/j\u{17f}on", "application/json text", "application/json/a", "application/json, text/html", "application/json;a=b;A=c", "application/json;a*=b;a*=c", ";application/json"] { assert !is_json(header) }
+}

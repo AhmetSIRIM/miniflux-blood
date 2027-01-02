@@ -115,14 +115,23 @@ priv fn with_long_offset(value: str) -> str {
     "${value[0..start + 1]}0${value[start + 1..value.len()]}"
 }
 
+/// Whether the text is a day such as "2025-01-31".
+pub fn is_day(text: str) -> bool {
+    let .Some(fields) = parse_layout("2006-01-02", text) else { return false }
+    fields.moment(text) is .Some(_)
+}
+
 /// The days in the 400 years after which the calendar repeats itself.
 priv const CYCLE_DAYS: i64 = 146_097
 
 /// The date in the form of RFC 3339, in UTC. Years outside of 0 to 9999 have a sign or more digits, which that form
 /// does not have.
-pub fn Moment.text(m: Moment) -> str {
-    let days = m.seconds.div_floor(86400)
-    let second = m.seconds.rem_floor(86400)
+pub fn Moment.text(m: Moment) -> str { m.text_at(0) }
+
+/// The same with a time that is this many seconds ahead of UTC.
+priv fn Moment.text_at(m: Moment, offset: i64) -> str {
+    let days = (m.seconds + offset).div_floor(86400)
+    let second = (m.seconds + offset).rem_floor(86400)
     let cycle = days.div_floor(CYCLE_DAYS)
     let date = std.time.civil_from_days(days.rem_floor(CYCLE_DAYS))
     let year = date.year.to_i64() + cycle * 400
@@ -130,8 +139,20 @@ pub fn Moment.text(m: Moment) -> str {
     out.push("${padded(year.abs(), 4)}-${padded(date.month.to_i64(), 2)}-${padded(date.day.to_i64(), 2)}T")
     out.push("${padded(second / 3600, 2)}:${padded(second / 60 % 60, 2)}:${padded(second % 60, 2)}")
     if m.nanos > 0 { out.push(".${without_zeros(padded(m.nanos.to_i64(), 9))}") }
-    out.push("Z")
+    // Go leaves out the seconds that the time zones of old times have.
+    let minutes = offset / 60
+    out.push(if minutes == 0 { "Z" } else { "${if offset < 0 { "-" } else { "+" }}${padded(minutes.abs() / 60, 2)}:${padded(minutes.abs() % 60, 2)}" })
     out
+}
+
+/// Reads the file of a time zone, or returns none if the system does not know it.
+pub fn zone(name: str) -> Option<time.TimeZone> needs { std.sys.Fs } { try time.load_system(name) }
+
+/// Writes a date such as "2024-07-01 21:30:00.25+02:00:00" in RFC 3339 as the time that it is in a time zone, or returns
+/// none if it is no date.
+pub fn in_zone(text: str, zone: time.TimeZone) -> Option<str> {
+    let moment = parse_layout("2006-01-02 15:04:05-07:00:00", text)?.moment(text)?
+    .Some(moment.text_at(zone.offset_at(moment.seconds).offset_secs.to_i64()))
 }
 
 priv fn padded(number: i64, width: u64) -> str {

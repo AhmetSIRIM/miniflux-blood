@@ -1,0 +1,42 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.storage
+
+/// Whether the user can save entries in another service. Like Miniflux, this takes a failure for a no.
+pub fn can_save_entries(user_id: i64) -> bool needs { sql.Db } {
+    let found = try sql.scalar_opt<bool>(r"
+		SELECT
+			true
+		FROM
+			integrations
+		WHERE
+			user_id=$1
+		AND
+			(
+				pinboard_enabled='t' OR
+				instapaper_enabled='t' OR
+				wallabag_enabled='t' OR
+				notion_enabled='t' OR
+				nunux_keeper_enabled='t' OR
+				espial_enabled='t' OR
+				readwise_enabled='t' OR
+				linkace_enabled='t' OR
+				linkding_enabled='t' OR
+				linktaco_enabled='t' OR
+				linkwarden_enabled='t' OR
+				shiori_enabled='t' OR
+				readeck_enabled='t' OR
+				shaarli_enabled='t' OR
+				webhook_enabled='t' OR
+				omnivore_enabled='t' OR
+				karakeep_enabled='t' OR
+				raindrop_enabled='t' OR
+				betula_enabled='t' OR
+				cubox_enabled='t' OR
+				archiveorg_enabled='t'
+			)
+	", [sql.int(user_id)])
+    found is .Ok(.Some(true))
+}

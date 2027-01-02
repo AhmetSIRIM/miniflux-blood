@@ -1,0 +1,145 @@
+// SPDX-FileCopyrightText: Copyright 2010, 2020, 2023 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Reads what a client sends as JSON, with the rules and the messages of encoding/json of Go.
+///
+/// `std.json` has other messages, and the client gets them. It also refuses a body for a repeated name that Go reads.
+namespace miniflux_blood.json_input
+
+/// What a field holds, in the words of Go that a message has for it.
+@derive(Copy)
+pub enum Kind { Text, Flag, Whole, Fraction }
+
+/// A field that a page reads. With `has_null`, null takes away what came before it under the same name. Without it, null
+/// changes nothing.
+pub struct Field { pub name: str, pub kind: Kind, pub has_null: bool = false }
+
+priv enum Value { Text(str), Flag(bool), Whole(i64), Fraction(f64) }
+
+/// The fields that the client has sent.
+pub struct Fields { priv values: Map<str, Value> }
+
+/// Why the JSON cannot be read, in the words of Go.
+@derive(Eq, Show)
+pub struct Refused {
+    pub message: str,
+    /// Where Go has found a mistake in the syntax.
+    pub at: u64 = 0,
+}
+
+pub fn Fields.text(fields: Fields, name: str) -> Option<str> { match fields.values.lookup(name) { .Some(.Text(text)) => .Some(text.clone()), _ => .None } }
+pub fn Fields.flag(fields: Fields, name: str) -> Option<bool> { match fields.values.lookup(name) { .Some(.Flag(flag)) => .Some(flag), _ => .None } }
+pub fn Fields.whole(fields: Fields, name: str) -> Option<i64> { match fields.values.lookup(name) { .Some(.Whole(number)) => .Some(number), _ => .None } }
+pub fn Fields.fraction(fields: Fields, name: str) -> Option<f64> { match fields.values.lookup(name) { .Some(.Fraction(number)) => .Some(number), _ => .None } }
+
+/// Reads the first value of the body as an object with these fields, and ignores the others. What follows the value does
+/// not matter. `type_name` is the name that a message has for the object.
+pub fn read(body: [u8], type_name: str, wanted: [Field]) -> Fields fails { Refused } {
+    let start = after_blanks(body, 0)
+    if start == body.len { fail Refused { message: "EOF" } }
+    let _ = end_of_value(body, start)?
+    let fields = Fields { values: std.Map.new() }
+    if body[start] == 'n' { return fields }
+    if body[start] != '{' { fail Refused { message: "json: cannot unmarshal ${kind_at(body, start)} into Go value of type model.$type_name" } }
+    let at = after_blanks(body, start + 1)
+    while body[at] != '}' {
+        if body[at] == ',' { at = after_blanks(body, at + 1) }
+        let name_end = end_of_string(body, at)?
+        let name = unescaped(body[at + 1..name_end - 1])
+        let from = after_blanks(body, after_blanks(body, name_end) + 1)
+        let to = end_of_value(body, from)?
+        at = after_blanks(body, to)
+        let .Some(field) = named(wanted, name) else { continue }
+        if body[from] == 'n' {
+            if field.has_null { let _ = fields.values.remove(field.name) }
+            continue
+        }
+        match value_of(body[from..to], field.kind) {
+            .Ok(value) => { let _ = fields.values.put(field.name.clone(), move value) },
+            .Err(found) => fail Refused { message: "json: cannot unmarshal $found into Go struct field $type_name.$name of type ${go_type(field.kind)}" },
+        }
+    }
+    fields
+}
+
+/// Finds a field without regard to case, as Go does it. Only two letters outside of ASCII have a lower case in it.
+priv fn named(wanted: [Field], name: str) -> Option<Field> {
+    let folded = name.replace("\u{212a}", "k").replace("\u{17f}", "s").ascii_lower_str()
+    for field in wanted { if field.name == folded { return .Some(field.clone()) } }
+    .None
+}
+
+priv fn go_type(kind: Kind) -> str { match kind { .Text => "string", .Flag => "bool", .Whole => "int", .Fraction => "float64" } }
+
+priv fn kind_at(body: [u8], at: u64) -> str {
+    match body[at] { '"' => "string", '{' => "object", '[' => "array", 't' | 'f' => "bool", 'n' => "null", _ => "number" }
+}
+
+/// Reads a value without mistakes in its syntax, or returns what Go calls it if it does not fit.
+priv fn value_of(written: [u8], kind: Kind) -> Result<Value, str> {
+    let found = kind_at(written, 0)
+    match kind {
+        .Text => if found == "string" { return .Ok(.Text(unescaped(written[1..written.len - 1]))) },
+        .Flag => if found == "bool" { return .Ok(.Flag(written[0] == 't')) },
+        .Whole | .Fraction => if found == "number" {
+            let digits = miniflux_blood.text.from_bytes(written)
+            let number = if kind is .Whole { whole(digits) } else { fraction(digits) }
+            return match number { .Some(value) => .Ok(value), .None => .Err("number $digits") }
+        },
+    }
+    .Err(found)
+}
+
+priv fn whole(digits: str) -> Option<Value> {
+    for at in 0..digits.len() { if digits.byte(at) == '.' || digits.byte(at) == 'e' || digits.byte(at) == 'E' { return .None } }
+    let number: Option<i64> = try std.num.parse_i64(digits)
+    match number { .Some(number) => .Some(.Whole(number)), .None => .None }
+}
+
+priv fn fraction(digits: str) -> Option<Value> {
+    let number = miniflux_blood.text.decimal(digits)?
+    if number == std.f64.INFINITY || number == -std.f64.INFINITY { .None } else { .Some(.Fraction(number)) }
+}
+
+/// Returns the text between the quotes of a string without mistakes. Each byte that is no UTF-8, and each half of a pair of
+/// escapes, gives a replacement character.
+pub fn unescaped(written: [u8]) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < written.len {
+        if written[at] != '\\' { at += 1; continue }
+        out.push(miniflux_blood.text.from_bytes(written[from..at]))
+        let escape = written[at + 1]
+        at += 2
+        match escape {
+            'b' => out.push("\u{8}"),
+            'f' => out.push("\u{c}"),
+            'n' => out.push("\n"),
+            'r' => out.push("\r"),
+            't' => out.push("\t"),
+            'u' => {
+                let scalar = unit(written[at..at + 4])
+                at += 4
+                if scalar & 0xfc00 == 0xd800 && at < written.len && written[at] == '\\' && written[at + 1] == 'u' {
+                    let second = unit(written[at + 2..at + 6])
+                    if second & 0xfc00 == 0xdc00 { scalar = 0x1_0000 + (scalar - 0xd800) * 0x400 + (second - 0xdc00); at += 6 }
+                }
+                out.push_scalar(if scalar & 0xf800 == 0xd800 { 0xfffd } else { scalar })
+            },
+            // The others stand for themselves.
+            _ => out.push_scalar(escape.to_u32()),
+        }
+        from = at
+    }
+    out.push(miniflux_blood.text.from_bytes(written[from..written.len]))
+    out
+}
+
+/// The number that four hexadecimal digits give.
+priv fn unit(digits: [u8]) -> u32 {
+    let out: u32 = 0
+    for digit in digits { out = out * 16 + (std.enc.hex_nibble(digit) ?? 0).to_u32() }
+    out
+}

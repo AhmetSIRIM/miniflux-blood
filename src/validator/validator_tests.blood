@@ -1,0 +1,63 @@
+namespace miniflux_blood.validator
+
+/// The mistake in a body with these values, or "" if there is none.
+priv fn mistake_in(body: str) -> str {
+    let fields: Vec<miniflux_blood.json_input.Field> = []
+    for (name, kind) in [
+        ("theme", miniflux_blood.json_input.Kind.Text), ("timezone", .Text), ("gesture_nav", .Text), ("default_home_page", .Text), ("external_font_hosts", .Text), ("block_filter_entry_rules", .Text), ("keep_filter_entry_rules", .Text),
+        ("entries_per_page", .Whole), ("cjk_reading_speed", .Whole), ("media_playback_rate", .Fraction),
+    ] { fields.push(miniflux_blood.json_input.Field { name: name.clone(), kind, has_null: true }) }
+    let found = miniflux_blood.json_input.read(std.bytes.of_str(body), "Settings", fields) catch { miniflux_blood.json_input.Refused { .. } => return "no body" }
+    mistake_in_settings(found) ?? ""
+}
+
+test "names of users have letters and numbers of all languages" {
+    for name in ["ada", "Grace.Hopper@example_1-ß", "x²½Ⅷ٣", "ключ", "日本"] { assert mistake_in_username(name) is .None }
+    for name in ["a b", "a/b", "a\u{0}", "a\u{345}", "a+b", "😀"] { assert mistake_in_username(name) is .Some(_) }
+}
+
+test "the size of a password is that of its bytes" {
+    assert mistake_in_password("éé") is .Some(_)
+    assert mistake_in_password("ééé") is .None
+}
+
+test "the first mistake in the order of Miniflux counts" {
+    assert mistake_in(r#"{"gesture_nav":"x","entries_per_page":0,"timezone":"x","theme":"x"}"#) == "Invalid theme."
+    assert mistake_in(r#"{"gesture_nav":"x","entries_per_page":0,"timezone":"x"}"#) == "Invalid timezone."
+    assert mistake_in(r#"{"gesture_nav":"x","entries_per_page":0}"#) == "The number of entries per page is not valid."
+    assert mistake_in(r#"{"external_font_hosts":"x","keep_filter_entry_rules":"x","block_filter_entry_rules":"EntryTitle"}"#) == "Invalid Block rule: rule #1's pattern is required to be seperated by a '='"
+}
+
+test "a null leaves a setting as it is" {
+    assert mistake_in(r#"{"theme":null,"entries_per_page":null,"media_playback_rate":null}"#) == ""
+}
+
+test "numbers have to be in their ranges" {
+    for values in [r#""entries_per_page":1"#, r#""entries_per_page":1000"#, r#""cjk_reading_speed":1"#, r#""media_playback_rate":0.25"#, r#""media_playback_rate":4"#] { assert mistake_in("{$values}") == "" }
+    for values in [r#""entries_per_page":0"#, r#""entries_per_page":1001"#, r#""cjk_reading_speed":0"#, r#""media_playback_rate":0.2"#, r#""media_playback_rate":4.1"#] { assert mistake_in("{$values}") != "" }
+}
+
+test "a time zone that is out of order in the list of Miniflux is not known" {
+    for name in ["UTC", "Europe/Istanbul", "Africa/Abidjan", "America/Porto_Acre"] { assert is_time_zone(name) }
+    for name in ["", "europe/istanbul", "Local", "America/Fortaleza", "../UTC"] { assert !is_time_zone(name) }
+}
+
+test "the hosts of fonts are names with at least two parts" {
+    for name in ["a.example", "A-b.1.Example", "a.${"c".repeat(100)}"] { assert is_domain(name) }
+    for name in ["", "localhost", "-a.example", "a-.example", "a_b.example", "a..example", "1.2.3.4", "é.example", "a.b.c1", "a.b", "${"a".repeat(64)}.example"] { assert !is_domain(name) }
+    assert mistake_in(r#"{"external_font_hosts":"a.example  b.example"}"#) != ""
+}
+
+test "rules name their first bad line" {
+    for (rules, mistake) in [
+        ("EntryTitle=a\n\n EntryURL = b=c ", ""), ("EntryTitle=a\n\nEntryURL=(", "rule #3's pattern is not a valid regex"), ("Title=a", "rule #1 is missing a valid field name (Options: 'EntryTitle', 'EntryURL', 'EntryCommentsURL', 'EntryContent', 'EntryAuthor', 'EntryTag', 'EntryDate')"),
+    ] {
+        let expected = if mistake == "" { "" } else { "Invalid Keep rule: $mistake" }
+        assert (mistake_in_rules(rules, "Keep") ?? "") == expected
+    }
+}
+
+test "rules for dates have their own patterns" {
+    for pattern in ["future", "before:2024-02-29", "after:2024-01-01", "between:2024-01-01,2024-01-02", "max-age:30d", "max-age:1h30m"] { assert mistake_in_rules("EntryDate=$pattern", "Block") is .None }
+    for pattern in ["Future", "before:2023-02-29", "after:2024-1-1", "between:2024-01-01", "max-age:", "max-age:1 h"] { assert mistake_in_rules("EntryDate=$pattern", "Block") is .Some(_) }
+}

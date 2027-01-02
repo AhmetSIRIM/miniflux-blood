@@ -1,0 +1,456 @@
+// SPDX-FileCopyrightText: Copyright 2011 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Says which regular expressions Go accepts. Its syntax is the one of RE2: other engines also take patterns that Go
+/// refuses, like those that look ahead, and refuse some that Go takes.
+namespace miniflux_blood.pattern
+
+/// How often an element can be repeated, by one repetition or by several inside of each other.
+priv const MAX_REPEAT: i64 = 1000
+
+/// How many elements can be inside of each other.
+priv const MAX_HEIGHT: i64 = 1000
+
+/// How many instructions a pattern can need.
+priv const MAX_SIZE: i64 = 3_355_443
+
+/// Why a pattern is not valid. Nobody gets to see more than that.
+@derive(Copy)
+priv struct Invalid {}
+
+@derive(Copy, Eq)
+priv enum Shape {
+    Literal,
+    /// Any other element for one character.
+    Class,
+    Concatenation,
+    Alternation,
+    Other,
+}
+
+/// What the limits need to know of a part of the pattern.
+@derive(Copy)
+priv struct Part {
+    shape: Shape = .Other,
+    /// The instructions that it needs.
+    size: i64 = 1,
+    /// How many elements are inside of each other.
+    height: i64 = 1,
+    /// How often its most repeated element is there.
+    copies: i64 = 1,
+    /// How often the part itself is repeated with bounds.
+    times: i64 = 1,
+}
+
+priv fn Part.is_one_character(p: Part) -> bool { p.shape == .Class || (p.shape == .Literal && p.size == 1) }
+
+/// The parts next to each other, or the alternatives of a group.
+priv struct Row {
+    count: i64 = 0,
+    size: i64 = 0,
+    height: i64 = 0,
+    copies: i64 = 1,
+    /// Whether the newest one is text, or a single character for alternatives: more of the same becomes one element.
+    is_open: bool = false,
+    only: Part = Part {},
+}
+
+priv fn Row.add(mut r: Row, part: Part, is_open: bool, shape: Shape) {
+    let joins = r.is_open && is_open
+    // A row in a row of the same kind is no element of its own.
+    let height = if part.shape == shape { part.height - 1 } else { part.height }
+    if !joins { r.count += 1; r.only = part }
+    if !joins || shape == .Concatenation { r.size += part.size }
+    if joins { r.only.size = if shape == .Concatenation { r.size } else { 1 } }
+    r.height = std.num.max(r.height, height)
+    r.copies = std.num.max(r.copies, part.copies)
+    r.is_open = is_open
+}
+
+/// An open group, or the whole pattern.
+priv struct Group {
+    captures: bool,
+    alternatives: Row = Row {},
+    parts: Row = Row {},
+    /// What an operator like `*` would repeat.
+    newest: Option<Part> = .None,
+}
+
+priv struct Parser {
+    text: str,
+    at: u64 = 0,
+    /// The groups around the current one.
+    outer: Vec<Group> = [],
+    group: Group = Group { captures: false },
+    /// How many elements Go has in memory, with those that it can use again.
+    elements: i64 = 0,
+    unused: i64 = 0,
+    /// All repetitions multiplied, each as often as Go looks at it.
+    repeats: i64 = 1,
+    /// Go only adds up the size of a pattern that could be too large.
+    adds_sizes: bool = false,
+    /// Where the next ":]" was found, so that a pattern full of "[:" is not searched again and again.
+    class_end: Option<u64> = .None,
+}
+
+/// Whether Go can compile the pattern.
+pub fn is_valid(pattern: str) -> bool {
+    let p = Parser { text: pattern.clone() }
+    p.parse() catch { Invalid { } => return false }
+    true
+}
+
+priv fn Parser.byte(p: Parser, offset: u64) -> u8 { if p.has(offset) { p.text.byte(p.at + offset) } else { 0 } }
+
+priv fn Parser.has(p: Parser, offset: u64) -> bool { p.at + offset < p.text.len() }
+
+/// Reads a whole character, and returns its number.
+priv fn Parser.character(mut p: Parser) -> u32 fails { Invalid } {
+    if !p.has(0) { fail Invalid {} }
+    let character = std.text.scalar_at(p.text, p.at)
+    p.at += std.text.scalar_len(p.byte(0))
+    character
+}
+
+priv fn Parser.parse(mut p: Parser) fails { Invalid } {
+    let was_repeat = false
+    while p.has(0) {
+        let repeats = false
+        match p.byte(0) {
+            '(' => if p.byte(1) == '?' { p.open_special()? } else { p.at += 1; p.open(true) },
+            '|' => { p.end_alternative()?; p.take_element(); p.at += 1 },
+            ')' => { p.at += 1; p.close()? },
+            '^' | '$' => { p.at += 1; p.add(Part {})? },
+            '.' => { p.at += 1; p.add(Part { shape: .Class })? },
+            '[' => { p.class()?; p.add(Part { shape: .Class })? },
+            '*' | '+' | '?' => {
+                let added: i64 = if p.byte(0) == '*' { 2 } else { 1 }
+                p.at += 1
+                p.repeat(was_repeat, added)?
+                repeats = true
+            },
+            '{' => if p.bounds()? is .Some((least, most)) {
+                p.repeat_bounded(was_repeat, least, most)?
+                repeats = true
+            } else { p.at += 1; p.add(Part { shape: .Literal })? },
+            '\\' => p.escape_outside_of_class()?,
+            _ => { let _ = p.character()?; p.add(Part { shape: .Literal })? },
+        }
+        was_repeat = repeats
+    }
+    if p.outer.len() > 0 { fail Invalid {} }
+    p.end_alternative()?
+    let _ = p.finished(p.group.alternatives, .Alternation)?
+}
+
+priv fn Parser.take_element(mut p: Parser) { if p.unused > 0 { p.unused -= 1 } else { p.elements += 1 } }
+
+/// Puts a new part behind the others.
+priv fn Parser.add(mut p: Parser, part: Part) fails { Invalid } {
+    p.take_element()
+    p.put(part)?
+}
+
+priv fn Parser.put(mut p: Parser, part: Part) fails { Invalid } {
+    p.settle()
+    p.group.newest = .Some(part)
+    p.check(part)?
+}
+
+/// Adds the newest part to those before it. No operator can repeat it any more.
+priv fn Parser.settle(mut p: Parser) {
+    let .Some(part) = p.group.newest else { return }
+    if p.group.parts.is_open && part.shape == .Literal { p.unused += 1 }
+    p.group.parts.add(part, part.shape == .Literal, .Concatenation)
+    p.group.newest = .None
+}
+
+priv fn Parser.check(mut p: Parser, part: Part) fails { Invalid } {
+    p.repeats = std.num.min(p.repeats * part.times, MAX_SIZE)
+    if p.elements >= MAX_SIZE / p.repeats { p.adds_sizes = true }
+    if (p.adds_sizes && part.size > MAX_SIZE) || part.height > MAX_HEIGHT { fail Invalid {} }
+}
+
+/// Makes one part of a row.
+priv fn Parser.finished(mut p: Parser, row: Row, shape: Shape) -> Part fails { Invalid } {
+    if row.count == 1 { p.check(row.only)?; return row.only }
+    p.take_element()
+    if row.count == 0 { return Part {} }
+    let between = if shape == .Alternation { row.count - 1 } else { 0 }
+    let part = Part { shape, size: row.size + between, height: row.height + 1, copies: row.copies }
+    p.check(part)?
+    part
+}
+
+priv fn Parser.end_alternative(mut p: Parser) fails { Invalid } {
+    p.settle()
+    let part = p.finished(p.group.parts, .Concatenation)?
+    p.group.alternatives.add(part, part.is_one_character(), .Alternation)
+    p.group.parts = Row {}
+}
+
+priv fn Parser.open(mut p: Parser, captures: bool) {
+    p.take_element()
+    p.outer.push(move p.group)
+    p.group = Group { captures }
+}
+
+priv fn Parser.close(mut p: Parser) fails { Invalid } {
+    p.end_alternative()?
+    let part = p.finished(p.group.alternatives, .Alternation)?
+    let captures = p.group.captures
+    let .Ok(group) = try p.outer.pop() else { fail Invalid {} }
+    p.group = group
+    p.put(if captures { Part { size: part.size + 2, height: part.height + 1, copies: part.copies } } else { part })?
+}
+
+/// Repeats the newest part as `*`, `+` and `?` do. The operator has been read, but not a `?` behind it.
+priv fn Parser.repeat(mut p: Parser, was_repeat: bool, added: i64) fails { Invalid } {
+    if p.byte(0) == '?' { p.at += 1 }
+    let .Some(part) = p.group.newest else { fail Invalid {} }
+    if was_repeat { fail Invalid {} }
+    p.take_element()
+    let repeated = Part { size: part.size + added, height: part.height + 1, copies: part.copies }
+    p.check(repeated)?
+    p.group.newest = .Some(repeated)
+}
+
+/// Repeats the newest part `least` to `most` times, or without an end if `most` is none.
+priv fn Parser.repeat_bounded(mut p: Parser, was_repeat: bool, least: i64, most: Option<i64>) fails { Invalid } {
+    if p.byte(0) == '?' { p.at += 1 }
+    let .Some(part) = p.group.newest else { fail Invalid {} }
+    if was_repeat { fail Invalid {} }
+    p.take_element()
+    let times = std.num.max(most ?? least, 1)
+    let size = if most is .Some(all) { all * part.size + all - least } else if least == 0 { part.size + 2 } else { least * part.size + 1 }
+    // What is there no times at all does not count for the limit.
+    let copies = if most == .Some(0) { 1 } else { times * part.copies }
+    let repeated = Part { size: std.num.max(size, 1), height: part.height + 1, copies, times }
+    p.check(repeated)?
+    if copies > MAX_REPEAT { fail Invalid {} }
+    p.group.newest = .Some(repeated)
+}
+
+/// Reads `{2}`, `{2,}` or `{2,5}`. Anything else is text, and `.None`.
+priv fn Parser.bounds(mut p: Parser) -> Option<(i64, Option<i64>)> fails { Invalid } {
+    let start = p.at
+    p.at += 1
+    let least = p.decimal()
+    let most = least
+    if p.byte(0) == ',' {
+        p.at += 1
+        most = if p.byte(0) == '}' { .None } else { p.decimal() }
+        if most == .None && p.byte(0) != '}' { least = .None }
+    }
+    let has_end = p.byte(0) == '}'
+    p.at += 1
+    let .Some(from) = least else { p.at = start; return .None }
+    if !has_end { p.at = start; return .None }
+    if from > MAX_REPEAT { fail Invalid {} }
+    if most is .Some(to) { if to > MAX_REPEAT || from > to { fail Invalid {} } }
+    .Some((from, most))
+}
+
+/// Reads a number without zeros in front. All numbers that are too large for a repetition are the same.
+priv fn Parser.decimal(mut p: Parser) -> Option<i64> {
+    if !is_digit(p.byte(0)) || (p.byte(0) == '0' && is_digit(p.byte(1))) { return .None }
+    let number: i64 = 0
+    while is_digit(p.byte(0)) {
+        number = std.num.min(number * 10 + (p.byte(0) - '0').to_i64(), MAX_REPEAT + 1)
+        p.at += 1
+    }
+    .Some(number)
+}
+
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+/// Reads what starts with `(?`: a group with a name, one that is not captured, or flags.
+priv fn Parser.open_special(mut p: Parser) fails { Invalid } {
+    let name: Option<u64> = match p.byte(2) {
+        '<' => .Some(3),
+        'P' => if p.byte(3) == '<' { .Some(4) } else { .None },
+        _ => .None,
+    }
+    if name is .Some(start) {
+        p.at += start
+        let first = p.at
+        while p.byte(0) == '_' || std.text.is_ascii_alnum(p.byte(0)) { p.at += 1 }
+        if p.byte(0) != '>' || p.at == first { fail Invalid {} }
+        p.at += 1
+        return p.open(true)
+    }
+    p.at += 2
+    let is_negated = false
+    let has_flag = false
+    while true {
+        let byte = p.byte(0)
+        p.at += 1
+        match byte {
+            'i' | 'm' | 's' | 'U' => has_flag = true,
+            '-' => {
+                if is_negated { fail Invalid {} }
+                is_negated = true
+                has_flag = false
+            },
+            ':' | ')' => {
+                if is_negated && !has_flag { fail Invalid {} }
+                if byte == ':' { p.open(false) }
+                return
+            },
+            _ => fail Invalid {},
+        }
+    }
+}
+
+priv fn Parser.escape_outside_of_class(mut p: Parser) fails { Invalid } {
+    match p.byte(1) {
+        'A' | 'b' | 'B' | 'z' => { p.at += 2; p.add(Part {})? },
+        'Q' => {
+            p.at += 2
+            while p.has(0) && !(p.byte(0) == '\\' && p.byte(1) == 'E') {
+                let _ = p.character()?
+                p.add(Part { shape: .Literal })?
+            }
+            if p.has(0) { p.at += 2 }
+        },
+        _ => if p.character_group()? { p.add(Part { shape: .Class })? } else {
+            let _ = p.escape()?
+            p.add(Part { shape: .Literal })?
+        },
+    }
+}
+
+/// Reads a group like `\d` or `\p{Greek}`, and returns whether there is one.
+priv fn Parser.character_group(mut p: Parser) -> bool fails { Invalid } {
+    if p.byte(0) != '\\' { return false }
+    match p.byte(1) {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => { p.at += 2; true },
+        'p' | 'P' => {
+            p.at += 2
+            let start = p.at
+            let end: u64 = 0
+            if p.character()? == '{' {
+                start = p.at
+                end = std.bytes.find_byte(p.text, p.at, p.text.len(), '}')
+                if end == p.text.len() { fail Invalid {} }
+                p.at = end + 1
+            } else { end = p.at }
+            if start < end && p.text.byte(start) == '^' { start += 1 }
+            if !is_unicode_group(p.text[start..end]) { fail Invalid {} }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether there is a category or a script with the name. Case, spaces, hyphens and underscores do not count.
+priv fn is_unicode_group(name: str) -> bool {
+    let wanted = ""
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if byte == '_' || byte == '-' || byte == ' ' { continue }
+        if byte >= 0x80 || wanted.len() > 64 { return false }
+        wanted.push_scalar((if wanted == "" { std.text.ascii_upper(byte) } else { std.text.ascii_lower(byte) }).to_u32())
+    }
+    for group in UNICODE_GROUPS { if group == wanted { return true } }
+    false
+}
+
+/// Reads the escape of a single character, and returns its number.
+priv fn Parser.escape(mut p: Parser) -> u32 fails { Invalid } {
+    p.at += 1
+    let character = p.character()?
+    match character {
+        'a' => 7,
+        'f' => 12,
+        'n' => 10,
+        'r' => 13,
+        't' => 9,
+        'v' => 11,
+        'x' => p.hexadecimal()?,
+        digit if digit >= '0' && digit <= '7' => {
+            // A single digit would stand for a group, except for 0.
+            if digit != '0' && !is_octal(p.byte(0)) { fail Invalid {} }
+            let number = digit - 48
+            for _ in 0..2u64 {
+                if !is_octal(p.byte(0)) { break }
+                number = number * 8 + (p.byte(0) - '0').to_u32()
+                p.at += 1
+            }
+            number
+        },
+        other => if other < 0x80 && !std.text.is_ascii_alnum(other.to_u8()) { other } else { fail Invalid {} },
+    }
+}
+
+priv fn is_octal(byte: u8) -> bool { byte >= '0' && byte <= '7' }
+
+/// Reads the digits behind `\x`: two of them, or any number in braces.
+priv fn Parser.hexadecimal(mut p: Parser) -> u32 fails { Invalid } {
+    if p.byte(0) != '{' {
+        let upper = p.hexadecimal_digit()?
+        return upper * 16 + p.hexadecimal_digit()?
+    }
+    p.at += 1
+    let number = p.hexadecimal_digit()?
+    while p.byte(0) != '}' {
+        number = number * 16 + p.hexadecimal_digit()?
+        if number > 0x10ffff { fail Invalid {} }
+    }
+    p.at += 1
+    number
+}
+
+priv fn Parser.hexadecimal_digit(mut p: Parser) -> u32 fails { Invalid } {
+    let .Some(digit) = std.enc.hex_nibble(p.byte(0)) else { fail Invalid {} }
+    p.at += 1
+    digit.to_u32()
+}
+
+/// Reads a class like `[^a-z\d]`.
+priv fn Parser.class(mut p: Parser) fails { Invalid } {
+    p.at += 1
+    if p.byte(0) == '^' { p.at += 1 }
+    let is_first = true
+    while p.byte(0) != ']' || is_first {
+        is_first = false
+        if p.named_class()? || p.character_group()? { continue }
+        let low = p.class_character()?
+        if p.byte(0) == '-' && p.has(1) && p.byte(1) != ']' {
+            p.at += 1
+            if p.class_character()? < low { fail Invalid {} }
+        }
+    }
+    p.at += 1
+}
+
+priv fn Parser.class_character(mut p: Parser) -> u32 fails { Invalid } {
+    if p.byte(0) == '\\' { p.escape()? } else { p.character()? }
+}
+
+priv const POSIX_CLASSES: [str; 14] = [
+    "alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "word",
+    "xdigit",
+]
+
+/// Reads a class like `[:alpha:]`, and returns whether there is one. Without its end, "[:" is two characters.
+priv fn Parser.named_class(mut p: Parser) -> bool fails { Invalid } {
+    if p.byte(0) != '[' || p.byte(1) != ':' { return false }
+    let start = p.at + 2
+    let end = p.next_class_end(start)
+    if end == p.text.len() { return false }
+    if start < end && p.text.byte(start) == '^' { start += 1 }
+    for name in POSIX_CLASSES { if p.text[start..end] == name { p.at = end + 2; return true } }
+    fail Invalid {}
+}
+
+/// Returns where the first ":]" from `start` on is, or the size of the text.
+priv fn Parser.next_class_end(mut p: Parser, start: u64) -> u64 {
+    if p.class_end is .Some(known) { if known >= start { return known } }
+    let end = start
+    while end + 1 < p.text.len() && !(p.text.byte(end) == ':' && p.text.byte(end + 1) == ']') { end += 1 }
+    if end + 1 >= p.text.len() { end = p.text.len() }
+    p.class_end = .Some(end)
+    end
+}

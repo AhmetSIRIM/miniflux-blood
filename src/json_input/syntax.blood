@@ -1,0 +1,202 @@
+// SPDX-FileCopyrightText: Copyright 2010, 2020, 2023 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Finds the mistakes in the syntax of JSON, and says what encoding/json of Go says about them.
+namespace miniflux_blood.json_input
+
+/// How many brackets Go reads inside of each other.
+priv const MAX_DEPTH: u64 = 10_000
+
+/// Returns the first position from `start` on without a space.
+priv fn after_blanks(body: [u8], start: u64) -> u64 {
+    let at = start
+    while at < body.len && (body[at] == ' ' || body[at] == '\t' || body[at] == '\r' || body[at] == '\n') { at += 1 }
+    at
+}
+
+/// The same inside of a value, which has to go on.
+priv fn next_mark(body: [u8], at: u64) -> u64 fails { Refused } {
+    let found = after_blanks(body, at)
+    if found == body.len { fail too_short(body) }
+    found
+}
+
+/// Returns the position after the value that starts at `at`.
+priv fn end_of_value(body: [u8], start: u64) -> u64 fails { Refused } {
+    let at = start
+    // Whether each of the open brackets is a brace.
+    let open: Vec<bool> = []
+    while true {
+        match body[at] {
+            '{' | '[' => {
+                if open.len() == MAX_DEPTH { fail Refused { message: "exceeded max depth", at } }
+                let is_object = body[at] == '{'
+                at = next_mark(body, at + 1)?
+                if body[at] != closing(is_object) {
+                    open.push(is_object)
+                    if is_object { at = after_name(body, at)? }
+                    continue
+                }
+                at += 1
+            },
+            '"' => at = end_of_string(body, at)?,
+            't' => at = end_of_word(body, at, "true")?,
+            'f' => at = end_of_word(body, at, "false")?,
+            'n' => at = end_of_word(body, at, "null")?,
+            byte if byte == '-' || (byte >= '0' && byte <= '9') => at = end_of_number(body, at)?,
+            _ => fail unexpected(body, at, "looking for beginning of value"),
+        }
+        // The value has ended, and maybe the ones around it.
+        while true {
+            if open.len() == 0 { return at }
+            let is_object = open[open.len() - 1]
+            at = next_mark(body, at)?
+            if body[at] == ',' {
+                at = next_mark(body, at + 1)?
+                if is_object { at = after_name(body, at)? }
+                break
+            }
+            if body[at] != closing(is_object) { fail unexpected(body, at, if is_object { "after object key:value pair" } else { "after array element" }) }
+            at += 1
+            open.truncate(open.len() - 1)
+        }
+    }
+    at
+}
+
+priv fn closing(is_object: bool) -> u8 { if is_object { '}' } else { ']' } }
+
+/// Returns the position of the value after a name and its colon.
+priv fn after_name(body: [u8], at: u64) -> u64 fails { Refused } {
+    if body[at] != '"' { fail unexpected(body, at, "looking for beginning of object key string") }
+    let colon = next_mark(body, end_of_string(body, at)?)?
+    if body[colon] != ':' { fail unexpected(body, colon, "after object key") }
+    next_mark(body, colon + 1)?
+}
+
+priv fn end_of_word(body: [u8], start: u64, word: str) -> u64 fails { Refused } {
+    for at in 0..word.len() {
+        if start + at == body.len { fail too_short(body) }
+        if body[start + at] != word.byte(at) { fail unexpected(body, start + at, "in literal $word (expecting '${word[at..at + 1]}')") }
+    }
+    start + word.len()
+}
+
+/// Returns the position after the last digit. What follows does not belong to the number, even if it is a digit after a
+/// zero at the start.
+priv fn end_of_number(body: [u8], start: u64) -> u64 fails { Refused } {
+    let at = if body[start] == '-' { start + 1 } else { start }
+    at = if at < body.len && body[at] == '0' { at + 1 } else { after_digits(body, at)? }
+    if at < body.len && body[at] == '.' { at = after_digits(body, at + 1)? }
+    if at < body.len && (body[at] == 'e' || body[at] == 'E') {
+        at += 1
+        if at < body.len && (body[at] == '-' || body[at] == '+') { at += 1 }
+        at = after_digits(body, at)?
+    }
+    at
+}
+
+/// Returns the position after one or more digits.
+priv fn after_digits(body: [u8], start: u64) -> u64 fails { Refused } {
+    let at = start
+    if at == body.len { fail too_short(body) }
+    if body[at] < '0' || body[at] > '9' { fail unexpected(body, at, "in numeric literal") }
+    while at < body.len && body[at] >= '0' && body[at] <= '9' { at += 1 }
+    at
+}
+
+/// Returns the position after the quote that ends the string.
+priv fn end_of_string(body: [u8], start: u64) -> u64 fails { Refused } {
+    let at = start + 1
+    while at < body.len {
+        let byte = body[at]
+        if byte == '"' { return at + 1 }
+        if byte < ' ' { fail unexpected(body, at, "in string") }
+        at = if byte == '\\' { after_escape(body, at)? } else { at + 1 }
+    }
+    fail too_short(body)
+}
+
+/// Returns the position after an escape such as `\n` or `\u00e9`.
+priv fn after_escape(body: [u8], at: u64) -> u64 fails { Refused } {
+    let end = end_of_part(body, at)
+    while true {
+        if end < at + 2 { end = end_of_next_part(body, end)?; continue }
+        match body[at + 1] {
+            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => return at + 2,
+            'u' => (),
+            _ => fail no_escape(body, at, at + 2),
+        }
+        let to = std.num.min(end, at + 6)
+        let written = body[at..to]
+        for digit in written[2..written.len] { if std.enc.hex_nibble(digit) is .None { fail no_escape(body, at, to) } }
+        if written.len == 6 { return at + 6 }
+        end = end_of_next_part(body, end)?
+    }
+    at
+}
+
+/// How much Go reads at first. Each time it needs more, it has room for twice as much.
+priv const FIRST_PART: u64 = 64
+
+/// Where the part of the body ends that Go has read when it looks at a position. A message only has what is before this.
+priv fn end_of_part(body: [u8], at: u64) -> u64 { std.num.min(room_for(at + 1), body.len) }
+
+/// How many bytes Go needs to find the end of the first value, or a mistake in its syntax. That is one more than the body has
+/// if there is neither.
+pub fn bytes_needed(body: [u8]) -> u64 {
+    let start = after_blanks(body, 0)
+    if start == body.len { return start + 1 }
+    match try end_of_value(body, start) {
+        // Only what follows a number tells that it has ended.
+        .Ok(end) => if kind_at(body, start) == "number" { end + 1 } else { end },
+        .Err(mistake) => mistake.at + 1,
+    }
+}
+
+/// For about how many bytes Go has made room when it has this many. It tries to read as many, but how many it gets also
+/// depends on its other buffers and on how the body arrives.
+pub fn room_for(count: u64) -> u64 {
+    let size = FIRST_PART
+    while size < count { size *= 2 }
+    size
+}
+
+priv fn end_of_next_part(body: [u8], end: u64) -> u64 fails { Refused } {
+    if end == body.len { fail too_short(body) }
+    end_of_part(body, end)
+}
+
+priv fn too_short(body: [u8]) -> Refused { Refused { message: "unexpected EOF", at: body.len } }
+
+priv fn no_escape(body: [u8], at: u64, end: u64) -> Refused {
+    let written = body[at..end]
+    let text = miniflux_blood.text.from_bytes(written)
+    let is_plain = true
+    for char in text.chars() { if char == '`' || char == '\u{fffd}' || std.text.is_whitespace(char) || !miniflux_blood.text.is_printable(char) { is_plain = false } }
+    Refused { message: "invalid escape sequence ${if is_plain { "`$text`" } else { quoted(written) }} in string", at: end - 1 }
+}
+
+priv fn unexpected(body: [u8], at: u64, place: str) -> Refused {
+    let size = miniflux_blood.text.character_size(body[at..end_of_part(body, at)], 0)
+    let text = quoted(body[at..at + size])
+    let character = match text { "\"\\\"\"" => "\"", "\"'\"" => "\\'", _ => text[1..text.len() - 1].clone() }
+    Refused { message: "invalid character '$character' $place", at }
+}
+
+/// Returns the bytes in quotes, with escapes for those that are no text.
+priv fn quoted(written: [u8]) -> str {
+    let out = "\""
+    let at: u64 = 0
+    while at < written.len {
+        let size = miniflux_blood.text.character_size(written, at)
+        if size == 1 && written[at] >= 0x80 { out.push("\\x${std.enc.hex_str(written[at..at + 1])}") } else {
+            let text = miniflux_blood.log.quoted(miniflux_blood.text.from_bytes(written[at..at + size]))
+            out.push(text[1..text.len() - 1])
+        }
+        at += size
+    }
+    out.push("\"")
+    out
+}

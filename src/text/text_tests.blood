@@ -35,3 +35,19 @@ test "the groups of characters are those of Go" {
     assert sum_of(is_printable) == (968_374, 159_613)
     assert sum_of(is_letter_or_number) == (21_752, 147_596)
 }
+
+test "a whole number has to fit" {
+    for (text, number) in [("0", 0i64), ("+7", 7), ("-07", -7), ("9223372036854775807", 9_223_372_036_854_775_807)] { assert integer(text) == .Some(number) }
+    for text in ["", "-", "1 ", "1_0", "0x1", "9223372036854775808", "1.0", "٣"] { assert integer(text) is .None }
+}
+
+test "a decimal number is read as Go does it" {
+    let zeros = "0".repeat(120_000)
+    for (text, number) in [
+        ("1", 1.0f64), ("-2.5", -2.5), ("15e-1", 1.5), ("1E+2", 100.0), ("0.0000001e7", 1.0), ("1e-400", 0.0), ("1e99999999999999999999", std.f64.INFINITY), ("0e99999999999999999999", 0.0),
+        ("1${"0".repeat(99_999)}e-99999", 1.0), ("0.${"0".repeat(9_999)}1e10000", 1.0),
+        // The exponent counts as 12000.
+        ("1${zeros}e-120000", std.f64.INFINITY), ("0.${zeros}1e120001", 0.0),
+    ] { assert decimal(text) == .Some(number) }
+    for text in ["", "e1", "1e", "1e+", "1e1.5", "1e1e1", "1 ", "x"] { assert decimal(text) is .None }
+}

@@ -92,13 +92,12 @@ fn create_admin(pool: sql.pg.Pool, config: miniflux_blood.config.Config)
             return
         }
         if username == "" { fail Failure { message: "The username is mandatory." } }
-        for char in username.chars() {
-            if !miniflux_blood.text.is_letter_or_number(char) && char != '_' && char != '-' && char != '@' && char != '.' {
-                fail Failure { message: "Invalid username. Only letters, numbers, and the characters _ - @ . are allowed." }
-            }
-        }
-        if config.admin_password.len() < 6 { fail Failure { message: "The password must have at least 6 characters." } }
-        let user = miniflux_blood.storage.create_admin(username, config.admin_password) catch { miniflux_blood.storage.Failure { message } => fail Failure { message } }
+        if miniflux_blood.validator.mistake_in_username(username) is .Some(message) { fail Failure { message } }
+        if miniflux_blood.validator.mistake_in_password(config.admin_password) is .Some(message) { fail Failure { message } }
+        let user = try {
+            let password_hash = miniflux_blood.storage.hash_of(config.admin_password)?
+            miniflux_blood.storage.create_user(miniflux_blood.storage.NewUser { username, password_hash, is_admin: true })?
+        } catch { miniflux_blood.storage.Failure { message } => fail Failure { message } }
         std.Log.info("Created new admin user", [.Str("username", user.username), .Int("user_id", user.id)])
     }
 }

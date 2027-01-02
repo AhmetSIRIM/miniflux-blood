@@ -1,0 +1,41 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// The keys with which a user logs in to the API.
+namespace miniflux_blood.api
+
+priv fn api_keys(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    match try miniflux_blood.storage.api_keys(user_id) {
+        .Ok(keys) => miniflux_blood.server.json(request, 200, miniflux_blood.json_output.encode(keys)),
+        .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+    }
+}
+
+priv fn new_api_key(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user_id: i64, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply
+    needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Random }
+{
+    let fields = match fields_of(request, body, site, "APIKeyCreationRequest", [miniflux_blood.json_input.Field { name: "description", kind: .Text }], mut keeps_open) {
+        .Ok(fields) => fields,
+        .Err(reply) => return reply,
+    }
+    let description = fields.text("description") ?? ""
+    if description == "" { return miniflux_blood.server.bad_request(request, "All fields are mandatory.") }
+    free.with_permit(1) {
+        if miniflux_blood.storage.has_api_key(user_id, description) { return miniflux_blood.server.bad_request(request, "This API Key already exists.") }
+        match try miniflux_blood.storage.create_api_key(user_id, description) {
+            .Ok(key) => miniflux_blood.server.json(request, 201, miniflux_blood.json_output.encode(key)),
+            .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+        }
+    }
+}
+
+priv fn removed_api_key(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    let id = id_in(request)
+    if id == 0 { return miniflux_blood.server.bad_request(request, "invalid API key ID") }
+    match try miniflux_blood.storage.remove_api_key(user_id, id) {
+        .Ok(true) => miniflux_blood.server.empty(204),
+        .Ok(false) => miniflux_blood.server.not_found(request),
+        .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+    }
+}

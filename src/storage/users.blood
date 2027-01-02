@@ -47,8 +47,16 @@ pub struct User {
 /// The hash of a password that nobody has. Comparing with it takes as long as with the one of a user.
 priv const DUMMY_HASH: str = "$$2a$$10$$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
 
-pub fn user_by_id(id: i64) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
-    fetch_user(r"
+pub fn user_by_id(id: i64) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } { fetch_user(BY_ID, sql.int(id))? }
+
+/// Returns the user with the time of the last login in the time zone, or in the one of the database without one.
+pub fn user_in_zone(id: i64, zone: Option<time.TimeZone>) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let .Some(user) = raw_user(BY_ID, sql.int(id))? else { return .None }
+    user.settle_in(zone)?
+    .Some(user)
+}
+
+priv const BY_ID: str = r"
 		SELECT
 			id,
 			username,
@@ -85,10 +93,14 @@ pub fn user_by_id(id: i64) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { F
 			users
 		WHERE
 			id = $1
-	", sql.int(id))?
-}
+	"
 
-pub fn user_by_name(username: str) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+/// The name can be any bytes. PostgreSQL says what is wrong with those that are no text, as it does for Miniflux.
+pub fn user_by_name(username: [u8]) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    if !std.bytes.is_valid_utf8(username) {
+        let query = "SELECT convert_from($$1, 'UTF8')"
+        let _ = sql.scalar<str>(query, [sql.bytes(username)]) catch { e => fail Failure { message: "store: unable to fetch user: ${miniflux_blood.database.reason(e, query)}" } }
+    }
     fetch_user(r"
 		SELECT
 			id,
@@ -126,7 +138,7 @@ pub fn user_by_name(username: str) -> Option<User> needs { sql.Db, sql.pg.Pg } f
 			users
 		WHERE
 			username=LOWER($1)
-	", sql.text(username))?
+	", sql.text(miniflux_blood.text.from_bytes(username)))?
 }
 
 pub fn user_by_api_key(token: [u8]) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
@@ -172,29 +184,53 @@ pub fn user_by_api_key(token: [u8]) -> Option<User> needs { sql.Db, sql.pg.Pg } 
 	", sql.bytes(std.crypto.sha256(token)))?
 }
 
+priv fn raw_user(query: str, move wanted: sql.Val) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    sql.query_opt<User>(query, [wanted]) catch { e => fail Failure { message: "store: unable to fetch user: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
 priv fn fetch_user(query: str, move wanted: sql.Val) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
-    let found = sql.query_opt<User>(query, [wanted]) catch { e => fail Failure { message: "store: unable to fetch user: ${miniflux_blood.database.reason(e, query)}" } }
-    let .Some(user) = found else { return .None }
+    let .Some(user) = raw_user(query, move wanted)? else { return .None }
+    user.settle()?
+    .Some(user)
+}
+
+/// Gives the values the form that they have in JSON.
+priv fn User.settle(mut user: User) fails { Failure } {
     let rate = std.num.parse_f64(user.media_playback_rate) catch { _ => fail Failure { message: "store: unable to fetch user: the playback rate is no number" } }
     let .Some(number) = miniflux_blood.json_output.number(rate) else { fail Failure { message: "json: unsupported value: ${user.media_playback_rate}" } }
     user.media_playback_rate = number
     if user.last_login_at is .Some(at) { user.last_login_at = .Some(time_of(at)?) }
-    .Some(user)
+}
+
+/// The same with the time of the last login in the time zone. Without one it stays as it is.
+priv fn User.settle_in(mut user: User, zone: Option<time.TimeZone>) fails { Failure } {
+    let login = user.last_login_at.clone()
+    user.settle()?
+    if login is .Some(at) && zone is .Some(there) {
+        // The shortest form of an offset is "+02", and the longest one has minutes and seconds too.
+        let padded = "$at${":00:00"[0..9 - std.num.min(at.len() - offset_at(at), 9)]}"
+        if miniflux_blood.date.in_zone(padded, there) is .Some(local) { user.last_login_at = .Some(local) }
+    }
+}
+
+/// Where the offset of the time zone starts in a time of PostgreSQL.
+priv fn offset_at(text: str) -> u64 {
+    let at: u64 = 19
+    while at < text.len() && text.byte(at) != '+' && text.byte(at) != '-' { at += 1 }
+    at
 }
 
 /// Writes a time of PostgreSQL, such as "2025-01-31 10:20:30.5+02", as Go does it in JSON.
 priv fn time_of(text: str) -> str fails { Failure } {
     let is_usual = text.len() > 19 && text.byte(4) == '-' && text.byte(10) == ' ' && !text.contains("BC")
     if !is_usual { fail Failure { message: "json: the time $text is outside of the years 0 to 9999" } }
-    let rest = text[19..text.len()].clone()
-    let at: u64 = 0
-    while at < rest.len() && rest.byte(at) != '+' && rest.byte(at) != '-' { at += 1 }
-    let zone = rest[at..rest.len()].clone()
+    let at = offset_at(text)
+    let zone = text[at..text.len()].clone()
     // Go leaves out the seconds that the time zones of old times have.
     if zone.len() > 6 { zone = zone[0..6].clone() }
     if zone.len() == 3 { zone.push(":00") }
     if zone == "+00:00" { zone = "Z" }
-    "${text[0..10]}T${text[11..19]}${rest[0..at]}$zone"
+    "${text[0..10]}T${text[11..at]}$zone"
 }
 
 /// Returns the hash of the password of a user, or none if there is no such user.
@@ -229,25 +265,238 @@ pub fn user_exists(username: str) -> bool needs { sql.Db, sql.pg.Pg } fails { Fa
     found is .Some(_)
 }
 
-@derive(sql.Row)
-pub struct NewUser { pub id: i64, pub username: str }
+/// Whether somebody else has the name. Like Miniflux, this takes a failure for a no, and the query that follows fails too.
+pub fn has_another_user(id: i64, username: str) -> bool needs { sql.Db } {
+    let found = try sql.scalar_opt<bool>("SELECT true FROM users WHERE id != $$1 AND username=LOWER($$2) LIMIT 1", [sql.int(id), sql.text(username)])
+    found is .Ok(.Some(_))
+}
 
-/// Creates a user with its first category and its settings for other services.
-pub fn create_admin(username: str, password: str) -> NewUser needs { sql.Db, sql.pg.Pg, std.sys.Random } fails { Failure } {
-    let hash = miniflux_blood.bcrypt.hash(password) catch {
+/// Returns the hash that the database keeps in place of a password. This takes long, so nobody should hold a connection to
+/// the database meanwhile.
+pub fn hash_of(password: str) -> str needs { std.sys.Random } fails { Failure } {
+    miniflux_blood.bcrypt.hash(password) catch {
         miniflux_blood.bcrypt.TooLong => fail Failure { message: "bcrypt: password length exceeds 72 bytes" },
         std.os.Errno { .. } => fail Failure { message: "the system gives no random numbers" },
     }
-    // One query, so that a failure leaves nothing behind.
+}
+
+/// What somebody has to say about a new user.
+pub struct NewUser { pub username: str, pub password_hash: str, pub is_admin: bool, pub google_id: str = "", pub openid_connect_id: str = "" }
+
+/// Creates a user with its first category and its settings for other services, or nothing at all.
+pub fn create_user(wanted: NewUser) -> User needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let has_started = false
+    try {
+        sql.tx_write<User> { mut tx =>
+            has_started = true
+            provide { sql.InTx(tx.id()) } { add_user(wanted)? }
+        }?
+    } catch {
+        Failure { message } => fail Failure { message },
+        e => fail Failure { message: "store: unable to ${if has_started { "commit" } else { "start" }} transaction: ${miniflux_blood.database.reason(e, "")}" },
+    }
+}
+
+/// The last two columns are not in the query of Miniflux, which leaves these fields of a new user empty.
+priv fn add_user(wanted: NewUser) -> User needs { sql.Db, sql.pg.Pg } fails { Failure } {
     let query = r"
-		WITH new_user AS (
-			INSERT INTO users (username, password, is_admin, google_id, openid_connect_id) VALUES (LOWER($1), $2, true, '', '') RETURNING id, username
-		), new_category AS (
-			INSERT INTO categories (user_id, title) SELECT id, 'All' FROM new_user
-		), new_integration AS (
-			INSERT INTO integrations (user_id) SELECT id FROM new_user
-		)
-		SELECT id, username FROM new_user
+		INSERT INTO users
+			(username, password, is_admin, google_id, openid_connect_id)
+		VALUES
+			(LOWER($1), $2, $3, $4, $5)
+		RETURNING
+			id,
+			username,
+			is_admin,
+			language,
+			theme,
+			timezone,
+			entry_direction,
+			entries_per_page,
+			keyboard_shortcuts,
+			show_reading_time,
+			entry_swipe,
+			gesture_nav,
+			stylesheet,
+			custom_js,
+			external_font_hosts,
+			google_id,
+			openid_connect_id,
+			display_mode,
+			entry_order,
+			default_reading_speed,
+			cjk_reading_speed,
+			default_home_page,
+			categories_sorting_order,
+			mark_read_on_view,
+			media_playback_rate,
+			block_filter_entry_rules,
+			keep_filter_entry_rules,
+			always_open_external_links,
+			open_external_links_in_new_tab,
+			NULL::timestamptz AS last_login_at,
+			false AS mark_read_on_media_player_completion
 	"
-    sql.query_one<NewUser>(query, [sql.text(username), sql.text(hash)]) catch { e => fail Failure { message: "store: unable to create user: ${miniflux_blood.database.reason(e, query)}" } }
+    let arguments = [sql.text(wanted.username), sql.text(wanted.password_hash), sql.bool(wanted.is_admin), sql.text(wanted.google_id), sql.text(wanted.openid_connect_id)]
+    let user = sql.query_one<User>(query, arguments) catch { e => fail Failure { message: "store: unable to create user: ${miniflux_blood.database.reason(e, query)}" } }
+    user.settle()?
+    let category = "INSERT INTO categories (user_id, title) VALUES ($$1, $$2)"
+    let _ = sql.exec(category, [sql.int(user.id), sql.text("All")]) catch { e => fail Failure { message: "store: unable to create user default category: ${miniflux_blood.database.reason(e, category)}" } }
+    let integration = "INSERT INTO integrations (user_id) VALUES ($$1)"
+    let _ = sql.exec(integration, [sql.int(user.id)]) catch { e => fail Failure { message: "store: unable to create integration row: ${miniflux_blood.database.reason(e, integration)}" } }
+    user
+}
+
+/// Returns all users, with the times of their last logins in the time zone.
+pub fn users(zone: Option<time.TimeZone>) -> Vec<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"
+		SELECT
+			id,
+			username,
+			is_admin,
+			theme,
+			language,
+			timezone,
+			entry_direction,
+			entries_per_page,
+			keyboard_shortcuts,
+			show_reading_time,
+			entry_swipe,
+			gesture_nav,
+			last_login_at,
+			stylesheet,
+			custom_js,
+			external_font_hosts,
+			google_id,
+			openid_connect_id,
+			display_mode,
+			entry_order,
+			default_reading_speed,
+			cjk_reading_speed,
+			default_home_page,
+			categories_sorting_order,
+			mark_read_on_view,
+			mark_read_on_media_player_completion,
+			media_playback_rate,
+			block_filter_entry_rules,
+			keep_filter_entry_rules,
+			always_open_external_links,
+			open_external_links_in_new_tab
+		FROM
+			users
+		ORDER BY username ASC
+	"
+    let users = sql.query_as<User>(query, []) catch { e => fail Failure { message: "store: unable to fetch users: ${miniflux_blood.database.reason(e, query)}" } }
+    for at in 0..users.len() { users[at].settle_in(zone)? }
+    users
+}
+
+/// Writes all settings of a user, and the hash of a new password if there is one. `set_admin` is for the one setting that
+/// is missing here: `user` can be older than a change of it by somebody else.
+pub fn update_user(user: User, password_hash: Option<str>) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let arguments: Vec<sql.Val> = [sql.text(user.username)]
+    if password_hash is .Some(hash) { arguments.push(sql.text(hash)) }
+    // The reading speeds can be too large for their columns. PostgreSQL has another message for a number with 64 bits.
+    let settings: Vec<sql.Val> = [
+        sql.text(user.theme), sql.text(user.language), sql.text(user.timezone), sql.text(user.entry_direction),
+        sql.int(user.entries_per_page), sql.bool(user.keyboard_shortcuts), sql.bool(user.show_reading_time),
+        sql.bool(user.entry_swipe), sql.text(user.gesture_nav), sql.text(user.stylesheet), sql.text(user.custom_js),
+        sql.text(user.external_font_hosts), sql.text(user.google_id), sql.text(user.openid_connect_id),
+        sql.text(user.display_mode), sql.text(user.entry_order), sql.text("${user.default_reading_speed}"),
+        sql.text("${user.cjk_reading_speed}"), sql.text(user.default_home_page), sql.text(user.categories_sorting_order),
+        sql.bool(user.mark_read_on_view), sql.bool(user.mark_read_on_media_player_completion),
+        sql.text(user.media_playback_rate), sql.text(user.block_filter_entry_rules),
+        sql.text(user.keep_filter_entry_rules), sql.bool(user.always_open_external_links),
+        sql.bool(user.open_external_links_in_new_tab),
+        sql.int(user.id),
+    ]
+    arguments.append_move(move settings)
+    let query = if password_hash is .Some(_) { WITH_PASSWORD } else { WITHOUT_PASSWORD }
+    let _ = sql.exec(query, arguments) catch { e => fail Failure { message: "store: unable to update user: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
+priv const WITH_PASSWORD: str = r"
+			UPDATE users SET
+				username=LOWER($1),
+				password=$2,
+				theme=$3,
+				language=$4,
+				timezone=$5,
+				entry_direction=$6,
+				entries_per_page=$7,
+				keyboard_shortcuts=$8,
+				show_reading_time=$9,
+				entry_swipe=$10,
+				gesture_nav=$11,
+				stylesheet=$12,
+				custom_js=$13,
+				external_font_hosts=$14,
+				google_id=$15,
+				openid_connect_id=$16,
+				display_mode=$17,
+				entry_order=$18,
+				default_reading_speed=$19,
+				cjk_reading_speed=$20,
+				default_home_page=$21,
+				categories_sorting_order=$22,
+				mark_read_on_view=$23,
+				mark_read_on_media_player_completion=$24,
+				media_playback_rate=$25,
+				block_filter_entry_rules=$26,
+				keep_filter_entry_rules=$27,
+				always_open_external_links=$28,
+				open_external_links_in_new_tab=$29
+			WHERE
+				id=$30
+		"
+
+priv const WITHOUT_PASSWORD: str = r"
+			UPDATE users SET
+				username=LOWER($1),
+				theme=$2,
+				language=$3,
+				timezone=$4,
+				entry_direction=$5,
+				entries_per_page=$6,
+				keyboard_shortcuts=$7,
+				show_reading_time=$8,
+				entry_swipe=$9,
+				gesture_nav=$10,
+				stylesheet=$11,
+				custom_js=$12,
+				external_font_hosts=$13,
+				google_id=$14,
+				openid_connect_id=$15,
+				display_mode=$16,
+				entry_order=$17,
+				default_reading_speed=$18,
+				cjk_reading_speed=$19,
+				default_home_page=$20,
+				categories_sorting_order=$21,
+				mark_read_on_view=$22,
+				mark_read_on_media_player_completion=$23,
+				media_playback_rate=$24,
+				block_filter_entry_rules=$25,
+				keep_filter_entry_rules=$26,
+				always_open_external_links=$27,
+				open_external_links_in_new_tab=$28
+			WHERE
+				id=$29
+		"
+
+pub fn set_admin(user_id: i64, is_admin: bool) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "UPDATE users SET is_admin=$$1 WHERE id=$$2"
+    let _ = sql.exec(query, [sql.bool(is_admin), sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to update admin flag: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
+/// Removes a user. The database removes what belongs to it.
+pub fn remove_user(user_id: i64) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "DELETE FROM users WHERE id=$$1"
+    let _ = sql.exec(query, [sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to remove user #$user_id: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
+/// Logs the user out of the web pages everywhere.
+pub fn remove_web_sessions(user_id: i64) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "DELETE FROM web_sessions WHERE user_id=$$1 AND id<>$$2"
+    let _ = sql.exec(query, [sql.int(user_id), sql.text("")]) catch { e => fail Failure { message: "store: unable to remove web sessions: ${miniflux_blood.database.reason(e, query)}" } }
 }

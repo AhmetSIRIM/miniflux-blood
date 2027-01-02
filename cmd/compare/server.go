@@ -33,6 +33,10 @@ import (
 type exchange struct {
 	name    string
 	request string
+	// later is the rest of the request. It follows after the status 100, or after a pause without an answer.
+	later string
+	// ends says that the client sends nothing more, and only waits.
+	ends bool
 	// differs says why the programs do not agree. They must not agree then, so that docs/differences.md stays right.
 	differs string
 }
@@ -41,6 +45,8 @@ type exchange struct {
 type setting struct {
 	name      string
 	variables []string
+	// prepared are queries that run before the requests. With them, each request is also followed by a look at the tables.
+	prepared  []string
 	exchanges []exchange
 }
 
@@ -58,6 +64,10 @@ type side struct {
 	log    *os.File
 	// read says how much of the log was looked at.
 	read int64
+	// created and started are the times of the database before it was filled, and before the requests of a setting.
+	created, started string
+	// token is the newest key that the program has made.
+	token string
 }
 
 const (
@@ -102,6 +112,9 @@ func compareServers(ours, theirs, database string, port int) error {
 	total, known, differences := 0, 0, 0
 	count := func(name, differs string, lines []string) {
 		total++
+		if others := unexplained(differs, lines); len(others) > 0 {
+			differs, lines = "", others
+		}
 		switch {
 		case differs != "" && len(lines) == 0:
 			differences++
@@ -133,10 +146,29 @@ func compareServers(ours, theirs, database string, port int) error {
 			}
 		}
 		count(setting.name+", start of the log", "", differencesInLog(sides, false))
+		for _, s := range sides {
+			if err := s.timeOfDatabase(&s.started); err != nil {
+				return err
+			}
+		}
+		for _, query := range setting.prepared {
+			for _, s := range sides {
+				if _, err := s.store.Exec(query); err != nil {
+					return err
+				}
+			}
+		}
 		for _, exchange := range setting.exchanges {
 			lines, err := compareAnswers(sides, exchange)
 			if err != nil {
 				return fmt.Errorf("%s, %s: %w", setting.name, exchange.name, err)
+			}
+			if len(setting.prepared) > 0 {
+				rows, err := differencesInTables(sides)
+				if err != nil {
+					return fmt.Errorf("%s, %s: %w", setting.name, exchange.name, err)
+				}
+				lines = append(lines, rows...)
 			}
 			count(setting.name+", "+exchange.name, exchange.differs, lines)
 		}
@@ -205,6 +237,9 @@ func (s *side) createDatabase(admin *sql.DB, database, name string) error {
 	if s.store, err = sql.Open("postgres", s.database); err != nil {
 		return err
 	}
+	if err := s.timeOfDatabase(&s.created); err != nil {
+		return err
+	}
 	// The first start fills the database, and the second one finds the user.
 	for range 2 {
 		if err := s.start([]string{"RUN_MIGRATIONS=1", "CREATE_ADMIN=1", "ADMIN_USERNAME=" + adminName, "ADMIN_PASSWORD=" + adminPassword}); err != nil {
@@ -232,6 +267,11 @@ func (s *side) createDatabase(admin *sql.DB, database, name string) error {
 		}
 	}
 	return nil
+}
+
+// timeOfDatabase asks the database, because it also decides the times in its rows.
+func (s *side) timeOfDatabase(now *string) error {
+	return s.store.QueryRow("SELECT now()::text").Scan(now)
 }
 
 // variables returns the environment of the program without the settings of whoever runs this command.
@@ -339,7 +379,15 @@ type answer struct {
 	body   string
 }
 
+// pause is long enough for a server to read what came before it.
+const pause = 300 * time.Millisecond
+
 func (s *side) ask(method, request string) (answer, error) {
+	return s.askAndEnd(method, exchange{request: request})
+}
+
+// askAndEnd also sends the rest of the request, and closes its side of the connection if the request ends.
+func (s *side) askAndEnd(method string, exchange exchange) (answer, error) {
 	connection, err := net.DialTimeout("tcp", s.address, patience)
 	if err != nil {
 		return answer{}, err
@@ -347,9 +395,33 @@ func (s *side) ask(method, request string) (answer, error) {
 	defer connection.Close()
 	connection.SetDeadline(time.Now().Add(patience))
 	// A server can answer and close before it has read everything, so this can fail without harm.
-	go io.WriteString(connection, request)
+	continues := make(chan bool, 1)
+	go func() {
+		io.WriteString(connection, strings.ReplaceAll(exchange.request, "{token}", s.token))
+		if exchange.later != "" {
+			select {
+			case <-continues:
+			case <-time.After(pause):
+			}
+			io.WriteString(connection, exchange.later)
+		}
+		if exchange.ends {
+			connection.(*net.TCPConn).CloseWrite()
+		}
+	}()
 	start := time.Now()
-	response, err := http.ReadResponse(bufio.NewReader(connection), &http.Request{Method: method})
+	var received bytes.Buffer
+	reader := bufio.NewReader(io.TeeReader(connection, &received))
+	response, err := http.ReadResponse(reader, &http.Request{Method: method})
+	asksForBody := err == nil && response.StatusCode == http.StatusContinue
+	if asksForBody {
+		continues <- true
+		response, err = http.ReadResponse(reader, &http.Request{Method: method})
+	}
+	if exchange.ends && errors.Is(err, io.ErrUnexpectedEOF) {
+		// The connection is closed without an answer.
+		return answer{header: http.Header{}}, nil
+	}
 	if err != nil {
 		return answer{}, fmt.Errorf("%s: %w", s.name, err)
 	}
@@ -359,8 +431,13 @@ func (s *side) ask(method, request string) (answer, error) {
 		return answer{}, fmt.Errorf("%s: %w", s.name, err)
 	}
 	got := answer{status: response.StatusCode, header: response.Header}
-	if response.Close {
-		got.header.Set("Connection", "close")
+	// The package takes this header away, and does not say that HTTP/1.0 had none.
+	if found := connectionHeader.FindSubmatch(received.Bytes()); found != nil {
+		got.header.Set("Connection", string(found[1]))
+	}
+	got.header.Set("Protocol", response.Proto)
+	if asksForBody {
+		got.header.Set("Continue", "sent")
 	}
 	// Go sends longer bodies in chunks. Either way has to name the right length.
 	if method != "HEAD" && (len(response.TransferEncoding) > 0 || response.ContentLength == int64(len(body))) && len(body) > 0 {
@@ -374,6 +451,10 @@ func (s *side) ask(method, request string) (answer, error) {
 		return answer{}, fmt.Errorf("%s: %w", s.name, err)
 	}
 	got.markTimes(start)
+	if found := newToken.FindStringSubmatch(got.body); found != nil {
+		s.token = found[1]
+		got.body = strings.Replace(got.body, found[1], "token", 1)
+	}
 	return got, nil
 }
 
@@ -396,12 +477,15 @@ func unpacked(encoding string, body []byte) (string, error) {
 }
 
 var (
-	lastLogin = regexp.MustCompile(`"last_login_at":"([^"]*)"`)
+	times    = regexp.MustCompile(`"(last_login_at|last_used_at|created_at)":"([^"]{19}[.0-9]*)([^"]*)"`)
+	newToken = regexp.MustCompile(`"token":"([0-9a-f]{64})"`)
+	// connectionHeader finds the line in the last head. The one before it, with the status 100, has no headers.
+	connectionHeader = regexp.MustCompile(`^(?:HTTP/1.1 100 Continue\r\n\r\n)?(?:[^\r]+\r\n)+?Connection: ([^\r]*)\r\n`)
 	// The program itself decides these, so they only have to be there.
 	buildFacts = regexp.MustCompile(`"(commit|build_date|go_version|compiler)":"[^"]+"`)
 )
 
-// markTimes replaces the times that are right now.
+// markTimes replaces the times that are right now, and the times of this run in the bodies.
 func (a *answer) markTimes(start time.Time) {
 	isNow := func(at time.Time, err error) bool {
 		return err == nil && !at.Before(start.Add(-2*time.Second)) && !at.After(time.Now().Add(2*time.Second))
@@ -410,18 +494,22 @@ func (a *answer) markTimes(start time.Time) {
 		a.header.Set("Date", now)
 	}
 	a.body = buildFacts.ReplaceAllString(a.body, `"$1":"known"`)
-	if found := lastLogin.FindStringSubmatch(a.body); found != nil && isNow(time.Parse(time.RFC3339Nano, found[1])) {
-		a.body = strings.Replace(a.body, found[1], now, 1)
-	}
+	a.body = times.ReplaceAllStringFunc(a.body, func(pair string) string {
+		found := times.FindStringSubmatch(pair)
+		if at, err := time.Parse(time.RFC3339Nano, found[2]+found[3]); err == nil && time.Since(at).Abs() < time.Hour {
+			return fmt.Sprintf("%q:%q", found[1], now+found[3])
+		}
+		return pair
+	})
 }
 
 func compareAnswers(sides []*side, exchange exchange) ([]string, error) {
 	method, _, _ := strings.Cut(exchange.request, " ")
-	expected, err := sides[0].ask(method, exchange.request)
+	expected, err := sides[0].askAndEnd(method, exchange)
 	if err != nil {
 		return nil, err
 	}
-	actual, err := sides[1].ask(method, exchange.request)
+	actual, err := sides[1].askAndEnd(method, exchange)
 	if err != nil {
 		return nil, err
 	}
@@ -445,7 +533,8 @@ func compareAnswers(sides []*side, exchange exchange) ([]string, error) {
 	if expected.body != actual.body {
 		note("body", expected.body, actual.body)
 	}
-	lines = append(lines, differencesInLog(sides, exchange.differs != "")...)
+	_, isLimited := limits[exchange.differs]
+	lines = append(lines, differencesInLog(sides, exchange.differs != "" && !isLimited)...)
 	return lines, nil
 }
 
@@ -716,8 +805,8 @@ func compareWithBrokenDatabase(admin *sql.DB, sides []*side, count func(name, di
 		return err
 	}
 	if err := ask("without a column", []exchange{
-		{name: "key", request: get("/v1/me", byKey), differs: "the reason is only in the log"},
-		{name: "password", request: get("/v1/me", byPassword), differs: "the reason is only in the log"},
+		{name: "key", request: get("/v1/me", byKey), differs: serverError},
+		{name: "password", request: get("/v1/me", byPassword), differs: serverError},
 		{name: "healthcheck", request: get("/healthcheck")},
 	}); err != nil {
 		return err
@@ -744,7 +833,7 @@ func compareWithBrokenDatabase(admin *sql.DB, sides []*side, count func(name, di
 		{name: "readyz", request: get("/readyz")},
 		{name: "liveness", request: get("/liveness")},
 		{name: "password", request: get("/v1/me", byPassword)},
-		{name: "key", request: get("/v1/me", byKey), differs: "the reason is only in the log"},
+		{name: "key", request: get("/v1/me", byKey), differs: serverError},
 	}); err != nil {
 		return err
 	}
@@ -798,19 +887,25 @@ func differencesInLines(expected, actual []string) []string {
 	for at, line := range expected {
 		expected[at] = clientAddress.ReplaceAllString(line, `client_ip=""`)
 	}
+	var out []string
 	for at := range max(len(expected), len(actual)) {
-		if at >= len(expected) || at >= len(actual) || expected[at] != actual[at] {
-			line := func(lines []string) string {
-				if at < len(lines) {
-					return lines[at]
-				}
-				return "nothing"
+		line := func(lines []string) string {
+			if at < len(lines) {
+				return lines[at]
 			}
-			return []string{"Miniflux: " + line(expected), "ours:     " + line(actual)}
+			return "nothing"
+		}
+		if line(expected) != line(actual) {
+			out = append(out, inLogOfMiniflux+line(expected)+inOurLog+line(actual))
 		}
 	}
-	return nil
+	return out
 }
+
+const (
+	inLogOfMiniflux = "Miniflux: "
+	inOurLog        = "\n  ours:     "
+)
 
 // otherLines are about the readers of feeds of Miniflux, and about the one mistake here that only our program tells.
 var otherLines = regexp.MustCompile(`^level=DEBUG msg="(?:Starting background scheduler|Worker started|Worker pool shut down|Shutting down worker pool)|^level=ERROR msg="store: unable to fetch user: driver: bad connection"$`)

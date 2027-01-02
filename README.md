@@ -4,9 +4,10 @@ An experimental rewrite of [Miniflux](https://github.com/miniflux/v2), a feed re
 [Blood](https://github.com/anomalyco/blood). It has no official connection to the Miniflux project. If you want to read
 feeds, use the original.
 
-The reference is [Miniflux 2.3.7](https://github.com/miniflux/v2/tree/2.3.7). So far it reads one feed in RSS, Atom
-or JSON Feed, migrates the database, and serves the beginning of the REST API: the health checks, the login, `/v1/me`
-and `/v1/version`. There are no web pages yet.
+The reference is [Miniflux 2.3.7](https://github.com/miniflux/v2/tree/2.3.7). So far it reads one feed in RSS, Atom or
+JSON Feed, migrates the database, and serves the beginning of the REST API: the health checks, the login, the users, the
+API keys, whether a service for saved entries is on, and the version. Categories, feeds and entries are not there yet,
+and there are no web pages.
 
 ```sh
 blood pkg fetch
@@ -51,7 +52,7 @@ It has no TLS, so put it behind a proxy that has if others can reach it.
 | `BASE_URL` | The address of the server for its users. Its path comes before the one of every page, except for `/liveness`, `/healthz`, `/readiness` and `/readyz`. | `http://localhost` |
 | `HTTPS`, `DISABLE_HSTS` | `HTTPS=1` says that the proxy has TLS, so browsers are told to use only that. `DISABLE_HSTS=1` does not tell them. | `0` |
 | `HTTP_SERVER_TIMEOUT` | How many seconds a connection can be without a request, or an answer can take. | 300 |
-| `HTTP_SERVER_MAX_BODY_SIZE` | The largest body of a request in MiB. It is only checked so far, because no page reads a body yet. | 15 |
+| `HTTP_SERVER_MAX_BODY_SIZE` | The largest body of a request in MiB. A longer one is refused. The pages so far take at most 1 MiB, also if this is larger. | 15 |
 | `DISABLE_API` | `1` turns the API off. | `0` |
 | `DISABLE_LOCAL_AUTH` | `1` only lets keys in, and no passwords. Like Miniflux, it needs `WEBAUTHN=1` or a service in `OAUTH2_PROVIDER` next to it, although there are no web pages to log in with yet. | `0` |
 | `MAINTENANCE_MODE`, `MAINTENANCE_MESSAGE` | `1` answers everything except the four checks above with the message. | `0` |

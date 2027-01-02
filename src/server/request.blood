@@ -19,6 +19,12 @@ pub struct Request {
     pub query: str,
     /// The number after "HTTP/1.".
     pub minor_version: u8 = 1,
+    /// How long the client says that its body is, or 0 if it does not say it.
+    pub body_length: u64 = 0,
+    /// Whether the body comes in pieces, so that nobody knows how long it is.
+    pub is_chunked: bool = false,
+    /// Whether the client waits for the status 100 before it sends the body.
+    pub expects_continue: bool = false,
     pub headers: Vec<Header>,
 }
 
@@ -33,8 +39,24 @@ pub fn Request.of(request: http.Request) -> Request {
         path: path.clone(), escaped_path: path,
         query: miniflux_blood.text.from_bytes(request.query()),
         minor_version: request.head.minor,
+        body_length: request.head.content_length,
+        is_chunked: request.head.chunked,
+        // HTTP/1.0 does not have this status.
+        expects_continue: request.head.expect_continue && request.head.minor > 0,
         headers: headers_in(request.rx, request.head.headers),
     }
+}
+
+/// How much of a body the server of Go still reads after the answer, to take the next request. So this is also our limit
+/// for the body of a request for a page that reads none.
+priv const SKIPPED_BODY: u64 = 262_144
+
+/// Whether the next request can follow over the same connection after this much of the body that no page reads.
+pub fn Request.can_skip(request: Request, rest: u64) -> bool {
+    // Go skips nothing of a body that the client only sends after the status 100.
+    if request.expects_continue { return rest == 0 }
+    // Go counts the last byte only if it knows how long the body is.
+    rest < SKIPPED_BODY || rest == SKIPPED_BODY && request.is_chunked
 }
 
 priv fn method_name(method: http.Method) -> str {

@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Reads and writes the keys for the API. The queries are those of Miniflux byte for byte.
+namespace miniflux_blood.storage
+
+@derive(sql.Row, std.Json)
+pub struct ApiKey { pub id: i64, pub user_id: i64, pub description: str, pub last_used_at: Option<str>, pub created_at: str }
+
+/// A key with the text that only its user has. The database cannot give it back.
+@derive(std.Json)
+pub struct NewApiKey { pub id: i64, pub user_id: i64, pub token: str, pub description: str, pub last_used_at: Option<str>, pub created_at: str }
+
+/// Gives the times the form that they have in JSON.
+priv fn ApiKey.settle(mut key: ApiKey) fails { Failure } {
+    if key.last_used_at is .Some(at) { key.last_used_at = .Some(time_of(at)?) }
+    key.created_at = time_of(key.created_at)?
+}
+
+/// Whether the user has a key with this description. Like Miniflux, this takes a failure for a no, and the query that
+/// follows fails too.
+pub fn has_api_key(user_id: i64, description: str) -> bool needs { sql.Db } {
+    let found = try sql.scalar_opt<bool>("SELECT true FROM api_keys WHERE user_id=$$1 AND lower(description)=lower($$2) LIMIT 1", [sql.int(user_id), sql.text(description)])
+    found is .Ok(.Some(_))
+}
+
+pub fn api_keys(user_id: i64) -> Vec<ApiKey> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"
+		SELECT
+			id, user_id, description, last_used_at, created_at
+		FROM
+			api_keys
+		WHERE
+			user_id=$1
+		ORDER BY description ASC
+	"
+    let keys = sql.query_as<ApiKey>(query, [sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to fetch API Keys: ${miniflux_blood.database.reason(e, query)}" } }
+    for at in 0..keys.len() { keys[at].settle()? }
+    keys
+}
+
+pub fn create_api_key(user_id: i64, description: str) -> NewApiKey needs { sql.Db, sql.pg.Pg, std.sys.Random } fails { Failure } {
+    let secret = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail Failure { message: "the system gives no random numbers" } }
+    let token = std.enc.hex_str(secret)
+    let query = r"
+		INSERT INTO api_keys
+			(user_id, token_hash, description)
+		VALUES
+			($1, $2, $3)
+		RETURNING
+			id, user_id, description, last_used_at, created_at
+	"
+    let key = sql.query_one<ApiKey>(query, [sql.int(user_id), sql.bytes(std.crypto.sha256(token)), sql.text(description)]) catch {
+        e => fail Failure { message: "store: unable to create API Key: ${miniflux_blood.database.reason(e, query)}" },
+    }
+    key.settle()?
+    NewApiKey { id: key.id, user_id: key.user_id, token, description: key.description, last_used_at: key.last_used_at, created_at: key.created_at }
+}
+
+/// Returns whether the user had such a key.
+pub fn remove_api_key(user_id: i64, id: i64) -> bool needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "DELETE FROM api_keys WHERE id = $$1 AND user_id = $$2"
+    let count = sql.exec(query, [sql.int(id), sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to delete this API Key: ${miniflux_blood.database.reason(e, query)}" } }
+    count > 0
+}
