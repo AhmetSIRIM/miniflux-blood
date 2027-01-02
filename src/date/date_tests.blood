@@ -97,3 +97,15 @@ test "a moment of the clock is written in the time zone of the computer" {
     assert Moment.of(std.time.Timestamp { ns: 1136239445_000001000 }).text() == "2006-01-02T22:04:05.000001Z"
     assert Moment.of(std.time.Timestamp { ns: -1 }).text() == "1969-12-31T23:59:59.999999999Z"
 }
+
+test "moments are compared and moved by nanoseconds" {
+    let moment = Moment { seconds: 10, nanos: 5 }
+    assert moment.after(999_999_995) == Moment { seconds: 11 } && moment.after(-6) == Moment { seconds: 9, nanos: 999_999_999 } && moment.after(0) == moment
+    assert moment.after(-2_000_000_000) == Moment { seconds: 8, nanos: 5 } && moment.after(std.i64.MIN).is_before(moment)
+    assert moment.is_before(moment.after(1)) && moment.after(-1).is_before(moment) && !moment.is_before(moment) && moment.is_before(Moment { seconds: 11 })
+    assert day("1970-01-02") == .Some(Moment { seconds: 86400 }) && day("1970-02-30") is .None
+}
+
+test "durations have nanoseconds" {
+    for (text, expected) in [("1h30m", 5_400_000_000_000i64), ("-1.5s", -1_500_000_000), ("+2us3ns", 2003), ("0", 0), ("-9223372036854775808ns", std.i64.MIN), ("9223372036854775807ns", std.i64.MAX)] { assert duration(text) == .Some(expected) }
+}

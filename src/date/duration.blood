@@ -14,19 +14,22 @@ priv const UNITS: [(str, u64); 8] = [
 priv const MAX_DURATION: u64 = 0x8000_0000_0000_0000
 
 /// Whether Go reads the text as a duration, such as "1h30m" or "-1.5h".
-pub fn is_duration(text: str) -> bool {
+pub fn is_duration(text: str) -> bool { duration(text) is .Some(_) }
+
+/// Reads a duration of Go, such as "1h30m" or "-1.5h", as nanoseconds.
+pub fn duration(text: str) -> Option<i64> {
     let is_negative = text.starts_with("-")
     let at: u64 = if is_negative || text.starts_with("+") { 1 } else { 0 }
-    if text[at..text.len()] == "0" { return true }
-    if at == text.len() { return false }
+    if text[at..text.len()] == "0" { return .Some(0) }
+    if at == text.len() { return .None }
     let total: u64 = 0
     while at < text.len() {
         let start = at
         let whole: u64 = 0
         while at < text.len() && is_digit(text.byte(at)) {
-            if whole > MAX_DURATION / 10 { return false }
+            if whole > MAX_DURATION / 10 { return .None }
             whole = whole * 10 + (text.byte(at) - '0').to_u64()
-            if whole > MAX_DURATION { return false }
+            if whole > MAX_DURATION { return .None }
             at += 1
         }
         let digits = at - start
@@ -38,16 +41,17 @@ pub fn is_duration(text: str) -> bool {
             digits += at - first
             part = std.num.parse_f64("0.${text[first..at]}") ?? 0.0
         }
-        if digits == 0 { return false }
+        if digits == 0 { return .None }
         let unit_start = at
         while at < text.len() && text.byte(at) != '.' && !is_digit(text.byte(at)) { at += 1 }
         let unit = unit_of(text[unit_start..at]) ?? 0
-        if unit == 0 || whole > MAX_DURATION / unit { return false }
+        if unit == 0 || whole > MAX_DURATION / unit { return .None }
         let value = whole * unit + (part * unit.to_f64()).to_u64()
-        if value > MAX_DURATION || total > MAX_DURATION - value { return false }
+        if value > MAX_DURATION || total > MAX_DURATION - value { return .None }
         total += value
     }
-    is_negative || total < MAX_DURATION
+    if total == MAX_DURATION { return if is_negative { .Some(std.i64.MIN) } else { .None } }
+    .Some(if is_negative { -total.to_i64() } else { total.to_i64() })
 }
 
 priv fn unit_of(name: str) -> Option<u64> {

@@ -1,0 +1,159 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Chooses the entries of a feed with the rules of its user.
+namespace miniflux_blood.filter
+
+/// The rules as the user wrote them. Each has a line of its own, such as "EntryTitle=(?i)advertisement".
+pub struct RuleTexts {
+    pub user_block: str = "",
+    pub feed_block: str = "",
+    pub user_keep: str = "",
+    pub feed_keep: str = "",
+    /// Two patterns of the feed from before there were rules. They look at several parts of an entry.
+    pub blocklist: str = "",
+    pub keeplist: str = "",
+}
+
+/// Rules that are ready to look at entries.
+pub struct Rules {
+    priv block: Vec<Rule>,
+    priv keep: Vec<Rule>,
+    priv blocklist: Option<miniflux_blood.pattern.Pattern>,
+    priv keeplist: Option<miniflux_blood.pattern.Pattern>,
+}
+
+@derive(Copy)
+priv enum Field { Title, Url, CommentsUrl, Content, Author, Tag }
+
+priv enum Rule {
+    Field(Field, miniflux_blood.pattern.Pattern),
+    Date(DateRule),
+    /// A rule with a mistake. It fits no entry, but where entries have to fit a rule to stay, it counts as one.
+    Broken,
+}
+
+@derive(Copy, Eq, Show)
+priv enum DateRule {
+    Future,
+    Before(miniflux_blood.date.Moment),
+    After(miniflux_blood.date.Moment),
+    Between(miniflux_blood.date.Moment, miniflux_blood.date.Moment),
+    /// Older than this many nanoseconds.
+    Older(i64),
+}
+
+/// Reads the rules once for all entries. A pattern with a mistake is ignored, with a warning.
+pub fn RuleTexts.rules(t: RuleTexts) -> Rules needs { std.sys.Stdio } {
+    Rules {
+        block: rules_in([t.user_block.clone(), t.feed_block.clone()]),
+        keep: rules_in([t.user_keep.clone(), t.feed_keep.clone()]),
+        blocklist: if t.blocklist == "" { .None } else { pattern(t.blocklist) },
+        keeplist: if t.keeplist == "" { .None } else { pattern(t.keeplist) },
+    }
+}
+
+priv fn pattern(text: str) -> Option<miniflux_blood.pattern.Pattern> needs { std.sys.Stdio } {
+    let found: Option<miniflux_blood.pattern.Pattern> = try miniflux_blood.pattern.Pattern.parse(text)
+    if found is .None { std.sys.Stdio.eprintln("a rule is ignored, because its pattern is not valid: ${std.json.encode(text)}") }
+    found
+}
+
+priv fn rules_in(texts: [str]) -> Vec<Rule> needs { std.sys.Stdio } {
+    let out: Vec<Rule> = []
+    for text in texts { for line in text.split("\n") { if parts_of(line) is .Some((field, value)) { out.push(rule(field, value)) } } }
+    out
+}
+
+/// The field and the value of a rule, or none for a line that is no rule.
+priv fn parts_of(line: str) -> Option<(str, str)> {
+    let (field, value) = miniflux_blood.text.cut(line, "=")?
+    .Some((miniflux_blood.text.trim(field), miniflux_blood.text.trim(value)))
+}
+
+priv fn rule(field: str, value: str) -> Rule needs { std.sys.Stdio } {
+    let wanted: Field = match field {
+        "EntryDate" => return if date_rule(value) is .Some(rule) { .Date(rule) } else { .Broken },
+        "EntryTitle" => .Title,
+        "EntryURL" => .Url,
+        "EntryCommentsURL" => .CommentsUrl,
+        "EntryContent" => .Content,
+        "EntryAuthor" => .Author,
+        "EntryTag" => .Tag,
+        _ => return .Broken,
+    }
+    if pattern(value) is .Some(pattern) { .Field(wanted, pattern) } else { .Broken }
+}
+
+priv fn date_rule(text: str) -> Option<DateRule> {
+    if text == "future" { return .Some(.Future) }
+    let (kind, value) = miniflux_blood.text.cut(text, ":")?
+    match kind {
+        "before" => .Some(.Before(miniflux_blood.date.day(value)?)),
+        "after" => .Some(.After(miniflux_blood.date.day(value)?)),
+        "between" => {
+            let (from, to) = miniflux_blood.text.cut(value, ",")?
+            .Some(.Between(miniflux_blood.date.day(from)?, miniflux_blood.date.day(to)?))
+        },
+        "max-age" => .Some(.Older(age(value)?)),
+        _ => .None,
+    }
+}
+
+/// Reads a duration of Go, or a number of days such as "30d", as nanoseconds. The sum can overflow, as it does in Go.
+priv fn age(text: str) -> Option<i64> {
+    if !text.ends_with("d") { return miniflux_blood.date.duration(text) }
+    if text == "d" { return .Some(0) }
+    .Some(miniflux_blood.text.integer(text[0..text.len() - 1])?.wrapping_mul(86_400_000_000_000))
+}
+
+/// Whether the rules keep an entry out. What blocks an entry counts before what keeps it. As soon as there is a rule that
+/// keeps entries, all others are out.
+pub fn Rules.blocks(r: Rules, entry: miniflux_blood.feed.Entry, now: miniflux_blood.date.Moment) -> bool {
+    if fits_any(r.block, entry, now) { return true }
+    if r.blocklist is .Some(pattern) && is_anywhere(pattern, entry) { return true }
+    if r.keep.len() > 0 { return !fits_any(r.keep, entry, now) }
+    if r.keeplist is .Some(pattern) { return !is_anywhere(pattern, entry) }
+    false
+}
+
+priv fn fits_any(rules: [Rule], entry: miniflux_blood.feed.Entry, now: miniflux_blood.date.Moment) -> bool {
+    for rule in rules { if rule.fits(entry, now) { return true } }
+    false
+}
+
+priv fn Rule.fits(r: Rule, entry: miniflux_blood.feed.Entry, now: miniflux_blood.date.Moment) -> bool {
+    match r {
+        .Date(rule) => fits_date(rule, entry.published_at, now),
+        .Field(field, pattern) => match field {
+            .Title => pattern.is_in(entry.title),
+            .Url => pattern.is_in(entry.url),
+            .CommentsUrl => pattern.is_in(entry.comments_url),
+            .Content => pattern.is_in(entry.content),
+            .Author => pattern.is_in(entry.author),
+            .Tag => is_in_any(pattern, entry.tags),
+        },
+        .Broken => false,
+    }
+}
+
+priv fn is_in_any(pattern: miniflux_blood.pattern.Pattern, texts: [str]) -> bool {
+    for text in texts { if pattern.is_in(text) { return true } }
+    false
+}
+
+/// Whether the pattern is in one of the parts that the two old lists look at. The content is none of them.
+priv fn is_anywhere(pattern: miniflux_blood.pattern.Pattern, entry: miniflux_blood.feed.Entry) -> bool {
+    pattern.is_in(entry.url) || pattern.is_in(entry.title) || pattern.is_in(entry.author) || is_in_any(pattern, entry.tags)
+}
+
+priv fn fits_date(rule: DateRule, date: miniflux_blood.date.Moment, now: miniflux_blood.date.Moment) -> bool {
+    match rule {
+        .Future => now.is_before(date),
+        .Before(day) => date.is_before(day),
+        .After(day) => day.is_before(date),
+        .Between(from, to) => from.is_before(date) && date.is_before(to),
+        .Older(age) => date.is_before(now.after(age.wrapping_neg())),
+    }
+}
