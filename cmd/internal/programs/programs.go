@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -24,6 +25,8 @@ const (
 	MaxMemory = 2 << 30
 	// guardArgument makes a command the guard of another one.
 	guardArgument = "guard-programs"
+	// maxDelay is how long the output of a program can stay open after its end.
+	maxDelay = 5 * time.Second
 	// NoLimit is the limit of a program that somebody else ends, such as a server.
 	NoLimit time.Duration = 0
 	// parentVariable tells the program of src/comparison whom to watch.
@@ -216,6 +219,8 @@ func Start(command *exec.Cmd, limit time.Duration, place func() string) (*Progra
 	}
 	command.Env = append(command.Env, fmt.Sprintf("%s=%d", parentVariable, os.Getpid()))
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// A process that has left the group of the program can keep its output open.
+	command.WaitDelay = maxDelay
 	p := &Program{command: command, place: place}
 	all.Lock()
 	defer all.Unlock()
@@ -241,22 +246,52 @@ func Start(command *exec.Cmd, limit time.Duration, place func() string) (*Progra
 // Wait returns when the program has ended. If this command had to end it, the mistake has ErrTime or ErrMemory, and what the
 // program was working on. A program that fails by itself or that Kill has ended gives an exec.ExitError.
 func (p *Program) Wait() error {
-	err := p.command.Wait()
+	failure := waitForEnd(p.command.Process.Pid)
 	if p.timer != nil {
 		p.timer.Stop()
 	}
+	failure = errors.Join(failure, p.forget())
+	err := p.command.Wait()
+	if failure != nil {
+		return failure
+	}
 	all.Lock()
 	defer all.Unlock()
-	delete(all.running, p.command.Process.Pid)
-	// What the program has started goes with it.
-	syscall.Kill(-p.command.Process.Pid, syscall.SIGKILL)
-	if _, err := fmt.Fprintf(all.guard, "-%d\n", p.command.Process.Pid); err != nil {
-		return err
-	}
 	if p.stopped != nil {
 		return fmt.Errorf("%s: %w", p.place(), p.stopped)
 	}
 	return err
+}
+
+// forget ends what the program has started, and takes it out of those that run. It has ended, but its number belongs to it
+// until somebody asks for its result.
+func (p *Program) forget() error {
+	all.Lock()
+	defer all.Unlock()
+	id := p.command.Process.Pid
+	if all.running[id] != p {
+		return nil
+	}
+	syscall.Kill(-id, syscall.SIGKILL)
+	delete(all.running, id)
+	_, err := fmt.Fprintf(all.guard, "-%d\n", id)
+	return err
+}
+
+// waitForEnd returns when a process that this command has started has ended, and leaves its result for who asks for it.
+func waitForEnd(id int) error {
+	const oneProcess = 1
+	// The system writes what has happened here. That needs less than this on every one.
+	var result [256]byte
+	for {
+		_, _, mistake := syscall.Syscall6(syscall.SYS_WAITID, oneProcess, uintptr(id), uintptr(unsafe.Pointer(&result)), syscall.WEXITED|syscall.WNOWAIT, 0, 0)
+		if mistake == 0 {
+			return nil
+		}
+		if mistake != syscall.EINTR {
+			return fmt.Errorf("waiting for a program: %w", mistake)
+		}
+	}
 }
 
 // Kill ends the program without a reason that its result names.

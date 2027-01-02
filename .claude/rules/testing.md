@@ -17,6 +17,7 @@
 | Test | Checks | Runs | Command |
 | --- | --- | --- | --- |
 | Tests in `src` | single parts, and the samples against stored results of Miniflux | every pull request | `blood test` |
+| Tests in `cmd` | the parts of the comparisons that no comparison shows | every pull request | `go test ./cmd/...` |
 | Damaged input | that broken documents never crash the program | every pull request | `blood test -k damaged --seeds 2000` |
 | Comparison | that both programs give the same for samples, damaged copies, redirects and failing servers | every pull request | see below |
 | Comparison of the rules | that the rules for entries do the same in both programs, and that patterns find what they find in Go | every pull request | see below |

@@ -58,6 +58,7 @@ jobs:
           go-version-file: go.mod
       - run: shellcheck scripts/*.sh
       - run: go vet ./cmd/...
+      - run: go test ./cmd/...
       - run: blood pkg fetch
       - run: blood build -o build/miniflux_blood
       - run: scripts/build-miniflux.sh "${RUNNER_TEMP}/miniflux" build/miniflux
