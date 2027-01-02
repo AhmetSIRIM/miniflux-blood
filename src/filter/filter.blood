@@ -65,11 +65,13 @@ pub fn RuleTexts.blocked(t: RuleTexts, entries: [miniflux_blood.feed.Entry], now
     blocked
 }
 
-/// Marks the entries that fit a pattern, and returns whether the pattern is valid. What is marked already is not looked at.
+/// Marks the entries that fit a pattern, and returns whether the pattern is valid. What is marked already is not looked at, and if
+/// nothing else is left, the pattern is not read and counts as valid.
 fn ReadyPatterns.mark(
     mut r: ReadyPatterns, text: str, mut marks: Vec<bool>, entries: [miniflux_blood.feed.Entry],
     fits: (miniflux_blood.pattern.Pattern, miniflux_blood.feed.Entry) -> bool,
 ) -> bool needs { std.sys.Stdio } {
+    if !marks.contains(false) { return true }
     if !r.known.contains(text) {
         if r.known.len() == MAX_READY { r.known.clear() }
         let pattern: Option<miniflux_blood.pattern.Pattern> = try miniflux_blood.pattern.Pattern.parse(text)

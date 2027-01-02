@@ -70,7 +70,7 @@ test "every entry gets its own answer" {
     }
 }
 
-test "equal patterns are made ready once, and only some are ready at the same time" {
+test "only some patterns are ready at the same time" {
     let patterns = ReadyPatterns {}
     provide { std.sys.Host } {
         for i in 0..MAX_READY * 2 + 10 {
@@ -81,6 +81,15 @@ test "equal patterns are made ready once, and only some are ready at the same ti
             // Also where all had to go, the pattern that every round uses comes back.
             assert patterns.known.len() <= MAX_READY && (i + 2 > MAX_READY || patterns.known.len() == i + 2)
         }
+    }
+}
+
+test "a pattern that no entry needs is not made ready" {
+    let patterns = ReadyPatterns {}
+    provide { std.sys.Host } {
+        let marks: Vec<bool> = [true]
+        assert patterns.mark("Test", mut marks, [test_entry()], is_anywhere) && patterns.known.len() == 0
+        assert patterns.mark("Test", mut [], [], is_anywhere) && patterns.known.len() == 0
     }
 }
 
