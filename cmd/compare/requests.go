@@ -14,29 +14,32 @@ type refusedStart struct {
 }
 
 const (
-	transport   = "the HTTP server of Blood answers it by itself, with other words"
-	oddPath     = "the router of Blood does not give this path to the API"
-	redirected  = "the HTTP server of Blood says how long the answer to GET is"
-	webPages    = "the web pages are not written yet"
-	longValue   = "a long value is cut in the log"
-	serverError = "the reason of an error in the server is only in the log"
-	longTitle   = "the reason of an error in the server is only in the log, which has the start of a long value"
-	oddBytes    = "a str of Blood only holds UTF-8, so the log has another character"
-	oddName     = "the reason of an error in the server is only in the log, which has another character for a byte that is no UTF-8"
-	cutBody     = "the HTTP server of Blood closes the connection when a body ends early"
-	smallBody   = "the pages for settings take at most 1 MiB, so that a wrong key cannot fill the memory with more"
-	smallPieces = "the sizes of the pieces of a body count too, and have 64 KiB more than the limit"
-	ownZone     = "a time zone that the system does not know changes nothing, and Miniflux uses the one of the computer"
-	numberZone  = "the driver of Miniflux takes the time of a database with such a time zone for another one"
-	patternSize = "the size of a pattern that is nearly too large is counted in another way"
-	wideNumber  = "a number that is too large for its column is compared with it, and is not a mistake"
-	unreadBody  = "a body that says that it is longer than what Go skips is refused before the login if no page reads it"
-	partsRead   = "how much Go reads of a body before it answers depends on its buffers and on the pieces"
-	textsRead   = "the text of a mistake has what Go had read by then"
-	checkBody   = "the checks of the database take no body"
-	earlyBody   = "the HTTP server of Blood asks for the body before the login is checked"
-	oldProtocol = "the HTTP server of Blood always answers with HTTP/1.1, and says that it closes the connection"
-	tooLong     = "a body that says that it is too long is refused before it is read, and before the login"
+	transport    = "the HTTP server of Blood answers it by itself, with other words"
+	oddPath      = "the router of Blood does not give this path to the API"
+	redirected   = "the HTTP server of Blood says how long the answer to GET is"
+	webPages     = "the web pages are not written yet"
+	longValue    = "a long value is cut in the log"
+	serverError  = "the reason of an error in the server is only in the log"
+	longTitle    = "the reason of an error in the server is only in the log, which has the start of a long value"
+	oddBytes     = "a str of Blood only holds UTF-8, so the log has another character"
+	oddName      = "the reason of an error in the server is only in the log, which has another character for a byte that is no UTF-8"
+	cutBody      = "the HTTP server of Blood closes the connection when a body ends early"
+	smallBody    = "the pages for settings take at most 1 MiB, so that a wrong key cannot fill the memory with more"
+	smallPieces  = "the sizes of the pieces of a body count too, and have 64 KiB more than the limit"
+	ownZone      = "a time zone that the system does not know changes nothing, and Miniflux uses the one of the computer"
+	ruleZone     = "the variable TZ has a rule, which Go does not know"
+	numberZone   = "the driver of Miniflux takes the time of a database with such a time zone for another one"
+	patternSize  = "the size of a pattern that is nearly too large is counted in another way"
+	wideNumber   = "a number that is too large for its column is compared with it, and is not a mistake"
+	unreadBody   = "a body that says that it is longer than what Go skips is refused before the login if no page reads it"
+	partsRead    = "how much Go reads of a body before it answers depends on its buffers and on the pieces"
+	textsRead    = "the text of a mistake has what Go had read by then"
+	checkBody    = "the checks of the database take no body"
+	earlyBody    = "the HTTP server of Blood asks for the body before the login is checked"
+	oldProtocol  = "the HTTP server of Blood always answers with HTTP/1.1, and says that it closes the connection"
+	unreadable   = "the client of PostgreSQL does not say which column has a value that it cannot read"
+	patternWords = "a pattern with a mistake is shown, but not what kind of mistake it is"
+	tooLong      = "a body that says that it is too long is refused before it is read, and before the login"
 )
 
 // limits says what may differ for these reasons. For the others, that is everything.
@@ -44,11 +47,24 @@ var limits = map[string]limit{
 	serverError: {parts: []string{"body"}},
 	redirected:  {parts: []string{"Content-Length"}},
 	numberZone:  {parts: []string{"body"}},
-	ownZone:     {parts: []string{"body"}},
-	checkBody:   {ours: map[string]string{"status": "413", "body": "Content Too Large\n", "X-Content-Type-Options": "[nosniff]"}},
-	partsRead:   {parts: []string{"Connection"}},
+	ruleZone: {parts: []string{"body"}, line: func(expected, actual string) bool {
+		before, _, hasTime := strings.Cut(expected, "before=")
+		return hasTime && strings.HasPrefix(actual, before+"before=")
+	}},
+	ownZone:   {parts: []string{"body"}},
+	checkBody: {ours: map[string]string{"status": "413", "body": "Content Too Large\n", "X-Content-Type-Options": "[nosniff]"}},
+	partsRead: {parts: []string{"Connection"}},
 	textsRead: {parts: []string{"body"}, line: func(expected, actual string) bool {
 		return strings.HasPrefix(expected, `level=WARN msg="Bad Request" error="invalid escape sequence `) && strings.HasPrefix(actual, `level=WARN msg="Bad Request" error="invalid escape sequence `)
+	}},
+	unreadable: {parts: []string{"body"}, line: func(expected, actual string) bool {
+		before, _, isScan := strings.Cut(expected, "sql: Scan error on column")
+		return isScan && strings.HasPrefix(actual, before+"sql: a column has a value that does not fit")
+	}},
+	patternWords: {parts: []string{"body"}, line: func(expected, actual string) bool {
+		const mark = "error parsing regexp: "
+		before, _, _ := strings.Cut(expected, mark)
+		return strings.HasPrefix(actual, before+mark+"invalid pattern: ")
 	}},
 	earlyBody:   {parts: []string{"Continue"}},
 	oldProtocol: {parts: []string{"Connection", "Protocol"}},
@@ -352,6 +368,16 @@ func settings() []setting {
 		{name: "categories", variables: []string{"HTTP_SERVER_MAX_BODY_SIZE=1", "LOG_LEVEL=debug", "TZ=Asia/Kathmandu"}, prepared: preparedCategories, exchanges: slices.Concat(changesOfCategories(),
 			damaged("POST", "/v1/categories", ownerKey, []string{`{"title":"a","hide_globally":true,"other":[1,{"a":null}]}`, `{"TITLE":"\u00e9\ud83d\udc4b","hide_globally":null}`}, 150),
 			damaged("PUT", "/v1/categories/2003", ownerKey, []string{`{"title":"Blogs","hide_globally":false}`, `{"title":"\u00e9\ud83d\udc4b","hide_globally":true,"other":-1.5e3}`}, 150))},
+		{name: "feeds", variables: []string{"HTTP_SERVER_MAX_BODY_SIZE=1", "LOG_LEVEL=debug", "TZ=Asia/Kathmandu"}, prepared: preparedFeeds, exchanges: slices.Concat(changesOfFeeds(),
+			damaged("PUT", "/v1/feeds/8003", readerKey, []string{
+				`{"title":"a","category_id":7001,"crawler":true,"other":[1,{"a":null}]}`,
+				`{"scraper_rules":"a[b='c' i]:not(.d, #e) > *:nth-child(2n+1)","rewrite_rules":"remove(\"a\"), nl2br /* x */ 'c' 0x1p-2","proxy_url":"socks5://a:b@c.example:1"}`,
+			}, 300))},
+		{name: "a rule as the time zone of the computer", variables: []string{"TZ=UTC-3", "LOG_LEVEL=debug"}, exchanges: []exchange{
+			{name: "feed marked as read", request: bare("PUT", "/v1/feeds/8031/mark-all-as-read", travellerKey), differs: ruleZone},
+			{name: "feed of a user in an unknown zone", request: get("/v1/feeds/8031", travellerKey), differs: ruleZone},
+			{name: "feed of a user in a known one", request: get("/v1/feeds/8021", neighbourKey)},
+		}},
 		// A limit of 15 MiB, which our program lowers.
 		{name: "long settings", prepared: []string{
 			"UPDATE users SET last_login_at = '2024-07-01 21:30:00+00' WHERE id = 4",

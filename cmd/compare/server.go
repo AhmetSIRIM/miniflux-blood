@@ -39,6 +39,8 @@ type exchange struct {
 	ends bool
 	// differs says why the programs do not agree. They must not agree then, so that docs/differences.md stays right.
 	differs string
+	// hasTies says that the answer is a list with feeds that can be in any order among each other.
+	hasTies bool
 }
 
 // setting is an environment for both servers, and what they are asked in it.
@@ -535,6 +537,9 @@ func compareAnswers(sides []*side, exchange exchange) ([]string, error) {
 			note(name, expected.header[name], actual.header[name])
 		}
 	}
+	if exchange.hasTies {
+		expected.body, actual.body = withoutTies(expected.body), withoutTies(actual.body)
+	}
 	if expected.body != actual.body {
 		note("body", expected.body, actual.body)
 	}
@@ -828,6 +833,20 @@ func compareWithBrokenDatabase(admin *sql.DB, sides []*side, count func(name, di
 		{name: "category marked as read", request: bare("PUT", "/v1/categories/1/mark-all-as-read", byKey), differs: serverError},
 		{name: "category removed", request: bare("DELETE", "/v1/categories/1", byKey), differs: serverError},
 	}
+	if err := each(query(`INSERT INTO feeds (id, user_id, category_id, title, feed_url, site_url, checked_at, next_check_at) VALUES (1, 1, 1, 'feed', 'https://example.org/', 'https://example.org/', '2025-01-02', '2025-01-02')`)); err != nil {
+		return err
+	}
+	feeds := []exchange{
+		{name: "feeds", request: get("/v1/feeds", byKey), differs: serverError},
+		{name: "feed", request: get("/v1/feeds/1", byKey), differs: serverError},
+		{name: "feeds of a category", request: get("/v1/categories/1/feeds", byKey), differs: serverError},
+		{name: "change of a feed", request: send("PUT", "/v1/feeds/1", `{"feed_url":"https://user:secret@example.org/","password":"secret"}`, byKey), differs: serverError},
+		{name: "counters", request: get("/v1/feeds/counters", byKey), differs: serverError},
+		{name: "feed marked as read", request: bare("PUT", "/v1/feeds/1/mark-all-as-read", byKey), differs: serverError},
+		{name: "feed removed", request: bare("DELETE", "/v1/feeds/1", byKey), differs: serverError},
+		{name: "icon of a feed", request: get("/v1/feeds/1/icon", byKey), differs: serverError},
+		{name: "icon", request: get("/v1/icons/1", byKey), differs: serverError},
+	}
 	// Each of these makes the requests fail, and at another place.
 	for _, part := range []struct {
 		name, away, back string
@@ -839,6 +858,16 @@ func compareWithBrokenDatabase(admin *sql.DB, sides []*side, count func(name, di
 		{"without changes of entries", "ALTER TABLE entries RENAME COLUMN changed_at TO edited_at", "ALTER TABLE entries RENAME COLUMN edited_at TO changed_at", all[4:5]},
 		{"with categories that stay", `CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'it stays'; END$$;
 			CREATE TRIGGER keep BEFORE INSERT OR UPDATE OR DELETE ON categories FOR EACH ROW EXECUTE FUNCTION keep()`, "DROP FUNCTION keep() CASCADE", []exchange{all[2], all[3], all[5]}},
+		{"without feeds", "ALTER TABLE feeds RENAME TO sources", "ALTER TABLE sources RENAME TO feeds", slices.Concat(feeds[:4], feeds[5:])},
+		{"without the last column of feeds", "ALTER TABLE feeds RENAME COLUMN gotify_token TO token", "ALTER TABLE feeds RENAME COLUMN token TO gotify_token", feeds[:4]},
+		{"without the order of feeds", "ALTER TABLE feeds RENAME COLUMN parsing_error_count TO mistakes", "ALTER TABLE feeds RENAME COLUMN mistakes TO parsing_error_count", feeds[:4]},
+		{"without entries", "ALTER TABLE entries RENAME TO articles", "ALTER TABLE articles RENAME TO entries", []exchange{feeds[2], feeds[4], feeds[5]}},
+		{"without the content of icons", "ALTER TABLE icons RENAME COLUMN content TO data", "ALTER TABLE icons RENAME COLUMN data TO content", feeds[7:]},
+		{"without the categories for feeds", "ALTER TABLE categories RENAME TO groups", "ALTER TABLE groups RENAME TO categories", []exchange{
+			{name: "feeds", request: get("/v1/feeds", byKey), differs: serverError},
+		}},
+		{"with feeds that stay", `CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'it stays'; END$$;
+			CREATE TRIGGER keep BEFORE INSERT OR UPDATE OR DELETE ON feeds FOR EACH ROW EXECUTE FUNCTION keep()`, "DROP FUNCTION keep() CASCADE", []exchange{feeds[3], feeds[6]}},
 	} {
 		if err := each(query(part.away)); err != nil {
 			return err
@@ -849,6 +878,10 @@ func compareWithBrokenDatabase(admin *sql.DB, sides []*side, count func(name, di
 		if err := each(query(part.back)); err != nil {
 			return err
 		}
+	}
+
+	if err := each(query("DELETE FROM feeds")); err != nil {
+		return err
 	}
 
 	allow := func(answer string) func(*side) error {
