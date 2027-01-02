@@ -15,8 +15,8 @@ blood build -o build/miniflux_blood
 build/miniflux_blood https://example.org/feed.xml
 ```
 
-It writes the feed as JSON. The last entry comes first, because Miniflux stores them in that order. Like Miniflux, it refuses addresses in private networks unless
-`FETCHER_ALLOW_PRIVATE_NETWORKS=1` is set.
+It writes the feed as JSON. The last entry comes first, because Miniflux stores them in that order. Like Miniflux, it
+refuses addresses in private networks unless `FETCHER_ALLOW_PRIVATE_NETWORKS=1` is set.
 
 `-migrate` brings a PostgreSQL database to the version of Miniflux 2.3.7. Each of the two programs can go on with a
 database of the other one.
