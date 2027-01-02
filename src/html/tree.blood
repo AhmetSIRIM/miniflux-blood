@@ -181,7 +181,7 @@ priv fn Builder.read_all(mut b: Builder, mut room: Room) fails { Unreadable } {
         let added = b.tree.nodes.len() - count
         if added > room.nodes_left {
             room.nodes_left = 0
-            fail Unreadable { reason: "the trees of the feed have more than $MAX_NODES_OF_FEED nodes" }
+            fail Unreadable { reason: "the trees of the feed have too many nodes" }
         }
         room.nodes_left -= added
         if b.tree.nodes.len() - own > MAX_NODES_OF_ENTRY {

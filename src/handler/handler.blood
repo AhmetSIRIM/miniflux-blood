@@ -36,7 +36,7 @@ pub fn create_feed(user: miniflux_blood.storage.User, feed_url: str, settings: m
     }
     let is_known = free.with_permit(1) { miniflux_blood.storage.has_feed_url(user.id, document.address) }
     if is_known { fail Error.Refused { reason: "fetcher: duplicated feed" } }
-    let worked = turns.with_turn(user.id) { try cleaned(document, processing_of(user, settings, videos)) }
+    let worked = turns.with_turn(user.id) { try cleaned(document, user.id, processing_of(user, settings, videos)) }
     let feed = match move worked { .Some(.Ok(feed)) => feed, .Some(.Err(failure)) => fail failure, .None => fail Error.Busy }
     let cache = miniflux_blood.storage.CacheHeaders { etag: document.etag.clone(), last_modified: document.last_modified.clone() }
     let stored = free.with_permit(1) { try miniflux_blood.storage.create_feed(user.id, feed, settings, cache) }
@@ -47,11 +47,11 @@ pub fn create_feed(user: miniflux_blood.storage.User, feed_url: str, settings: m
 }
 
 /// Reads the feed in the document and changes its entries for the user.
-priv fn cleaned(document: miniflux_blood.fetch.Document, settings: miniflux_blood.processor.Settings) -> miniflux_blood.feed.Feed needs { std.Log, std.sys.Clock, std.sys.Fs } fails { Error } {
+priv fn cleaned(document: miniflux_blood.fetch.Document, user_id: i64, settings: miniflux_blood.processor.Settings) -> miniflux_blood.feed.Feed needs { std.Log, std.sys.Clock, std.sys.Fs } fails { Error } {
     let feed = parsed(document)?
     // What the feed says about its own address does not count.
     feed.feed_url = document.address.clone()
-    provide { WarningsToLog } { miniflux_blood.processor.process(mut feed, settings) }
+    provide { WarningsToLog(user_id, miniflux_blood.url.redacted(document.address)) } { miniflux_blood.processor.process(mut feed, settings) }
     feed
 }
 
@@ -106,10 +106,12 @@ priv fn parsed(document: miniflux_blood.fetch.Document) -> miniflux_blood.feed.F
 
 /// Brings the warnings of the parts that write them to the standard error into the log of the server, which can be elsewhere
 /// and never waits for its reader.
-priv layer WarningsToLog: std.sys.Stdio needs { std.Log } {
+priv layer WarningsToLog(user_id: i64, feed_url: str): std.sys.Stdio needs { std.Log } {
     fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
     fn write_out(_bytes: [u8]) fails { std.sys.IoError } {}
-    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.Log.warn(miniflux_blood.text.from_bytes(bytes)) }
-    fn eprintln(line: str) { std.Log.warn(line) }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { warn_about(user_id, feed_url, miniflux_blood.text.from_bytes(bytes)) }
+    fn eprintln(line: str) { warn_about(user_id, feed_url, line) }
     fn is_tty(_fd: i32) -> bool { false }
 }
+
+priv fn warn_about(user_id: i64, feed_url: str, line: str) needs { std.Log } { std.Log.warn(line, [.Int("user_id", user_id), .Str("feed_url", feed_url)]) }

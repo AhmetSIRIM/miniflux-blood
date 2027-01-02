@@ -33,6 +33,13 @@ test "the players of videos have the addresses of Miniflux unless others are set
     }
 }
 
+test "a mistake in the address of a player is found after the one in BASE_URL and before the checks at the end" {
+    let player = ("YOUTUBE_EMBED_URL_OVERRIDE", "https://videos.example/%zz")
+    assert read_all([("INVIDIOUS_INSTANCE", "a.example"), ("YOUTUBE_EMBED_URL_OVERRIDE", "https://b.example/")])?.videos.invidious_host == "a.example"
+    assert (try read_all([("DISABLE_LOCAL_AUTH", "1"), player.clone()])) is .Err(failure) && failure.message.starts_with("invalid YOUTUBE_EMBED_URL_OVERRIDE")
+    assert (try read_all([player.clone(), ("BASE_URL", "example.org/x")])) is .Err(failure) && !failure.message.contains("YOUTUBE")
+}
+
 test "the path of BASE_URL has no slash at the end" {
     for (address, expected) in [("https://example.com", ""), ("https://example.com/", ""), ("https://example.com/app", "/app"), ("https://example.com/app/", "/app"), ("HTTP://example.com/a/b", "/a/b"), ("https://example.com/%C3%A9", "/\u{e9}"), ("https://example.com/\u{e9}|%61", "/\u{e9}|a")] {
         assert read_all([("BASE_URL", address.clone())])?.base_path == expected
