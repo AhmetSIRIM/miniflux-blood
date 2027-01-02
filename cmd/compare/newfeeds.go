@@ -59,6 +59,7 @@ func (f *feedServer) other(path string) string {
 
 const (
 	mebibyte     = 1 << 20
+	largestFeed  = 2 * mebibyte
 	feedPassword = "a b:c"
 	feedCookie   = "session=1; other=\"2\""
 )
@@ -247,7 +248,7 @@ func (f *feedServer) addPages(mux *http.ServeMux) {
 			}
 		}
 	})
-	for _, size := range []int{mebibyte, mebibyte + 1} {
+	for _, size := range []int{largestFeed, largestFeed + 1} {
 		content := append([]byte(shortFeed), bytes.Repeat([]byte(" "), size-len(shortFeed))...)
 		page(fmt.Sprintf("plain/%d", size), func(w http.ResponseWriter, _ *http.Request) { w.Write(content) })
 		packed := compressed(content)
@@ -283,7 +284,7 @@ const adderKey, chooserKey, lonerKey = "X-Auth-Token: key of the adder", "X-Auth
 func (f *feedServer) settings() []setting {
 	environment := func(more ...string) []string {
 		return append([]string{
-			"LOG_LEVEL=debug", "FETCHER_ALLOW_PRIVATE_NETWORKS=1", "FETCHER_ALLOW_PRIVATE_FEED_PROXY=1", "HTTP_CLIENT_TIMEOUT=2", "HTTP_CLIENT_MAX_BODY_SIZE=1",
+			"LOG_LEVEL=debug", "FETCHER_ALLOW_PRIVATE_NETWORKS=1", "FETCHER_ALLOW_PRIVATE_FEED_PROXY=1", "HTTP_CLIENT_TIMEOUT=2", "HTTP_CLIENT_MAX_BODY_SIZE=2",
 			"HTTP_PROXY=" + f.plain.URL, "HTTPS_PROXY=" + f.plain.URL,
 		}, more...)
 	}
@@ -444,7 +445,7 @@ func (f *feedServer) newFeeds() []exchange {
 	for _, text := range []string{"no feed", "<html><body>no feed</body></html>", "  ", "<rss>", "<feed>", "{", "{}", "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"T\",\"items\":[]}", "<rss><channel></channel></rss>", "<feed version=\"0.3\"><title>T</title></feed>", "<feed version=\"0.3\"><title>T</feed>", "<?xml version=\"1.0\" encoding=\"nothing\"?><rss></rss>"} {
 		out = append(out, exchange{name: fmt.Sprintf("the text %q", text), request: send("POST", "/v1/feeds", with("/new/text/"+url.PathEscape(text), ""), adderKey), allows: brokenFeed})
 	}
-	for _, path := range []string{"/gzip", "/gzip-name", "/gzip-list", "/brotli", fmt.Sprintf("/new/plain/%d", mebibyte), fmt.Sprintf("/new/plain/%d", mebibyte+1), fmt.Sprintf("/new/gzip/%d", mebibyte), fmt.Sprintf("/new/gzip/%d", mebibyte+1), "/gzip-bomb", "/new/flood"} {
+	for _, path := range []string{"/gzip", "/gzip-name", "/gzip-list", "/brotli", fmt.Sprintf("/new/plain/%d", largestFeed), fmt.Sprintf("/new/plain/%d", largestFeed+1), fmt.Sprintf("/new/gzip/%d", largestFeed), fmt.Sprintf("/new/gzip/%d", largestFeed+1), "/gzip-bomb", "/new/flood"} {
 		add(path, with(path, ""))
 	}
 	for _, path := range []string{"/gzip-broken", "/brotli-broken", "/gzip-tail", "/brotli-tail", "/plain-as-gzip", "/cut-off"} {
