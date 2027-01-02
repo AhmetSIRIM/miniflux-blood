@@ -257,6 +257,67 @@ test "an address of the feed counts for each entry that has it in its own" {
     }
 }
 
+/// Addresses of a site with this text in them.
+priv fn sites_with(text: str) -> Vec<(str, str)> {
+    [
+        ("a folder", "https://x.example/$text/b"), ("dots", "https://x.example/a/.././$text/./b/../c"), ("a file", "https://x.example/$text"), ("no path", "https://$text@x.example"),
+        ("a query", "https://x.example/b?$text"), ("a fragment", "https://x.example/b#$text"), ("escapes", "https://x.example/${"|".repeat(text.len())}/$text"), ("a mistake", "https://x.example/%zz$text/b"), ("nothing", ""),
+    ]
+}
+
+/// Documents with one entry, which has the link in any place that it can have.
+priv fn documents_about(site: str, link: str) -> Vec<(str, str)> {
+    let (rdf, media, atom) = ("http://www.w3.org/1999/02/22-rdf-syntax-ns#", "http://search.yahoo.com/mrss/", "http://www.w3.org/2005/Atom")
+    let out: Vec<(str, str)> = []
+    for title in ["", "a"] {
+        for item in [
+            "<link>$link</link>", "<guid>c</guid><enclosure url=\"$link\"/>", "<guid isPermaLink=\"false\">c</guid><enclosure url=\"$link\"/>", "<m:thumbnail url=\"$link\"/>", "<m:content url=\"$link\"/>",
+            "<m:thumbnail url=\"$link\"/><enclosure url=\"https://y.example/\"/>", "<link>$link</link><m:thumbnail url=\"$link\"/><m:peerLink href=\"/b\"/><enclosure url=\"?c\"/>",
+        ] { out.push(("RSS", "<rss xmlns:m=\"$media\"><channel><link>$site</link><item><title>$title</title>$item</item></channel></rss>")) }
+        out.push(("RDF", "<r:RDF xmlns:r=\"$rdf\"><channel><link>$site</link></channel><item xmlns=\"http://purl.org/rss/1.0/\"><title>$title</title><link>$link</link></item></r:RDF>"))
+        for entry in ["<link href=\"$link\"/>", "<id>https://y.example/a</id><link href=\"$link\"/>", "<id>$link</id>", "<m:thumbnail url=\"$link\"/><m:thumbnail url=\"$link\"/>", "<link rel=\"enclosure\" href=\"$link\"/><m:thumbnail url=\"/b\"/>"] {
+            out.push(("Atom 1.0", "<feed xmlns=\"$atom\" xmlns:m=\"$media\"><link href=\"$site\"/><entry><title>$title</title>$entry</entry></feed>"))
+        }
+        out.push(("Atom 0.3", "<feed version=\"0.3\" xmlns=\"http://purl.org/atom/ns#\"><link href=\"$site\"/><entry><title>$title</title><link href=\"$link\"/></entry></feed>"))
+        for item in ["\"url\":\"$link\"", "\"url\":\"1:2\",\"external_url\":\"$link\"", "\"url\":\"$link\",\"external_url\":\"/a\"", "\"attachments\":[{\"url\":\"$link\"}]"] {
+            out.push(("JSON", "{\"home_page_url\":\"$site\",\"items\":[{\"title\":\"$title\",$item}]}"))
+        }
+    }
+    out
+}
+
+/// How many bytes the addresses of the entries have, and how many of them count.
+priv fn address_bytes(document: str, setting: miniflux_blood.feed.Setting) -> (i64, i64) fails { miniflux_blood.feed.TooRepetitive, miniflux_blood.feed.Unreadable, miniflux_blood.json.Error, miniflux_blood.xml.Error, UnknownFormat } {
+    let source = read(std.bytes.of_str(document), setting)?
+    let counted = source.taken_bytes().to_i64()
+    let bytes: u64 = 0
+    for entry in source.take_part(setting, std.u64.MAX)? {
+        bytes += entry.url.len() + entry.title.len()
+        for file in entry.enclosures { bytes += file.url.len() }
+    }
+    (bytes.to_i64(), counted)
+}
+
+test "what counts is what the addresses of the entries have from the one of the site" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let (short, long) = (sites_with("x/"), sites_with("x/".repeat(20_000)))
+        let differences: Vec<str> = []
+        for at in 0..short.len() {
+            for link in ["", "?a", "#", "#a", "/a", "../a", "a/../b", "./", "//host/a", "https://y.example/a", "mailto:a", "%zz", "1:2"] {
+                let (small, large) = (documents_about(short[at].1, link), documents_about(long[at].1, link))
+                for number in 0..small.len() {
+                    let ((before, _), (after, counted)) = (address_bytes(small[number].1, setting)?, address_bytes(large[number].1, setting)?)
+                    // The first bytes of each address are free, and a link that leads out of a folder has a little less of it.
+                    let difference = after - before - counted
+                    if difference < -100 || difference > 1100 { differences.push("${small[number].1.replace("\n", "")}: ${after - before}, and $counted count") }
+                }
+            }
+        }
+        assert std.text.join(differences, "\n") == ""
+    }
+}
+
 priv fn dotted(link: str, count: u64) -> str {
     "<rss><channel><link>https://x.example/${"./".repeat(100 * count)}</link>${"<item><link>$link</link></item>".repeat(count)}</channel></rss>"
 }

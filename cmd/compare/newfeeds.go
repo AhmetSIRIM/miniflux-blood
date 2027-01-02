@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log"
 	"math/rand/v2"
 	"net"
@@ -191,6 +192,10 @@ func (f *feedServer) addPages(mux *http.ServeMux) {
 	repeated := []byte(`<feed xmlns="http://www.w3.org/2005/Atom"><title>repeated</title><author><name>` + strings.Repeat("x", 900_000) + "</name></author>" + strings.Repeat("<entry/>", 200) + "</feed>")
 	page("repeated", func(w http.ResponseWriter, _ *http.Request) { w.Write(repeated) })
 	page("independent/{format}", func(w http.ResponseWriter, r *http.Request) { w.Write(independentFeed(r.PathValue("format"))) })
+	page("links/{format}/{site}", func(w http.ResponseWriter, r *http.Request) {
+		at, _ := strconv.Atoi(r.PathValue("site"))
+		io.WriteString(w, feedWithLinks(r.PathValue("format"), linkedSites[at]))
+	})
 	page("parts/{format}", func(w http.ResponseWriter, r *http.Request) { w.Write(feedInParts(r.PathValue("format"), "title")) })
 	page("signed-in", func(w http.ResponseWriter, r *http.Request) {
 		if name, password, _ := r.BasicAuth(); name != "ada" || password != feedPassword {
@@ -400,6 +405,11 @@ func (f *feedServer) newFeeds() []exchange {
 	for _, rules := range []string{"", "nl2br", `remove("b"), add_dynamic_image`, `replace("first"|"<script>x</script>1st")|`, "add_youtube_video_using_invidious_player", "add_youtube_video", "no_such_rule, nl2br", `remove("b"`} {
 		add("rules for content: "+rules, with("/new/text/"+url.PathEscape(contentFeed)+"?"+url.QueryEscape(rules), `,"rewrite_rules":`+inJSON(rules)))
 	}
+	for _, format := range formats {
+		for at, site := range linkedSites {
+			add(format+" with links to "+site, with(fmt.Sprintf("/new/links/%s/%d", url.PathEscape(format), at), ""))
+		}
+	}
 	add("rules for entries", with("/new/full?rules", `,"blocklist_rules":"(?i)year","urlrewrite_rules":"rewrite(\"^(.*)/other$\"|\"$1/rewritten\")","block_filter_entry_rules":"EntryTag=^ads$","keep_filter_entry_rules":""`))
 	add("rules that keep entries", with("/new/full?keep", `,"keeplist_rules":"With","keep_filter_entry_rules":"EntryTitle=^With\nEntryURL=untitled"`))
 	add("a rule that keeps nothing", with("/new/full?nothing", `,"keep_filter_entry_rules":"EntryTitle=^Nobody$"`))
@@ -470,6 +480,44 @@ func independentFeed(format string) []byte {
 		end, count = "</feed>", 140
 	}
 	return repeatedFeed(start, entry, end, count)
+}
+
+var linkedSites = []string{"https://site.example/a/.././b//./c/../d", "https://ada@site.example/é|/b|?c|d#e|f", "https://site.example/%zz/a", "https://site.example", "mailto:ada@site.example"}
+
+// feedWithLinks is a feed about the site, whose entries have every form of a link in every place for one.
+func feedWithLinks(format, site string) string {
+	var entries []string
+	for at, link := range []string{"", "?a=1", "#", "#a", "/a", "a", "../../a", "../", ".", "a/./b//../c", "//other.example/a/../b", "https://other.example/a/../b|", "mailto:a@b.example", "%zz", "1:2", "é|"} {
+		link, title := html.EscapeString(link), ""
+		if at%2 == 0 {
+			title = "a title"
+		}
+		switch format {
+		case "RSS":
+			entries = append(entries, "<item><title>"+title+"</title><link>"+link+"</link></item>", `<item><title>`+title+`</title><enclosure url="`+link+`"/><m:content url="/b"/></item>`,
+				`<item><title>`+title+`</title><m:thumbnail url="`+link+`"/><enclosure url="`+link+`"/></item>`)
+		case "RDF":
+			entries = append(entries, `<item xmlns="http://purl.org/rss/1.0/"><title>`+title+`</title><link>`+link+`</link></item>`)
+		case "Atom 1.0":
+			entries = append(entries, `<entry><title>`+title+`</title><link href="`+link+`"/></entry>`, `<entry><id>https://other.example/`+link+`</id><m:thumbnail url="`+link+`"/><m:thumbnail url="`+link+`"/><link rel="enclosure" href="`+link+`"/></entry>`)
+		case "Atom 0.3":
+			entries = append(entries, `<entry><title>`+title+`</title><link href="`+link+`"/></entry>`)
+		case "JSON":
+			entries = append(entries, `{"title":"`+title+`","url":"`+link+`","external_url":"b"}`, `{"id":"`+strconv.Itoa(at)+`","external_url":"`+link+`","attachments":[{"url":"`+link+`","mime_type":"a/b"}]}`)
+		}
+	}
+	site, all := html.EscapeString(site), strings.Join(entries, "")
+	switch format {
+	case "RSS":
+		return `<rss xmlns:m="http://search.yahoo.com/mrss/"><channel><title>links</title><link>` + site + "</link>" + all + "</channel></rss>"
+	case "RDF":
+		return `<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><channel><title>links</title><link>` + site + "</link></channel>" + all + "</r:RDF>"
+	case "Atom 1.0":
+		return `<feed xmlns="http://www.w3.org/2005/Atom" xmlns:m="http://search.yahoo.com/mrss/"><title>links</title><link href="` + site + `"/>` + all + "</feed>"
+	case "Atom 0.3":
+		return `<feed version="0.3" xmlns="http://purl.org/atom/ns#"><title>links</title><link href="` + site + `"/>` + all + "</feed>"
+	}
+	return `{"title":"links","home_page_url":"` + site + `","items":[` + strings.Join(entries, ",") + "]}"
 }
 
 // repeatedFeed is a feed that has the entry with each number below count.

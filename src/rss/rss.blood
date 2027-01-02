@@ -29,7 +29,7 @@ pub struct Source {
 
 impl miniflux_blood.feed.Supply for Source {
     fn feed(x: Self) -> miniflux_blood.feed.Feed { x.feed.clone() }
-    fn taken_bytes(x: Self) -> u64 { x.taken.bytes(x.author.len(), miniflux_blood.feed.bytes_of(x.tags), x.feed) }
+    fn taken_bytes(x: Self) -> u64 { x.taken.bytes(x.author.len(), miniflux_blood.feed.bytes_of(x.tags), x.feed, x.site) }
     fn is_done(x: Self) -> bool { x.pile.len() == 0 }
     fn next(mut x: Self, setting: miniflux_blood.feed.Setting) -> Option<miniflux_blood.feed.Entry> fails { miniflux_blood.feed.Unreadable } {
         let draft: Option<Draft> = x.pile.pop()?
@@ -158,29 +158,32 @@ priv fn Draft.count(draft: Draft, mut taken: miniflux_blood.feed.Taken) {
     if draft.author == "" { taken.authors += 1 }
     if draft.tags.len() == 0 { taken.tags += 1 }
     if draft.language == "" { taken.languages += 1 }
-    let has_address = draft.url != ""
-    // Without any text the address is also the title.
-    let times: u64 = if draft.title == "" && miniflux_blood.html.truncate(draft.content, 100).len() == 0 { 2 } else { 1 }
-    // A malformed address stays as it is.
-    if has_address { let _ = taken.add(draft.url, times) }
-    for files in [draft.thumbnails.view_of(), draft.enclosures.view_of(), draft.files.view_of()] {
-        for file in files {
-            let address = miniflux_blood.text.trim(file.address)
-            if address == "" { continue }
-            has_address = taken.add(address, if has_address { 1 } else { 1 + times }) || has_address
-        }
-    }
-    if !has_address { taken.sites += times }
+    taken.add(draft.own_title().len() > 0, |is_site_readable| draft.addresses(is_site_readable))
+}
+
+/// The title, or else the start of the content. These are bytes, because the hash covers a character that was cut in two as it is.
+priv fn Draft.own_title(draft: Draft) -> Vec<u8> { if draft.title == "" { miniflux_blood.html.truncate(draft.content, 100) } else { std.bytes.of_str(draft.title) } }
+
+/// An item without an address has that of its first file, or that of the site.
+priv fn Draft.addresses(draft: Draft, is_site_readable: bool) -> miniflux_blood.feed.Addresses<miniflux_blood.media.File> {
+    let thumbnails = miniflux_blood.media.with_addresses(draft.thumbnails, is_site_readable)
+    // Unlike those of the other elements, a malformed address stays here.
+    let files = [(file.clone(), miniflux_blood.url.Address.or_link(file.address, is_site_readable)) for file in draft.enclosures]
+    files.append_move(miniflux_blood.media.with_addresses(draft.files, is_site_readable))
+    let page: miniflux_blood.url.Address = if draft.url != "" {
+        miniflux_blood.url.Address.or_link(draft.url, is_site_readable)
+    } else if thumbnails.len() > 0 { thumbnails[0].1.clone() } else if files.len() > 0 { files[0].1.clone() } else { .Site }
+    miniflux_blood.feed.Addresses { page, thumbnails, files }
 }
 
 priv fn Draft.entry(draft: Draft, feed: miniflux_blood.feed.Feed, site: miniflux_blood.url.Base, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
     let content = draft.content.clone()
-    let enclosures = draft.all_files(site)
-    let url = if draft.url != "" { site.resolved(draft.url, draft.url) } else { "" }
-    if url == "" { url = if enclosures.len() > 0 { enclosures[0].url.clone() } else { feed.site_url.clone() } }
-    // Bytes, because the hash covers a character that was cut in two as it is.
-    let title = std.bytes.of_str(draft.title)
-    if title.len() == 0 { title = miniflux_blood.html.truncate(content, 100) }
+    let addresses = draft.addresses(site.is_readable())
+    let url = site.text_of(addresses.page)
+    let files = miniflux_blood.media.Files.new()
+    files.add_all(addresses.thumbnails, site)
+    files.add_all(addresses.files, site)
+    let title = draft.own_title()
     if title.len() == 0 { title = std.bytes.of_str(url) }
     let hashed = if draft.guid != "" {
         std.bytes.of_str(if draft.repeats_guid is .Some(_) { "${draft.guid}|$url" } else { draft.guid.clone() })
@@ -194,7 +197,7 @@ priv fn Draft.entry(draft: Draft, feed: miniflux_blood.feed.Feed, site: miniflux
         author: draft.author.clone(),
         reading_time: minutes(draft.duration),
         tags: draft.tags.clone(),
-        title: miniflux_blood.text.from_bytes(title), url, content, enclosures,
+        title: miniflux_blood.text.from_bytes(title), url, content, enclosures: files.all.clone(),
     }
 }
 
@@ -231,19 +234,6 @@ priv fn Item.own_files(item: Item) -> Vec<miniflux_blood.media.File> {
         if address != "" { out.push(miniflux_blood.media.File { address, mime_type: file.mime_type.clone(), size: file.size.clone() }) }
     }
     miniflux_blood.media.distinct(out)
-}
-
-/// The files of the item, each address once.
-priv fn Draft.all_files(draft: Draft, site: miniflux_blood.url.Base) -> Vec<miniflux_blood.feed.Enclosure> {
-    let out = miniflux_blood.media.Files.new()
-    out.add_all(draft.thumbnails, site)
-    for file in draft.enclosures {
-        // Unlike those of the other elements, a malformed address stays here.
-        let url = site.resolved(file.address, file.address)
-        if !out.has(url) { out.add(file, url) }
-    }
-    out.add_all(draft.files, site)
-    out.all.clone()
 }
 
 /// The last part of a path, as the function `path.Base` of Go has it.

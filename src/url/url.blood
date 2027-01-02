@@ -36,38 +36,6 @@ pub fn resolved(base: str, link: str, otherwise: str) -> str {
     resolve_link(base, link) catch { Malformed { .. } => otherwise.clone() }
 }
 
-/// The address of a document with many links. It can be long, so it is only read once.
-pub struct Base {
-    /// Its path is without dots.
-    priv url: Option<Url>,
-    priv folder: Walk,
-}
-
-pub fn Base.of(address: str) -> Base {
-    let .Ok(url) = try Url.parse(address) else { return Base { url: .None, folder: Walk {} } }
-    let folder = folder_of(url.path)
-    url.path = without_dots(url.path)
-    Base { url: .Some(url), folder }
-}
-
-/// Returns nothing if the address cannot be read.
-pub fn Base.readable(address: str) -> Option<Base> {
-    let base = Base.of(address)
-    if base.url is .Some(_) { .Some(base) } else { .None }
-}
-
-pub fn Base.host_name(base: Base) -> Vec<u8> { match base.url { .Some(url) => url.host_name(), .None => [] } }
-
-/// Returns the absolute address of a link, or what `otherwise` is if the link is malformed, or the base of a relative one.
-pub fn Base.resolved(base: Base, link: str, otherwise: str) -> str { base.resolve(link) catch { Malformed { .. } => otherwise.clone() } }
-
-pub fn Base.resolve(base: Base, link: str) -> str fails { Malformed } {
-    match base.url {
-        .Some(url) => if relative_link(link)? is .Some(parsed) { url.joined(base.folder, parsed).text() } else { absolute_link(link) },
-        .None => if relative_link(link)? is .Some(_) { fail Malformed { reason: "the base is malformed" } } else { absolute_link(link) },
-    }
-}
-
 /// The link in its parts, unless it says by itself which site it belongs to.
 priv fn relative_link(link: str) -> Option<Url> fails { Malformed } {
     if link.starts_with("//") || link.starts_with("https://") || link.starts_with("http://") { return .None }
@@ -77,22 +45,56 @@ priv fn relative_link(link: str) -> Option<Url> fails { Malformed } {
 
 priv fn absolute_link(link: str) -> str { if link.starts_with("//") { "https:$link" } else { link.clone() } }
 
-/// What the absolute address of a link has from the address of its document.
-@derive(Copy)
-pub enum Borrowed {
-    Nothing,
-    /// The name of the server.
-    Origin,
-    /// Everything up to the last slash of the path.
-    Folder,
-    /// The whole path.
-    Path,
-    All,
+/// An address in a document, while nothing is known about its site but whether the address of that can be read.
+pub enum Address {
+    /// One that takes nothing from the site.
+    Complete(str),
+    Relative(Url),
+    /// The one of the site itself.
+    Site,
 }
 
-pub fn borrowed_by(link: str) -> Borrowed fails { Malformed } {
-    if relative_link(link)? is .None { return .Nothing }
-    if link == "" || link.starts_with("#") { .All } else if link.starts_with("?") { .Path } else if link.starts_with("/") { .Origin } else { .Folder }
+/// Returns nothing for a link that is malformed, or needs a site whose address cannot be read.
+pub fn Address.of(link: str, is_site_readable: bool) -> Option<Address> {
+    let .Ok(parsed) = try relative_link(link) else { return .None }
+    match parsed { .None => .Some(.Complete(absolute_link(link))), .Some(url) => if is_site_readable { .Some(.Relative(url)) } else { .None } }
+}
+
+/// As `of`, but a link that cannot be used stays as it is.
+pub fn Address.or_link(link: str, is_site_readable: bool) -> Address { Address.of(link, is_site_readable) ?? .Complete(link.clone()) }
+
+/// The address of a site with many links. It can be long, so it is only read once.
+pub struct Base {
+    priv text: str,
+    /// Its path is without dots.
+    priv url: Option<Url>,
+    priv folder: Walk,
+}
+
+pub fn Base.of(address: str) -> Base {
+    let text = address.clone()
+    let .Ok(url) = try Url.parse(address) else { return Base { text, url: .None, folder: Walk {} } }
+    let folder = folder_of(url.path)
+    url.path = without_dots(url.path)
+    Base { text, url: .Some(url), folder }
+}
+
+/// Returns nothing if the address cannot be read.
+pub fn Base.readable(address: str) -> Option<Base> {
+    let base = Base.of(address)
+    if base.is_readable() { .Some(base) } else { .None }
+}
+
+pub fn Base.host_name(base: Base) -> Vec<u8> { match base.url { .Some(url) => url.host_name(), .None => [] } }
+
+pub fn Base.is_readable(base: Base) -> bool { base.url is .Some(_) }
+
+pub fn Base.text_of(base: Base, address: Address) -> str {
+    match address {
+        .Complete(text) => text.clone(),
+        .Site => base.text.clone(),
+        .Relative(link) => match base.url { .Some(url) => url.joined(base.folder, link).text(), .None => link.text() },
+    }
 }
 
 /// Whether `link` is a complete address of a web page.

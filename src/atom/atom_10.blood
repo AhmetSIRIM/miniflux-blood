@@ -37,7 +37,7 @@ pub fn parse_10(data: [u8], setting: miniflux_blood.feed.Setting) -> Source fail
     let source = read_feed_10(data, mut drafts)?
     let feed = source.convert(setting)
     Source {
-        site: miniflux_blood.url.Base.of(feed.site_url), feed, author: joined(source.authors), tags: miniflux_blood.feed.sorted_names(source.categories), drafts, is_version_03: false,
+        site: miniflux_blood.url.Base.of(feed.site_url), feed, author: joined(source.authors), tags: miniflux_blood.feed.sorted_names(source.categories), drafts, version: .Atom10,
     }
 }
 
@@ -57,7 +57,7 @@ priv fn read_feed_10(data: [u8], mut drafts: Drafts) -> Feed10 fails { miniflux_
             "link" => { feed.links.push(link_of(element)); d.skip_to_end()? },
             "author" => feed.authors.push(read_author(mut d)?),
             "category" => { feed.categories.push(category_of(element)); d.skip_to_end()? },
-            "entry" => drafts.add(read_entry_10(element, mut d)?.draft(), true),
+            "entry" => drafts.add(read_entry_10(element, mut d)?.draft(), .Atom10),
             _ => d.skip_to_end()?,
         }
     }

@@ -12,7 +12,7 @@ pub struct Source {
     priv author: str,
     priv tags: Vec<str>,
     priv drafts: Drafts,
-    priv is_version_03: bool,
+    priv version: Version,
 }
 
 /// The entries of a feed so far.
@@ -21,26 +21,17 @@ priv struct Drafts {
     taken: miniflux_blood.feed.Taken = miniflux_blood.feed.Taken.new(),
 }
 
-/// Keeps an entry, and counts what it takes from its feed. `has_site` says that one without an address
-/// of its own has that of the site.
-pub fn Drafts.add(mut drafts: Drafts, draft: Draft, has_site: bool) {
+/// Keeps an entry, and counts what it takes from its feed.
+pub fn Drafts.add(mut drafts: Drafts, draft: Draft, version: Version) {
     if draft.author == "" { drafts.taken.authors += 1 }
     if draft.tags.len() == 0 { drafts.taken.tags += 1 }
     if draft.language == "" { drafts.taken.languages += 1 }
-    // Without a title, the address is also that.
-    let times: u64 = if draft.title == "" { 2 } else { 1 }
-    if draft.link != "" {
-        // A malformed address stays as it is.
-        let _ = drafts.taken.add(draft.link, times)
-    } else if has_site && !miniflux_blood.url.is_absolute(draft.id) { drafts.taken.sites += times }
-    for files in [draft.thumbnails.view_of(), draft.files.view_of()] {
-        for file in files {
-            let address = miniflux_blood.text.trim(file.address)
-            if address != "" { let _ = drafts.taken.add(address, 1) }
-        }
-    }
+    drafts.taken.add(draft.title != "", |is_site_readable| draft.addresses(version, is_site_readable))
     drafts.pile.push(draft)
 }
+
+@derive(Copy, Eq)
+pub enum Version { Atom03, Atom10 }
 
 /// What an entry says, as far as that does not depend on its feed.
 @derive(std.Json)
@@ -62,7 +53,7 @@ priv struct Draft {
 
 impl miniflux_blood.feed.Supply for Source {
     fn feed(x: Self) -> miniflux_blood.feed.Feed { x.feed.clone() }
-    fn taken_bytes(x: Self) -> u64 { x.drafts.taken.bytes(x.author.len(), miniflux_blood.feed.bytes_of(x.tags), x.feed) }
+    fn taken_bytes(x: Self) -> u64 { x.drafts.taken.bytes(x.author.len(), miniflux_blood.feed.bytes_of(x.tags), x.feed, x.site) }
     fn is_done(x: Self) -> bool { x.drafts.pile.len() == 0 }
     fn next(mut x: Self, setting: miniflux_blood.feed.Setting) -> Option<miniflux_blood.feed.Entry> fails { miniflux_blood.feed.Unreadable } {
         let draft: Option<Draft> = x.drafts.pile.pop()?
@@ -72,8 +63,14 @@ impl miniflux_blood.feed.Supply for Source {
 }
 
 priv fn Source.entry(s: Source, draft: Draft, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
-    let url = if draft.link == "" { "" } else { s.site.resolved(draft.link, draft.link) }
-    if url == "" && !s.is_version_03 { url = if miniflux_blood.url.is_absolute(draft.id) { draft.id.clone() } else { s.feed.site_url.clone() } }
+    let addresses = draft.addresses(s.version, s.site.is_readable())
+    let url = s.site.text_of(addresses.page)
+    let files = miniflux_blood.media.Files.new()
+    // As in Miniflux, only the address in the document tells whether a thumbnail is known, so a relative one can come twice.
+    for (file, address) in addresses.thumbnails {
+        if !files.has(miniflux_blood.text.trim(file.address)) { files.add(file, s.site.text_of(address)) }
+    }
+    files.add_all(addresses.files, s.site)
     let identity = if draft.id == "" { draft.link.clone() } else { draft.id.clone() }
     miniflux_blood.feed.Entry {
         hash: if identity == "" { "" } else { miniflux_blood.feed.sha256(identity) },
@@ -85,21 +82,17 @@ priv fn Source.entry(s: Source, draft: Draft, setting: miniflux_blood.feed.Setti
         content: draft.content.clone(),
         author: if draft.author == "" { s.author.clone() } else { draft.author.clone() },
         reading_time: 0,
-        enclosures: draft.enclosures(s.site),
+        enclosures: files.all.clone(),
         tags: if draft.tags.len() == 0 { s.tags.clone() } else { draft.tags.clone() },
     }
 }
 
-/// The files of the entry, each address once.
-///
-/// As in Miniflux, only the address in the document tells whether a thumbnail is known, so a relative one can come twice.
-priv fn Draft.enclosures(draft: Draft, site: miniflux_blood.url.Base) -> Vec<miniflux_blood.feed.Enclosure> {
-    let out = miniflux_blood.media.Files.new()
-    for file in draft.thumbnails {
-        let address = miniflux_blood.text.trim(file.address)
-        let url = if address == "" { "" } else { site.resolved(address, "") }
-        if url != "" && !out.has(address) { out.add(file, url) }
-    }
-    out.add_all(draft.files, site)
-    out.all.clone()
+/// Atom 1.0 has an address in place of a missing one: the ID of the entry if that is one, or that of the site.
+priv fn Draft.addresses(draft: Draft, version: Version, is_site_readable: bool) -> miniflux_blood.feed.Addresses<miniflux_blood.media.File> {
+    let page: miniflux_blood.url.Address = if draft.link != "" {
+        miniflux_blood.url.Address.or_link(draft.link, is_site_readable)
+    } else if version == .Atom03 {
+        .Complete("")
+    } else if miniflux_blood.url.is_absolute(draft.id) { .Complete(draft.id.clone()) } else { .Site }
+    miniflux_blood.feed.Addresses { page, thumbnails: miniflux_blood.media.with_addresses(draft.thumbnails, is_site_readable), files: miniflux_blood.media.with_addresses(draft.files, is_site_readable) }
 }

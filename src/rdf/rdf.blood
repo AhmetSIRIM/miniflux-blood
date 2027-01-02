@@ -57,14 +57,14 @@ priv struct Items {
 pub fn Items.add(mut items: Items, item: Item) {
     if item.creator == "" { items.taken.authors += 1 }
     if miniflux_blood.feed.language_tag(item.language) == "" { items.taken.languages += 1 }
-    // Without a title, the address is also that.
-    let times: u64 = if item.own_title() == "" { 2 } else { 1 }
-    let link = miniflux_blood.text.trim(item.link)
-    if link == "" { items.taken.sites += times } else {
-        // A malformed address stays as it is.
-        let _ = items.taken.add(link, times)
-    }
+    items.taken.add(item.own_title() != "", |is_site_readable| item.addresses(is_site_readable))
     items.pile.push(item)
+}
+
+priv fn Item.addresses(item: Item, is_site_readable: bool) -> miniflux_blood.feed.Addresses<miniflux_blood.media.File> {
+    let link = miniflux_blood.text.trim(item.link)
+    let page: miniflux_blood.url.Address = if link == "" { .Site } else { miniflux_blood.url.Address.or_link(link, is_site_readable) }
+    miniflux_blood.feed.Addresses { page, thumbnails: [], files: [] }
 }
 
 priv fn Item.own_title(item: Item) -> str {
@@ -74,7 +74,7 @@ priv fn Item.own_title(item: Item) -> str {
 
 impl miniflux_blood.feed.Supply for Source {
     fn feed(x: Self) -> miniflux_blood.feed.Feed { x.feed.clone() }
-    fn taken_bytes(x: Self) -> u64 { x.items.taken.bytes(x.author.len(), 0, x.feed) }
+    fn taken_bytes(x: Self) -> u64 { x.items.taken.bytes(x.author.len(), 0, x.feed, x.site) }
     fn is_done(x: Self) -> bool { x.items.pile.len() == 0 }
     fn next(mut x: Self, setting: miniflux_blood.feed.Setting) -> Option<miniflux_blood.feed.Entry> fails { miniflux_blood.feed.Unreadable } {
         let item: Option<Item> = x.items.pile.pop()?
@@ -159,7 +159,7 @@ priv fn Document.feed(c: Document, setting: miniflux_blood.feed.Setting) -> mini
 
 priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, site: miniflux_blood.url.Base, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
     let link = miniflux_blood.text.trim(item.link)
-    let url = if link == "" { feed.site_url.clone() } else { site.resolved(link, link) }
+    let url = site.text_of(item.addresses(site.is_readable()).page)
     let title = item.own_title()
     let language = miniflux_blood.feed.language_tag(item.language)
     miniflux_blood.feed.Entry {

@@ -14,43 +14,68 @@ pub trait Supply {
     fn next(mut x: Self, setting: Setting) -> Option<Entry> fails { Unreadable }
 }
 
+/// The addresses of an entry. What is counted and the entry itself both come from this.
+pub struct Addresses<F> {
+    pub page: miniflux_blood.url.Address,
+    /// The files with their addresses, without those that have none.
+    pub thumbnails: Vec<(F, miniflux_blood.url.Address)>,
+    pub files: Vec<(F, miniflux_blood.url.Address)>,
+}
+
 /// What the entries of a document take from its feed, because they have nothing of their own for it. Each number counts
 /// entries, or addresses in them.
-@derive(Copy)
 pub struct Taken {
     pub authors: u64 = 0,
     pub tags: u64 = 0,
     pub languages: u64 = 0,
-    /// Those of entries that have no other address than that of the site.
-    pub sites: u64 = 0,
-    priv paths: u64 = 0,
-    priv folders: u64 = 0,
-    priv origins: u64 = 0,
+    priv sites: u64 = 0,
+    /// What `sites` is if the address of the site cannot be read. Nothing else is taken from it then.
+    priv unreadable_sites: u64 = 0,
+    /// Everything that an address can have from that of the site: for a link "#", with any other fragment, with a query, from a
+    /// folder, which also counts as a whole if the link leads out of it, and from the start of the server.
+    priv relative: [u64; 5] = [0, 0, 0, 0, 0],
 }
+
+priv const RELATIVE_LINKS: [str; 5] = ["#", "#a", "?a", "a", "/a"]
 
 pub fn Taken.new() -> Taken { Taken {} }
 
-/// Counts what an address that is in an entry `times` times takes from the one of the site. A malformed one takes nothing, and
-/// gives false.
-pub fn Taken.add(mut t: Taken, link: str, times: u64) -> bool {
-    match miniflux_blood.url.borrowed_by(link) catch { miniflux_blood.url.Malformed { .. } => return false } {
-        .Nothing => (),
-        .Origin => { t.origins += times },
-        .Folder => { t.folders += times },
-        .Path => { t.paths += times },
-        .All => { t.sites += times },
+/// Counts what the addresses of an entry take from that of the site. They can depend on whether that can be read, which is not
+/// known yet.
+pub fn Taken.add<F>(mut t: Taken, has_title: bool, addresses_of: bool -> Addresses<F>) {
+    // Without a title, the address is also that.
+    let times: u64 = if has_title { 1 } else { 2 }
+    let addresses = addresses_of(true)
+    let is_any_relative = t.add_address(addresses.page, times)
+    for files in [addresses.thumbnails.view_of(), addresses.files.view_of()] {
+        for (_, address) in files { if t.add_address(address, 1) { is_any_relative = true } }
     }
-    true
+    let has_site = if is_any_relative { addresses_of(false).page is .Site } else { addresses.page is .Site }
+    if has_site { t.unreadable_sites += times }
+}
+
+/// Returns whether the address is relative.
+priv fn Taken.add_address(mut t: Taken, address: miniflux_blood.url.Address, times: u64) -> bool {
+    match address {
+        .Complete(_) => false,
+        .Site => { t.sites += times; false },
+        .Relative(link) => {
+            let kind: u64 = if link.path.starts_with("/") { 4 } else if link.path != "" { 3 } else if link.query is .Some(_) { 2 } else if link.fragment != "" { 1 } else { 0 }
+            t.relative[kind] += times
+            true
+        },
+    }
 }
 
 /// How many bytes that is without those that are free, if the texts of the feed have these sizes.
-pub fn Taken.bytes(t: Taken, author: u64, tags: u64, feed: Feed) -> u64 {
-    let site = miniflux_blood.url.Base.of(feed.site_url)
-    let (paths, folders, origins) = (site.resolved("?", "").len(), site.resolved("a", "").len(), site.resolved("/", "").len())
-    let bytes: u64 = 0
-    for (count, size) in [(t.authors, author), (t.tags, tags), (t.languages, feed.language.len()), (t.sites, feed.site_url.len()), (t.paths, paths), (t.folders, folders), (t.origins, origins)] {
-        bytes = std.u64.saturating_add(bytes, std.u64.saturating_mul(count, std.u64.saturating_sub(size, FREE_BYTES)))
+pub fn Taken.bytes(t: Taken, author: u64, tags: u64, feed: Feed, site: miniflux_blood.url.Base) -> u64 {
+    let is_readable = site.is_readable()
+    let parts: Vec<(u64, u64)> = [(t.authors, author), (t.tags, tags), (t.languages, feed.language.len()), (if is_readable { t.sites } else { t.unreadable_sites }, feed.site_url.len())]
+    if is_readable {
+        for at in 0..RELATIVE_LINKS.len() { parts.push((t.relative[at], site.text_of(miniflux_blood.url.Address.or_link(RELATIVE_LINKS[at], true)).len())) }
     }
+    let bytes: u64 = 0
+    for (count, size) in parts { bytes = std.u64.saturating_add(bytes, std.u64.saturating_mul(count, std.u64.saturating_sub(size, FREE_BYTES))) }
     bytes
 }
 

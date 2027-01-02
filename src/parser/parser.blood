@@ -41,7 +41,8 @@ pub fn Source.feed(s: Source) -> miniflux_blood.feed.Feed {
     match s { .Atom(known) => known.feed(), .Json(known) => known.feed(), .Rdf(known) => known.feed(), .Rss(known) => known.feed(), .Empty => miniflux_blood.feed.Feed { title: "", feed_url: "", site_url: "", description: "", language: "", icon_url: "", ttl_minutes: 0, entries: [] } }
 }
 
-priv fn Source.taken_bytes(s: Source) -> u64 {
+/// How many bytes the entries take from the texts of the feed.
+pub fn Source.taken_bytes(s: Source) -> u64 {
     match s { .Atom(known) => known.taken_bytes(), .Json(known) => known.taken_bytes(), .Rdf(known) => known.taken_bytes(), .Rss(known) => known.taken_bytes(), .Empty => 0 }
 }
 

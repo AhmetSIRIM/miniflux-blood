@@ -101,12 +101,20 @@ pub fn Files.add(mut f: Files, file: File, url: str) {
     f.all.push(file.enclosure(url))
 }
 
-/// Adds the files whose absolute address is not known yet, and leaves out malformed ones.
-pub fn Files.add_all(mut f: Files, files: [File], site: miniflux_blood.url.Base) {
-    for file in files {
-        let address = miniflux_blood.text.trim(file.address)
-        if address == "" { continue }
-        let url = site.resolved(address, "")
-        if url != "" && !f.has(url) { f.add(file, url) }
+/// Adds the files whose absolute address is not known yet.
+pub fn Files.add_all(mut f: Files, files: [(File, miniflux_blood.url.Address)], site: miniflux_blood.url.Base) {
+    for (file, address) in files {
+        let url = site.text_of(address)
+        if !f.has(url) { f.add(file, url) }
     }
+}
+
+/// The files with their addresses, without those that have none or a malformed one.
+pub fn with_addresses(files: [File], is_site_readable: bool) -> Vec<(File, miniflux_blood.url.Address)> {
+    let out: Vec<(File, miniflux_blood.url.Address)> = []
+    for file in files {
+        let link = miniflux_blood.text.trim(file.address)
+        if link != "" && miniflux_blood.url.Address.of(link, is_site_readable) is .Some(address) { out.push((file.clone(), address)) }
+    }
+    out
 }
