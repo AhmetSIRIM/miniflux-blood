@@ -25,6 +25,15 @@ pub shareable service Output {
     fn write(bytes: [u8]) -> u64 fails { std.os.Errno };
 }
 
+// MINIFLUX-BLOOD-PATCH-9
+//
+// What this patch does: It calls the function `write` of the operating system. `std.sys.Stdio` should do this, but it does
+// not tell how much was written before an error, and then a line of the log would be written twice or not at all.
+//
+// What this patch affects, side effects included: Every line of the log, and with it the layers that need `std.os.Libc`.
+//
+// Remove this patch when Blood fixes: https://github.com/anomalyco/blood/issues/7016
+
 /// Writes to an open file of the program: 1 is the standard output, and 2 the one for errors.
 pub layer OpenFile(number: i32): Output needs { std.os.Libc } {
     fn write(bytes: [u8]) -> u64 fails { std.os.Errno } { std.os.Libc.write(number, bytes)?.to_u64() }
