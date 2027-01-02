@@ -18,6 +18,17 @@ test "what the syntax of Go refuses" {
     assert !is_valid("${"(".repeat(1001)}a${")".repeat(1001)}")
 }
 
+test "Go counts the characters of a group again for each group around it" {
+    for (pattern, depth) in [("a".repeat(1000), 11_183u64), ("[a]".repeat(1000), 11_183), ("(?i)${"k".repeat(3000)}", 3727), (r"\pL", 8175), (r"\pL|x", 8175)] {
+        assert is_valid("${"(?:".repeat(depth)}$pattern${")".repeat(depth)}")
+        assert !is_valid("${"(?:".repeat(depth + 1)}$pattern${")".repeat(depth + 1)}")
+    }
+    // Several elements are no text, and Go does not count them again.
+    for pattern in ["${"a".repeat(3000)}b*", "(?i:${"a".repeat(3000)})${"a".repeat(3000)}"] {
+        assert is_valid("${"(?:".repeat(20_000)}$pattern${")".repeat(20_000)}")
+    }
+}
+
 priv fn places(pattern: str, text: str) -> str {
     let found: Option<Replacement> = try Replacement.parse(pattern, "<$0>")
     let .Some(replacement) = found else { return "not valid" }
@@ -34,7 +45,8 @@ test "patterns find what they find in Go" {
         (r"[\d-z]+", "1-zy", "<1-z>y"), (r"\Qa.b\E+", "a.bb", "<a.bb>"), (r"\pL+", "aĞ日1", "<aĞ日>1"), (r"[^\pL]", "a1", "a<1>"),
         ("(?i)k", "kK\u{212a}", "<k><K><\u{212a}>"), ("(?i)[^k]", "kK\u{212a}x", "kK\u{212a}<x>"), (r"(?i)\W", "ſs-", "ſs<->"),
         ("a(?i)b(?-i)c", "aBc abC", "<aBc> abC"), ("(?:(?i)a)a", "Aa AA", "<Aa> AA"), ("(?i:a|b)c", "Bc BC", "<Bc> BC"), ("a(?i)b|c", "C", "<C>"),
-        ("(?:ab){2}", "ababab", "<abab>ab"), ("(?:ab)*c", "ababc", "<ababc>"), ("(?:)*a", "a", "<a>"), ("^*a", "ba", "b<a>"),
+        ("(?:ab){2}", "ababab", "<abab>ab"), ("(?:ab)*c", "ababc", "<ababc>"), ("(?:)*a", "a", "<a>"), ("(?:(?:ab)*c)*(?i)+d", "ababccD", "<ababccD>"),
+        ("(?:(?:(?:a)b|c))+", "abcb", "<abc>b"), ("((?:(?:b))*)+c", "bbc", "<bbc>"), ("^*a", "ba", "b<a>"),
         ("a*(?i)*b", "aab", "<aab>"), (r"\x{d800}|b", "\u{fffd}b", "\u{fffd}<b>"), ("a{0}b", "ab", "a<b>"), ("{1", "{1", "<{1>"), ("{1}", "1", "not valid"),
         (r"[^\x00-\x{10FFFF}]", "a", "a"),
     ] { assert places(pattern, text) == expected }

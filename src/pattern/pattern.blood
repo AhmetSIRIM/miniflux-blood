@@ -27,6 +27,12 @@ priv const MAX_HEIGHT: i64 = 1000
 /// How many instructions a pattern can need.
 priv const MAX_SIZE: i64 = 3_355_443
 
+/// How many characters Go adds up while it reads a pattern. It counts those of a class or a text again for each group around it.
+priv const MAX_RUNES: i64 = 33_554_432
+
+/// What starts a group in the new pattern.
+priv const OPENING: str = "(?:"
+
 /// How many bytes the new pattern can have. The package `regex` takes no more.
 priv const MAX_BYTES: u64 = 1_048_576
 
@@ -62,6 +68,10 @@ priv struct Part {
     copies: i64 = 1,
     /// How often the part itself is repeated with bounds.
     times: i64 = 1,
+    /// The characters of a text, or the first and the last one of each range in a class.
+    runes: i64 = 0,
+    /// Whether it is text that stands for its other cases too.
+    ignores_case: bool = false,
 }
 
 priv fn Part.is_one_character(p: Part) -> bool { p.shape == .Class || (p.shape == .Literal && p.size == 1) }
@@ -77,13 +87,19 @@ priv struct Row {
     only: Part = Part {},
 }
 
+/// Whether the part becomes one element with the newest one, if it is also text or a single character.
+priv fn Row.can_join(r: Row, part: Part, shape: Shape) -> bool { r.is_open && (shape == .Alternation || part.ignores_case == r.only.ignores_case) }
+
 priv fn Row.add(mut r: Row, part: Part, is_open: bool, shape: Shape) {
-    let joins = r.is_open && is_open
+    let joins = is_open && r.can_join(part, shape)
     // A row in a row of the same kind is no element of its own.
     let height = if part.shape == shape { part.height - 1 } else { part.height }
     if !joins { r.count += 1; r.only = part }
     if !joins || shape == .Concatenation { r.size += part.size }
-    if joins { r.only.size = if shape == .Concatenation { r.size } else { 1 } }
+    if joins {
+        r.only.size = if shape == .Concatenation { r.size } else { 1 }
+        r.only.runes = if shape == .Concatenation { r.only.runes + part.runes } else { std.num.max(r.only.runes, part.runes) }
+    }
     r.height = std.num.max(r.height, height)
     r.copies = std.num.max(r.copies, part.copies)
     r.is_open = is_open
@@ -124,6 +140,7 @@ priv struct Parser {
     unused: i64 = 0,
     /// All repetitions multiplied, each as often as Go looks at it.
     repeats: i64 = 1,
+    runes: i64 = 0,
     /// Go only adds up the size of a pattern that could be too large.
     adds_sizes: bool = false,
     flags: Flags = Flags {},
@@ -133,8 +150,9 @@ priv struct Parser {
     captures: u64 = 0,
     /// The numbers and the names of those that are needed.
     found: Vec<(u64, str)> = [],
-    /// The new pattern.
+    /// The new pattern. Where a group starts, it has room for a bracket. What stays empty of it is taken out at the end.
     out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    empty_bytes: u64 = 0,
     /// Where the newest part starts in it.
     newest_start: u64 = 0,
     /// Whether the newest part needs brackets before it can be repeated.
@@ -163,30 +181,45 @@ pub fn Pattern.is_in(p: Pattern, text: str) -> bool { regex.is_match(p.matcher, 
 
 fn Parser.matcher(p: Parser) -> regex.Matcher fails { Invalid } {
     let text = p.out.to_str() catch { std.Malformed { .. } => fail Invalid {} }
+    if p.empty_bytes > 0 { text = text.replace("\u{0}", "") }
     regex.Matcher.compile(text, regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => fail Invalid {} }
 }
 
 /// Writes the newest part of the new pattern.
 fn Parser.write(mut p: Parser, text: str, needs_brackets: bool = false) fails { Invalid } {
-    if text.len() > MAX_BYTES - std.num.min(p.out.len(), MAX_BYTES) { fail Invalid {} }
     p.newest_start = p.out.len()
     p.needs_brackets = needs_brackets
     p.out.push_str(text)
+    if p.out.len() - p.empty_bytes > MAX_BYTES { fail Invalid {} }
 }
 
-/// Takes the end of the new pattern away from `start` on, and returns what of it is from `inside` on.
-priv fn Parser.take_from(mut p: Parser, start: u64, inside: u64) -> str fails { Invalid } {
-    let text = p.out.to_str_range(inside, p.out.len()) catch { std.Malformed { .. } => fail Invalid {} }
-    p.out.truncate(start)
-    text
+/// Leaves room for the bracket of a group. Most groups need none, and the package `regex` only takes a few inside of each other.
+priv fn Parser.leave_room(mut p: Parser) {
+    p.out.resize(p.out.len() + OPENING.len(), 0)
+    p.empty_bytes += OPENING.len()
+}
+
+/// Closes brackets that open at `start`, in the room for them if there is some.
+priv fn Parser.write_brackets(mut p: Parser, start: u64) fails { Invalid } {
+    if start < p.out.len() && p.out.byte(start) == 0 {
+        p.out.copy_from_str(start, OPENING, 0, OPENING.len())
+        p.empty_bytes -= OPENING.len()
+    }
+    p.write(")")?
+    p.newest_start = start
 }
 
 /// Writes an operator that repeats the newest part. A `?` that can come behind it has been read.
 priv fn Parser.write_repetition(mut p: Parser, operator: str, is_lazy: bool) fails { Invalid } {
     let start = p.newest_start
     if p.needs_brackets {
-        let part = p.take_from(start, start)?
-        p.write("(?:$part)")?
+        if p.out.byte(start) != 0 {
+            let part = p.out.to_str_range(start, p.out.len()) catch { std.Malformed { .. } => fail Invalid {} }
+            p.out.truncate(start)
+            p.write(OPENING)?
+            p.out.push_str(part)
+        }
+        p.write_brackets(start)?
     }
     p.write(if is_lazy != p.flags.is_lazy { "$operator?" } else { operator.clone() })?
     p.newest_start = start
@@ -248,13 +281,14 @@ fn Parser.add(mut p: Parser, part: Part) fails { Invalid } {
 priv fn Parser.put(mut p: Parser, part: Part) fails { Invalid } {
     p.settle()
     p.group.newest = .Some(part)
+    p.runes += part.runes
     p.check(part)?
 }
 
 /// Adds the newest part to those before it. No operator can repeat it any more.
 priv fn Parser.settle(mut p: Parser) {
     let .Some(part) = p.group.newest else { return }
-    if p.group.parts.is_open && part.shape == .Literal { p.unused += 1 }
+    if part.shape == .Literal && p.group.parts.can_join(part, .Concatenation) { p.unused += 1 }
     p.group.parts.add(part, part.shape == .Literal, .Concatenation)
     p.group.newest = .None
 }
@@ -262,12 +296,12 @@ priv fn Parser.settle(mut p: Parser) {
 priv fn Parser.check(mut p: Parser, part: Part) fails { Invalid } {
     p.repeats = std.num.min(p.repeats * part.times, MAX_SIZE)
     if p.elements >= MAX_SIZE / p.repeats { p.adds_sizes = true }
-    if (p.adds_sizes && part.size > MAX_SIZE) || part.height > MAX_HEIGHT { fail Invalid {} }
+    if p.runes > MAX_RUNES || (p.adds_sizes && part.size > MAX_SIZE) || part.height > MAX_HEIGHT { fail Invalid {} }
 }
 
 /// Makes one part of a row.
 priv fn Parser.finished(mut p: Parser, row: Row, shape: Shape) -> Part fails { Invalid } {
-    if row.count == 1 { p.check(row.only)?; return row.only }
+    if row.count == 1 { p.runes += row.only.runes; p.check(row.only)?; return row.only }
     p.take_element()
     if row.count == 0 { return Part {} }
     let between = if shape == .Alternation { row.count - 1 } else { 0 }
@@ -292,7 +326,7 @@ priv fn Parser.open(mut p: Parser, captures: bool, flags_before: Flags) {
 priv fn Parser.open_capture(mut p: Parser, name: str) fails { Invalid } {
     p.captures += 1
     p.open(true, p.flags)
-    if !p.wanted.numbers.contains(p.captures) && !p.wanted.names.contains(name) { return p.write("(?:")? }
+    if !p.wanted.numbers.contains(p.captures) && !p.wanted.names.contains(name) { p.leave_room(); return }
     p.found.push((p.captures, name.clone()))
     p.group.keeps_brackets = true
     p.write("(")?
@@ -306,12 +340,7 @@ priv fn Parser.close(mut p: Parser) fails { Invalid } {
     let .Ok(group) = try p.outer.pop() else { fail Invalid {} }
     p.group = group
     p.put(if captures { Part { size: part.size + 2, height: part.height + 1, copies: part.copies } } else { part })?
-    if keeps_brackets { p.write(")")? } else {
-        // The package `regex` only takes a few brackets inside of each other, so those that change nothing are left out.
-        let inside = p.take_from(start, start + "(?:".len())?
-        p.write(inside, true)?
-    }
-    p.newest_start = start
+    if keeps_brackets { p.write_brackets(start)? } else { p.newest_start = start; p.needs_brackets = true }
 }
 
 /// Repeats the newest part as `*`, `+` and `?` do. The operator has been read, but not a `?` behind it.
@@ -413,7 +442,7 @@ priv fn Parser.open_special(mut p: Parser) fails { Invalid } {
             },
             ':' | ')' => {
                 if is_negated && !has_flag { fail Invalid {} }
-                if byte == ':' { p.open(false, p.flags); p.write("(?:")? }
+                if byte == ':' { p.open(false, p.flags); p.leave_room() }
                 p.flags = flags
                 return
             },

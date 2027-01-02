@@ -32,14 +32,16 @@ fn Parser.add_unicode_group(mut p: Parser, mut class: Class, group: miniflux_blo
 
 /// Adds a part that stands for one character of the class, or for one that is not in it.
 fn Parser.add_class(mut p: Parser, class: Class, is_negated: bool) fails { Invalid } {
-    p.add(Part { shape: .Class })?
     let ranges = miniflux_blood.unicode.joined(class.ranges.clone())
     if p.flags.ignores_case { ranges = miniflux_blood.unicode.with_other_cases(ranges) }
-    p.write(text_of(if is_negated { miniflux_blood.unicode.others(ranges) } else { ranges }))?
+    if is_negated { ranges = miniflux_blood.unicode.others(ranges) }
+    let is_text = ranges.len() == 1 && ranges[0].0 == ranges[0].1
+    p.add(if is_text { Part { shape: .Literal, runes: 1 } } else { Part { shape: .Class, runes: 2 * ranges.len().to_i64() } })?
+    p.write(text_of(ranges))?
 }
 
 fn Parser.literal(mut p: Parser, character: u32) fails { Invalid } {
-    p.add(Part { shape: .Literal })?
+    p.add(Part { shape: .Literal, runes: 1, ignores_case: p.flags.ignores_case })?
     if p.flags.ignores_case { return p.write(text_of(miniflux_blood.unicode.with_other_cases([(character, character)])))? }
     p.write(if is_surrogate(character) { text_of([(character, character)]) } else { character_text(character) })?
 }
