@@ -22,10 +22,17 @@ priv fn site(variables: Vec<(str, str)>) -> Site {
     }
 }
 
+/// Answers a request without a body, at once.
+priv fn answer(move asked: Request, site: Site, came_at: u64, free: std.sync.Semaphore) -> Reply needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let turns = miniflux_blood.handler.Turns.new(1, 1, 0)
+    defer turns.release()
+    match enter_page(move asked, [], site, came_at, free) { .Answered(reply) => reply, .In(visit) => answer_visit(move visit, [], site, free, turns) }
+}
+
 /// Returns the status, and the address of a redirect.
 priv fn outcome(move asked: Request, variables: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
-    provide { sql.Recorder(.Postgres), StubPg(""), std.Log.Null, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Random.Fixed } {
-        let reply = answer(move asked, [], site(variables), 0, std.sync.Semaphore.new(1))
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), sql.Recorder(.Postgres), StubPg(""), std.Log.Null, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Random.Fixed } {
+        let reply = answer(move asked, site(variables), 0, std.sync.Semaphore.new(1))
         for (name, value) in reply.headers { if name == "Location" { return "${reply.status} $value" } }
         "${reply.status}"
     }
@@ -63,14 +70,14 @@ test "without the API or during maintenance, nobody can log in" {
 }
 
 test "the reason why the database does not answer stays in the log" {
-    provide { sql.Recorder(.Postgres), StubPg("host db.internal, password of ada"), std.Log.Sim, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), sql.Recorder(.Postgres), StubPg("host db.internal, password of ada"), std.Log.Sim, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         for path in ["/readiness", "/healthcheck"] {
             sql.RecorderCtrl.push_rows_err(.Usage)
-            let reply = answer(request("GET", path, []), [], site([]), 0, std.sync.Semaphore.new(1))
+            let reply = answer(request("GET", path, []), site([]), 0, std.sync.Semaphore.new(1))
             assert reply.status == 503
             assert miniflux_blood.text.from_bytes(reply.body) == "Database Connection Error\n"
         }
-        for path in ["/liveness", "/v1/me", "//x"] { let _ = answer(request("GET", path, []), [], site([]), 0, std.sync.Semaphore.new(1)) }
+        for path in ["/liveness", "/v1/me", "//x"] { let _ = answer(request("GET", path, []), site([]), 0, std.sync.Semaphore.new(1)) }
         let reasons: u64 = 0
         for record in std.sim.Log.records() { if "$record".contains("host db.internal, password of ada") { reasons += 1 } }
         assert reasons == 2
@@ -78,11 +85,11 @@ test "the reason why the database does not answer stays in the log" {
 }
 
 test "a check of the database ends after the time it has, whatever the requests before it do" {
-    provide { sql.Recorder(.Postgres), StubPg(""), std.Log.Sim, std.sys.Clock.Test, std.sys.Fs.Empty, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), sql.Recorder(.Postgres), StubPg(""), std.Log.Sim, std.sys.Clock.Test, std.sys.Fs.Empty, std.sys.Random.Fixed, std.tasks.PoolTasks } {
         std.sys.Clock.TestControl.advance(std.time.seconds(5))
         let nobody_is_done = std.sync.Semaphore.new(0)
         for (came_at, path) in [(0u64, "/readiness"), (0u64, "/healthcheck"), (1_000_000u64, "/readyz")] {
-            assert answer(request("GET", path, []), [], site([]), came_at, nobody_is_done).status == 503
+            assert answer(request("GET", path, []), site([]), came_at, nobody_is_done).status == 503
         }
         assert sql.RecorderCtrl.call_count() == 0
         assert "${std.sim.Log.records()}".contains("context deadline exceeded")
@@ -96,6 +103,7 @@ test "only what the database has to say waits for it" {
     provide { std.Log.Null, std.sys.Clock.Fixed } {
         let cases: Vec<(str, str, Vec<(str, str)>, str)> = [
             ("GET", "/v1/me", [LOGIN], "password"), ("GET", "/v1/me", [("X-Auth-Token", "key")], "page"), ("GET", "/v1/me", [LOGIN, ("X-Auth-Token", "key")], "page"), ("POST", "/v1/nothing", [LOGIN], "password"),
+            ("POST", "/v1/feeds", [LOGIN], "password"), ("POST", "/v1/feeds", [("X-Auth-Token", "key")], "page"), ("GET", "/v1/feeds", [("X-Auth-Token", "key")], "page"), ("POST", "/v1/feeds", [], "401"),
             ("GET", "/readiness", [], "check"), ("HEAD", "/readyz", [], "check"), ("GET", "/healthcheck", [], "check"), ("POST", "/healthcheck", [], "404"),
             ("GET", "/liveness", [], "200"), ("GET", "/healthz", [LOGIN], "200"), ("GET", "//v1/me", [LOGIN], "307"), ("GET", "/v1", [LOGIN], "307"), ("GET", "/nothing", [LOGIN], "404"),
             ("OPTIONS", "/v1/me", [LOGIN], "204"), ("GET", "/v1/me", [], "401"), ("POST", "/v1/me", [LOGIN, ("Origin", "null")], "403"), ("GET", "/v1/me", [("Authorization", "Basic OnBhc3N3b3Jk")], "401"),
@@ -120,8 +128,8 @@ test "a path of BASE_URL outside of ASCII has pages below it" {
 }
 
 test "nobody can say that a client is another one or uses HTTPS" {
-    provide { sql.Recorder(.Postgres), StubPg(""), std.Log.Sim, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Random.Fixed, std.tasks.PoolTasks } {
-        let reply = answer(request("GET", "/v1/me", [("X-Forwarded-Proto", "https"), ("X-Forwarded-For", "203.0.113.195"), ("X-Real-Ip", "203.0.113.195")]), [], site([]), 0, std.sync.Semaphore.new(1))
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), sql.Recorder(.Postgres), StubPg(""), std.Log.Sim, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let reply = answer(request("GET", "/v1/me", [("X-Forwarded-Proto", "https"), ("X-Forwarded-For", "203.0.113.195"), ("X-Real-Ip", "203.0.113.195")]), site([]), 0, std.sync.Semaphore.new(1))
         for (name, _) in reply.headers { assert name != "Strict-Transport-Security" }
         assert std.sim.Log.len() > 0
         assert !"${std.sim.Log.records()}".contains("203.0.113.195")

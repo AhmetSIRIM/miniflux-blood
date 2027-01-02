@@ -18,22 +18,40 @@ pub fn mistake_in_site(changes: miniflux_blood.json_input.Fields) -> Option<str>
     if changes.text("title") is .Some(title) && title == "" { .Some("The feed title cannot be empty.") } else { .None }
 }
 
+/// Checks the rules and the proxy of a new feed, and returns the first mistake. The order is not that for a feed that
+/// changes.
+pub fn mistake_in_new_feed(settings: miniflux_blood.json_input.Fields) -> Option<str> {
+    for check in [Check.Lists, .AddressRule, .EntryRules, .RewriteRules, .ScraperRules, .Proxy] { if mistake_in_part(settings, check) is .Some(mistake) { return .Some(mistake) } }
+    .None
+}
+
 /// Checks the rules and the proxy that a feed gets, and returns the first mistake.
 pub fn mistake_in_feed_rules(changes: miniflux_blood.json_input.Fields) -> Option<str> {
-    for (field, mistake) in [("blocklist_rules", "The block list rule is invalid."), ("keeplist_rules", "The keep list rule is invalid.")] {
-        if changes.text(field) is .Some(pattern) && !miniflux_blood.pattern.is_valid(pattern) { return .Some(mistake.clone()) }
+    for check in [Check.Lists, .RewriteRules, .ScraperRules, .AddressRule, .EntryRules, .Proxy] { if mistake_in_part(changes, check) is .Some(mistake) { return .Some(mistake) } }
+    .None
+}
+
+@derive(Copy)
+priv enum Check { Lists, RewriteRules, ScraperRules, AddressRule, EntryRules, Proxy }
+
+priv fn mistake_in_part(changes: miniflux_blood.json_input.Fields, check: Check) -> Option<str> {
+    match check {
+        .Lists => for (field, mistake) in [("blocklist_rules", "The block list rule is invalid."), ("keeplist_rules", "The keep list rule is invalid.")] {
+            if changes.text(field) is .Some(pattern) && !miniflux_blood.pattern.is_valid(pattern) { return .Some(mistake.clone()) }
+        },
+        .RewriteRules => if changes.text("rewrite_rules") is .Some(rules) && mistake_in_rewrite_rules(rules) is .Some(mistake) { return .Some(mistake) },
+        .ScraperRules => if changes.text("scraper_rules") is .Some(rules) && rules != "" && miniflux_blood.selector.mistake_in(rules) is .Some(mistake) {
+            return .Some("The scraper rule is not a valid CSS selector: $mistake.")
+        },
+        .AddressRule => if changes.text("urlrewrite_rules") is .Some(rule) && !miniflux_blood.rewrite.is_address_rule(rule) {
+            return .Some("The URL rewrite rule is invalid (expected format: rewrite(\"search\"|\"replacement\")).")
+        },
+        .EntryRules => for (field, kind) in [("block_filter_entry_rules", "Block"), ("keep_filter_entry_rules", "Keep")] {
+            if changes.text(field) is .Some(rules) && rules != "" && mistake_in_rules(rules, kind) is .Some(mistake) { return .Some(mistake) }
+        },
+        .Proxy => if changes.text("proxy_url") is .Some(proxy) && proxy != "" && !is_proxy(proxy) { return .Some("Invalid proxy URL.") },
     }
-    if changes.text("rewrite_rules") is .Some(rules) && mistake_in_rewrite_rules(rules) is .Some(mistake) { return .Some(mistake) }
-    if changes.text("scraper_rules") is .Some(rules) && rules != "" && miniflux_blood.selector.mistake_in(rules) is .Some(mistake) {
-        return .Some("The scraper rule is not a valid CSS selector: $mistake.")
-    }
-    if changes.text("urlrewrite_rules") is .Some(rule) && !miniflux_blood.rewrite.is_address_rule(rule) {
-        return .Some("The URL rewrite rule is invalid (expected format: rewrite(\"search\"|\"replacement\")).")
-    }
-    for (field, kind) in [("block_filter_entry_rules", "Block"), ("keep_filter_entry_rules", "Keep")] {
-        if changes.text(field) is .Some(rules) && rules != "" && mistake_in_rules(rules, kind) is .Some(mistake) { return .Some(mistake) }
-    }
-    if changes.text("proxy_url") is .Some(proxy) && proxy != "" && !is_proxy(proxy) { .Some("Invalid proxy URL.") } else { .None }
+    .None
 }
 
 /// Whether a feed can be fetched over the proxy with this address.

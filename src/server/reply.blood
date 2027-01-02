@@ -51,6 +51,9 @@ pub fn forbidden(request: Request) -> Reply needs { std.Log } { refused(request,
 
 pub fn not_found(request: Request) -> Reply needs { std.Log } { refused(request, 404, "Not Found", "resource not found") }
 
+/// Sends the client away because others wait for the same.
+pub fn overloaded(request: Request) -> Reply needs { std.Log } { refused(request, 503, "Service Unavailable", "too many requests wait for this, try again later") }
+
 /// Tells the client what is wrong with the request.
 pub fn bad_request(request: Request, reason: str) -> Reply needs { std.Log } { refused_for(request, 400, "Bad Request", reason) }
 
@@ -58,13 +61,23 @@ pub fn unsupported_type(request: Request, reason: str) -> Reply needs { std.Log 
 
 /// Writes the reason to the log only.
 pub fn server_error(request: Request, reason: str) -> Reply needs { std.Log } {
+    note_server_error(request, reason)
+    // MINIFLUX-BLOOD-PATCH-7
+    json_error(request, 500, "internal server error")
+}
+
+/// Says that something failed outside of this server, for a reason that the client and the log get.
+pub fn outside_error(request: Request, reason: str) -> Reply needs { std.Log } {
+    note_server_error(request, reason)
+    json_error(request, 500, reason)
+}
+
+priv fn note_server_error(request: Request, reason: str) needs { std.Log } {
     let agent = request.text("User-Agent")
     std.Log.error("Internal Server Error", [
         .Str("error", reason), .Str("client_ip", CLIENT_IP), .Str("request.method", request.method),
         .Str("request.uri", request.path), .Str("request.user_agent", agent), .Int("response.status_code", 500),
     ])
-    // MINIFLUX-BLOOD-PATCH-7
-    json_error(request, 500, "internal server error")
 }
 
 priv fn refused(request: Request, status: u16, name: str, message: str) -> Reply needs { std.Log } {

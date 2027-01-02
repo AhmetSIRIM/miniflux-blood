@@ -62,18 +62,102 @@ priv fn one_feed(request: miniflux_blood.server.Request, user_id: i64, free: std
     match known_feed(request, user_id, id, free) { .Ok(feed) => feed_reply(request, 200, feed), .Err(reply) => reply }
 }
 
-/// The settings of a feed that a client can change, by what they hold.
-priv fn changeable_in_feed() -> Vec<miniflux_blood.json_input.Field> {
-    let fields: Vec<miniflux_blood.json_input.Field> = [miniflux_blood.json_input.Field { name: "category_id", kind: .LongWhole, has_null: true }]
+/// The settings of a feed that a client can send, by what they hold. With `has_null`, a null changes nothing in a feed that
+/// is there.
+priv fn settings_of_feed(has_null: bool) -> Vec<miniflux_blood.json_input.Field> {
+    let fields: Vec<miniflux_blood.json_input.Field> = [miniflux_blood.json_input.Field { name: "category_id", kind: .LongWhole, has_null }]
     for name in [
-        "feed_url", "site_url", "title", "description", "scraper_rules", "rewrite_rules", "blocklist_rules", "urlrewrite_rules", "keeplist_rules",
-        "block_filter_entry_rules", "keep_filter_entry_rules", "user_agent", "cookie", "username", "password", "proxy_url",
-    ] { fields.push(miniflux_blood.json_input.Field { name: name.clone(), kind: .Text, has_null: true }) }
+        "feed_url", "scraper_rules", "rewrite_rules", "blocklist_rules", "urlrewrite_rules", "keeplist_rules", "block_filter_entry_rules",
+        "keep_filter_entry_rules", "user_agent", "cookie", "username", "password", "proxy_url",
+    ] { fields.push(miniflux_blood.json_input.Field { name: name.clone(), kind: .Text, has_null }) }
     for name in [
         "crawler", "ignore_entry_updates", "disabled", "no_media_player", "ignore_http_cache", "allow_self_signed_certificates", "fetch_via_proxy",
         "hide_globally", "disable_http2",
-    ] { fields.push(miniflux_blood.json_input.Field { name: name.clone(), kind: .Flag, has_null: true }) }
+    ] { fields.push(miniflux_blood.json_input.Field { name: name.clone(), kind: .Flag, has_null }) }
     fields
+}
+
+priv fn changeable_in_feed() -> Vec<miniflux_blood.json_input.Field> {
+    let fields = settings_of_feed(true)
+    for name in ["site_url", "title", "description"] { fields.push(miniflux_blood.json_input.Field { name: name.clone(), kind: .Text, has_null: true }) }
+    fields
+}
+
+@derive(Copy, std.Json)
+priv struct CreatedFeed { priv feed_id: i64 }
+
+priv fn new_feed(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user: miniflux_blood.storage.User, free: std.sync.Semaphore, turns: miniflux_blood.handler.Turns, mut keeps_open: bool) -> miniflux_blood.server.Reply
+    needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs }
+{
+    let wanted = match fields_of(request, body, site, "FeedCreationRequest", settings_of_feed(false), mut keeps_open) { .Ok(fields) => fields, .Err(reply) => return reply }
+    let category_id = wanted.whole("category_id") ?? 0
+    if category_id == 0 {
+        // Not every client knows categories.
+        let found = free.with_permit(1) { try miniflux_blood.storage.first_category(user.id) }
+        category_id = match found {
+            .Ok(.Some(category)) => category.id,
+            .Ok(.None) => return miniflux_blood.server.bad_request(request, NO_CATEGORY),
+            .Err(failure) => return miniflux_blood.server.server_error(request, failure.message),
+        }
+    }
+    let feed_url = wanted.text("feed_url") ?? ""
+    if mistake_before_settings(user.id, feed_url, category_id, free) is .Some(mistake) { return miniflux_blood.server.bad_request(request, mistake) }
+    let mistake = turns.with_turn(user.id) { miniflux_blood.validator.mistake_in_new_feed(wanted) }
+    match mistake {
+        .Some(.Some(mistake)) => return miniflux_blood.server.bad_request(request, mistake),
+        .Some(.None) => (),
+        .None => return miniflux_blood.server.overloaded(request),
+    }
+    match try miniflux_blood.handler.create_feed(user, feed_url, settings_in(wanted, category_id), site.config.fetching, free, turns) {
+        .Ok(feed_id) => miniflux_blood.server.json(request, 201, miniflux_blood.json_output.encode(CreatedFeed { feed_id })),
+        .Err(.Refused { reason }) => miniflux_blood.server.outside_error(request, reason),
+        .Err(.Broken { reason }) => miniflux_blood.server.server_error(request, reason),
+        .Err(.Busy) => miniflux_blood.server.overloaded(request),
+    }
+}
+
+priv const NO_CATEGORY: str = "This category does not exist or does not belong to this user."
+
+/// Returns the first mistake in the address or the category of a new feed.
+priv fn mistake_before_settings(user_id: i64, feed_url: str, category_id: i64, free: std.sync.Semaphore) -> Option<str> needs { sql.Db, sql.pg.Pg, std.Log } {
+    if feed_url == "" || category_id <= 0 { return .Some("The URL and the category are mandatory.") }
+    if miniflux_blood.validator.mistake_in_feed_url(feed_url) is .Some(mistake) { return .Some(mistake) }
+    let is_taken = free.with_permit(1) { miniflux_blood.storage.has_feed_url(user_id, feed_url) }
+    if is_taken { return .Some("This feed already exists.") }
+    mistake_in_category(user_id, category_id, free)
+}
+
+priv fn mistake_in_category(user_id: i64, category_id: i64, free: std.sync.Semaphore) -> Option<str> needs { sql.Db, sql.pg.Pg, std.Log } {
+    let found = free.with_permit(1) { try miniflux_blood.storage.has_category(user_id, category_id) }
+    if found is .Err(failure) { std.Log.error("validator: unable to check if feed category exists", [.Int("user_id", user_id), .Int("category_id", category_id), .Str("error", failure.message)]) }
+    if found is .Ok(true) { .None } else { .Some(NO_CATEGORY) }
+}
+
+priv fn settings_in(wanted: miniflux_blood.json_input.Fields, category_id: i64) -> miniflux_blood.storage.FeedSettings {
+    miniflux_blood.storage.FeedSettings {
+        category_id,
+        user_agent: wanted.text("user_agent") ?? "",
+        cookie: wanted.text("cookie") ?? "",
+        username: wanted.text("username") ?? "",
+        password: wanted.text("password") ?? "",
+        proxy_url: wanted.text("proxy_url") ?? "",
+        scraper_rules: wanted.text("scraper_rules") ?? "",
+        rewrite_rules: wanted.text("rewrite_rules") ?? "",
+        urlrewrite_rules: wanted.text("urlrewrite_rules") ?? "",
+        blocklist_rules: wanted.text("blocklist_rules") ?? "",
+        keeplist_rules: wanted.text("keeplist_rules") ?? "",
+        block_filter_entry_rules: wanted.text("block_filter_entry_rules") ?? "",
+        keep_filter_entry_rules: wanted.text("keep_filter_entry_rules") ?? "",
+        crawler: wanted.flag("crawler") ?? false,
+        disabled: wanted.flag("disabled") ?? false,
+        no_media_player: wanted.flag("no_media_player") ?? false,
+        ignore_entry_updates: wanted.flag("ignore_entry_updates") ?? false,
+        ignore_http_cache: wanted.flag("ignore_http_cache") ?? false,
+        allow_self_signed_certificates: wanted.flag("allow_self_signed_certificates") ?? false,
+        fetch_via_proxy: wanted.flag("fetch_via_proxy") ?? false,
+        hide_globally: wanted.flag("hide_globally") ?? false,
+        disable_http2: wanted.flag("disable_http2") ?? false,
+    }
 }
 
 priv fn changed_feed(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user_id: i64, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply
@@ -104,11 +188,7 @@ priv fn mistake_in_feed(user_id: i64, id: i64, changes: miniflux_blood.json_inpu
         if is_taken { return .Some("This feed already exists.") }
     }
     if miniflux_blood.validator.mistake_in_site(changes) is .Some(mistake) { return .Some(mistake) }
-    if changes.whole("category_id") is .Some(category_id) {
-        let found = free.with_permit(1) { try miniflux_blood.storage.has_category(user_id, category_id) }
-        if found is .Err(failure) { std.Log.error("validator: unable to check if feed category exists", [.Int("user_id", user_id), .Int("category_id", category_id), .Str("error", failure.message)]) }
-        if found is .Ok(false) | .Err(_) { return .Some("This category does not exist or does not belong to this user.") }
-    }
+    if changes.whole("category_id") is .Some(category_id) && mistake_in_category(user_id, category_id, free) is .Some(mistake) { return .Some(mistake) }
     miniflux_blood.validator.mistake_in_feed_rules(changes)
 }
 

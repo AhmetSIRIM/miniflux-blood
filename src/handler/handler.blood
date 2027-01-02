@@ -1,0 +1,112 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Brings a feed from its server into the database.
+namespace miniflux_blood.handler
+
+/// Why a feed was not created.
+@derive(Eq, Show)
+pub enum Error {
+    /// What the feed or its server did. It has no secrets, so the user can read it.
+    Refused { reason: str },
+    /// The database or the computer. The reason is only for the log.
+    Broken { reason: str },
+    /// Others were worked on for too long.
+    Busy,
+}
+
+/// Fetches the feed, cleans its entries and stores both. Returns the id of the feed.
+///
+/// This waits for one of the connections to the database that `free` counts whenever it needs one, and keeps none while it
+/// waits for the other server or works on the entries. The latter needs a processor, so it waits for a turn of the user.
+pub fn create_feed(user: miniflux_blood.storage.User, feed_url: str, settings: miniflux_blood.storage.FeedSettings, fetching: miniflux_blood.fetch.Settings, free: std.sync.Semaphore, turns: Turns) -> i64
+    needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs } fails { Error }
+{
+    std.Log.debug("Begin feed creation process", [
+        .Int("user_id", user.id), .Str("feed_url", miniflux_blood.url.redacted(feed_url)), .Str("proxy_url", miniflux_blood.url.redacted(settings.proxy_url)),
+    ])
+    let category = free.with_permit(1) { try miniflux_blood.storage.has_category(user.id, settings.category_id) }
+    match category { .Ok(true) => (), .Ok(false) => fail Error.Refused { reason: "fetcher: category not found" }, .Err(failure) => fail Error.Broken { reason: failure.message.clone() } }
+    let document = miniflux_blood.fetch.fetch(feed_url, options_of(settings), fetching) catch {
+        e => {
+            std.Log.warn("Unable to fetch feed", [.Str("feed_url", miniflux_blood.url.redacted(feed_url)), .Str("error", e.describe())])
+            fail Error.Refused { reason: e.describe() }
+        },
+    }
+    let is_known = free.with_permit(1) { miniflux_blood.storage.has_feed_url(user.id, document.address) }
+    if is_known { fail Error.Refused { reason: "fetcher: duplicated feed" } }
+    let worked = turns.with_turn(user.id) { try cleaned(document, processing_of(user, settings)) }
+    let feed = match move worked { .Some(.Ok(feed)) => feed, .Some(.Err(failure)) => fail failure, .None => fail Error.Busy }
+    let cache = miniflux_blood.storage.CacheHeaders { etag: document.etag.clone(), last_modified: document.last_modified.clone() }
+    let stored = free.with_permit(1) { try miniflux_blood.storage.create_feed(user.id, feed, settings, cache) }
+    let id = match stored { .Ok(id) => id, .Err(failure) => fail Error.Broken { reason: failure.message } }
+    store_entries(user.id, id, feed.entries, free)?
+    std.Log.debug("Created feed", [.Int("user_id", user.id), .Int("feed_id", id), .Str("feed_url", miniflux_blood.url.redacted(feed.feed_url))])
+    id
+}
+
+/// Reads the feed in the document and changes its entries for the user.
+priv fn cleaned(document: miniflux_blood.fetch.Document, settings: miniflux_blood.processor.Settings) -> miniflux_blood.feed.Feed needs { std.Log, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let feed = parsed(document)?
+    // What the feed says about its own address does not count.
+    feed.feed_url = document.address.clone()
+    provide { WarningsToLog } { miniflux_blood.processor.process(mut feed, settings) }
+    feed
+}
+
+/// Stores those of the entries that are new, each on its own. As in Miniflux, those before a failure stay.
+priv fn store_entries(user_id: i64, feed_id: i64, entries: [miniflux_blood.feed.Entry], free: std.sync.Semaphore) needs { sql.Db, sql.pg.Pg } fails { Error } {
+    for entry in entries {
+        let outcome = free.with_permit(1) { try miniflux_blood.storage.add_entry(user_id, feed_id, entry) }
+        if outcome is .Err(failure) { fail Error.Broken { reason: failure.message } }
+    }
+}
+
+/// How a feed with these settings is fetched.
+pub fn options_of(settings: miniflux_blood.storage.FeedSettings) -> miniflux_blood.fetch.Options {
+    miniflux_blood.fetch.Options {
+        user_agent: settings.user_agent.clone(), cookie: settings.cookie.clone(), username: settings.username.clone(), password: settings.password.clone(),
+        proxy_url: settings.proxy_url.clone(), uses_proxy: settings.fetch_via_proxy,
+    }
+}
+
+/// How the entries of a feed with these settings are changed for the user.
+priv fn processing_of(user: miniflux_blood.storage.User, settings: miniflux_blood.storage.FeedSettings) -> miniflux_blood.processor.Settings {
+    miniflux_blood.processor.Settings {
+        rules: miniflux_blood.filter.RuleTexts {
+            user_block: user.block_filter_entry_rules.clone(), feed_block: settings.block_filter_entry_rules.clone(),
+            user_keep: user.keep_filter_entry_rules.clone(), feed_keep: settings.keep_filter_entry_rules.clone(),
+            blocklist: settings.blocklist_rules.clone(), keeplist: settings.keeplist_rules.clone(),
+        },
+        address_rule: settings.urlrewrite_rules.clone(), opens_new_tab: user.open_external_links_in_new_tab, shows_reading_time: user.show_reading_time,
+        reading_speed: user.default_reading_speed, cjk_reading_speed: user.cjk_reading_speed,
+    }
+}
+
+priv fn parsed(document: miniflux_blood.fetch.Document) -> miniflux_blood.feed.Feed needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let zones = miniflux_blood.date.Zones.load() catch { _ => fail Error.Broken { reason: "cannot read the time zones of the system" } }
+    let now = miniflux_blood.date.Moment.of(std.sys.Clock.wall())
+    let source = match miniflux_blood.parser.format_of(document.content) {
+        .Atom => if miniflux_blood.atom.is_version_03(document.content) { "atom: unable to parse Atom 0.3 feed" } else { "atom: unable to parse Atom 1.0 feed" },
+        .Json => "json: unable to parse feed",
+        .Rdf => "rdf: unable to parse feed",
+        .Rss => "rss: unable to parse feed",
+        .Unknown => "",
+    }
+    miniflux_blood.parser.parse(document.content.clone(), miniflux_blood.feed.Setting { address: document.address.clone(), now, zones }) catch {
+        miniflux_blood.parser.UnknownFormat {} => fail Error.Refused { reason: "parser: unable to detect feed format" },
+        miniflux_blood.json.Error { message } => fail Error.Refused { reason: "$source: $message" },
+        miniflux_blood.xml.Error { message, line } => fail Error.Refused { reason: "$source: line $line: $message" },
+    }
+}
+
+/// Brings the warnings of the parts that write them to the standard error into the log of the server, which can be elsewhere
+/// and never waits for its reader.
+priv layer WarningsToLog: std.sys.Stdio needs { std.Log } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.Log.warn(miniflux_blood.text.from_bytes(bytes)) }
+    fn eprintln(line: str) { std.Log.warn(line) }
+    fn is_tty(_fd: i32) -> bool { false }
+}

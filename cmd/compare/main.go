@@ -97,14 +97,9 @@ var brotliFeed = func() []byte {
 }()
 
 func run(ours, theirs string, damaged int, seed uint64, update bool, extra []string) error {
-	sampleFiles, err := filepath.Glob(filepath.Join(samples, "*"))
+	sampleFiles, err := filesOfSamples()
 	if err != nil {
 		return err
-	}
-	// The stored results are next to the samples.
-	sampleFiles = slices.DeleteFunc(sampleFiles, func(file string) bool { return filepath.Ext(file) == ".json" })
-	if len(sampleFiles) == 0 {
-		return errors.New("no samples in " + samples)
 	}
 	feeds := map[string][]byte{}
 	for _, file := range append(slices.Clone(sampleFiles), extra...) {
@@ -124,7 +119,7 @@ func run(ours, theirs string, damaged int, seed uint64, update bool, extra []str
 	if err != nil {
 		return err
 	}
-	server := &http.Server{Handler: routes(feeds)}
+	server := &http.Server{Handler: routes(address, feeds)}
 	go func() {
 		if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
 			log.Fatal("compare: ", err)
@@ -161,6 +156,19 @@ func run(ours, theirs string, damaged int, seed uint64, update bool, extra []str
 		return store(theirs, "http://"+address, sampleFiles)
 	}
 	return nil
+}
+
+func filesOfSamples() ([]string, error) {
+	files, err := filepath.Glob(filepath.Join(samples, "*"))
+	if err != nil {
+		return nil, err
+	}
+	// The stored results are next to the samples.
+	files = slices.DeleteFunc(files, func(file string) bool { return filepath.Ext(file) == ".json" })
+	if len(files) == 0 {
+		return nil, errors.New("no samples in " + samples)
+	}
+	return files, nil
 }
 
 func compareAll(ours, theirs, base string, paths []string) (differences, refused int, err error) {
@@ -389,7 +397,8 @@ var answers = []string{
 	"/status/429", "/status/500", "/status/503", "/hang-up", "/missing-page", "/spaced/a b", "/spaced/é?q=ü", "/spaced/a%2fb", "/spaced/%7Ea", "/%zz",
 }
 
-func routes(feeds map[string][]byte) http.Handler {
+// routes serves the feeds and the answers at this host.
+func routes(host string, feeds map[string][]byte) *http.ServeMux {
 	const limit = 15 * 1024 * 1024
 	mux := http.NewServeMux()
 	page := func(path string, handler http.HandlerFunc) { mux.HandleFunc(path, handler) }
@@ -446,7 +455,7 @@ func routes(feeds map[string][]byte) http.Handler {
 		}
 		w.WriteHeader(http.StatusFound)
 	}
-	targets := []string{"/spaced/a b", "/spaced/a[1]", "/spaced/\xe9", "/short-feed#new", "short-feed", "//" + address + "/short-feed", "\\short-feed"}
+	targets := []string{"/spaced/a b", "/spaced/a[1]", "/spaced/\xe9", "/short-feed#new", "short-feed", "//" + host + "/short-feed", "\\short-feed"}
 	page("/redirect-to/{number}", func(w http.ResponseWriter, r *http.Request) {
 		var number int
 		if _, err := fmt.Sscan(r.PathValue("number"), &number); err != nil || number < 0 || number >= len(targets) {
@@ -456,7 +465,7 @@ func routes(feeds map[string][]byte) http.Handler {
 		goTo(w, targets[number])
 	})
 	page("/redirect-twice", func(w http.ResponseWriter, _ *http.Request) { goTo(w, "/short-feed", "/missing-page") })
-	page("/redirect-signed-in", func(w http.ResponseWriter, _ *http.Request) { goTo(w, "http://ada:a%20b@"+address+"/request") })
+	page("/redirect-signed-in", func(w http.ResponseWriter, _ *http.Request) { goTo(w, "http://ada:a%20b@"+host+"/request") })
 	page("/redirect-cut-off", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", "100")
 		goTo(w, "/request")

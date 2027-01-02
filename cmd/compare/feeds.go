@@ -55,8 +55,10 @@ var preparedFeeds = []string{
 		FROM unnest(ARRAY['a', 'B', 'c', 'Á', 'ä', 'z', 'Y', '_x', '-x', '10', '9', ' space', 'i', 'ı', 'ß', 'ss', 'É', 'e', '<b>&', '日本', '👋', '"', E'line\nbreak']) WITH ORDINALITY t (title, number)`,
 	`INSERT INTO feeds (id, user_id, category_id, title, feed_url, site_url, checked_at, next_check_at) SELECT 8200 + number, 1106, 7051, title, 'https://example.org/' || number, 'https://example.org/', '2025-01-02', '2025-01-02'
 		FROM unnest(ARRAY['b', 'B', 'a', 'A', 'é', 'É', 'i', 'I', 'İ', 'Zz', 'zZ', 'zz']) WITH ORDINALITY t (title, number)`,
-	`INSERT INTO feeds (id, user_id, category_id, title, feed_url, site_url, checked_at, next_check_at, parsing_error_count) SELECT 8300 + n, 1106, 7052, (ARRAY['Comments', 'News', 'a'])[1 + n % 3], 'https://example.org/ties/' || n, 'https://example.org/', '2025-01-02', '2025-01-02', n % 2
-		FROM generate_series(1, 60) n`,
+	`INSERT INTO feeds (id, user_id, category_id, title, feed_url, site_url, checked_at, next_check_at, parsing_error_count, disabled) SELECT 8300 + n, 1106, 7052, (ARRAY['Comments', 'News', 'a', 'NEWS'])[1 + n % 4], 'https://example.org/ties/' || n, 'https://example.org/', '2025-01-02', '2025-01-02', n / 4 % 2, n / 8 % 3 = 0
+		FROM generate_series(1, 96) n`,
+	`INSERT INTO entries (user_id, feed_id, hash, published_at, title, url, status, changed_at, created_at)
+		SELECT 1106, 8300 + n, entry, '2025-01-02', '', '', 'unread', '2025-01-02', '2025-01-02' FROM generate_series(1, 48) n, generate_series(1, n / 24 + 1) entry`,
 	`INSERT INTO entries (user_id, feed_id, hash, published_at, title, url, status, changed_at, created_at)
 		SELECT user_id, feeds.id, name, at, name, 'https://example.org/' || name, status::entry_status, '2025-01-02', '2025-01-02'
 		FROM feeds, (VALUES ('old', '2025-01-02', 'unread'), ('known', '2025-01-02', 'read'), ('last hour', now() - interval '1 hour', 'unread'), ('next hour', now() + interval '1 hour', 'unread'), ('far', '2099-01-01', 'unread')) e (name, at, status)
@@ -71,33 +73,50 @@ var preparedFeeds = []string{
 	`INSERT INTO feed_icons (feed_id, icon_id) VALUES (8031, 9300), (8001, 9001), (8021, 9001), (8002, 9002), (8003, 9003), (8022, 9005), (8006, 9006), (8023, 9200), (8101, 9101), (8102, 9102), (8103, 9103), (8104, 9104), (8105, 9105), (8106, 9106), (8107, 9200)`,
 }
 
-// withoutTies puts feeds that follow each other and have nothing that decides about their order into one that is always the same.
-func withoutTies(body string) string {
+// withoutTies puts feeds that follow each other and have nothing that decides about their order into one that is always the
+// same. More decides about the feeds of a category than about all feeds of a user.
+func (s *side) withoutTies(body string, isCategory bool) (string, error) {
 	var feeds []json.RawMessage
 	if json.Unmarshal([]byte(body), &feeds) != nil {
-		return body
+		return body, nil
 	}
 	type rank struct {
-		Title  string
-		Errors int `json:"parsing_error_count"`
+		Title    string
+		Errors   int `json:"parsing_error_count"`
+		Disabled bool
+		unread   int
 	}
-	rankOf := func(feed json.RawMessage) rank {
-		var found rank
-		if err := json.Unmarshal(feed, &found); err != nil {
-			panic(err)
+	rankOf := func(feed json.RawMessage) (rank, error) {
+		var found struct {
+			rank
+			ID int64
 		}
-		found.Title = strings.ToLower(found.Title)
-		return found
+		if err := json.Unmarshal(feed, &found); err != nil {
+			return rank{}, err
+		}
+		if !isCategory {
+			return rank{Title: strings.ToLower(found.Title), Errors: found.Errors}, nil
+		}
+		// The feeds in an answer do not say how many unread entries they have.
+		err := s.store.QueryRow("SELECT count(*) FROM entries WHERE feed_id = $1 AND status = 'unread'", found.ID).Scan(&found.unread)
+		return found.rank, err
+	}
+	ranks := make([]rank, len(feeds))
+	for at, feed := range feeds {
+		var err error
+		if ranks[at], err = rankOf(feed); err != nil {
+			return "", err
+		}
 	}
 	for from := 0; from < len(feeds); {
 		to := from + 1
-		for to < len(feeds) && rankOf(feeds[to]) == rankOf(feeds[from]) {
+		for to < len(feeds) && ranks[to] == ranks[from] {
 			to++
 		}
 		slices.SortFunc(feeds[from:to], func(a, b json.RawMessage) int { return bytes.Compare(a, b) })
 		from = to
 	}
-	return fmt.Sprintf("%s", feeds)
+	return fmt.Sprintf("%s", feeds), nil
 }
 
 func inJSON(text string) string {

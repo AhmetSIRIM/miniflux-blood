@@ -1,0 +1,178 @@
+/// Lines for requests that take long, so that they do not take the workers of the others.
+namespace miniflux_blood.server
+
+/// How much a line takes. Miniflux has no such limits.
+@derive(Copy)
+pub struct LineLimits {
+    /// How many requests are worked on at once.
+    pub workers: u64,
+    /// How many of them can be from one user, so that the others get their turn.
+    pub workers_per_user: u64,
+    /// How many requests wait. Each of them keeps its body in the memory.
+    pub waiting: u64,
+    pub waiting_per_user: u64,
+    /// How long one waits, in nanoseconds.
+    pub patience: u64,
+}
+
+/// Requests that take long, with workers of their own. Who waits here is logged in and keeps no connection to the database.
+pub struct Line {
+    priv limits: LineLimits,
+    priv state: std.sync.Mutex<LineState>,
+    /// Has a permit for each reason to look for a request: a new one, one that is done, and the end of the line.
+    priv reasons_to_work: std.sync.Semaphore,
+    /// The same for the one who sends those away that wait for too long.
+    priv reasons_to_look: std.sync.Semaphore,
+}
+
+priv struct LineState {
+    priv waiting: Vec<Job>,
+    /// The number of the user for each request that is worked on.
+    priv working: Vec<i64>,
+    /// How many requests have no answer yet.
+    priv unanswered: u64,
+    priv is_closed: bool,
+}
+
+/// A request of a user with its body, and whom the answer is for.
+pub struct Job {
+    pub visit: Visit,
+    pub body: Vec<u8>,
+    pub connection: http.ConnId,
+    /// When the request came.
+    pub came_at: u64,
+}
+
+pub fn Line.new(limits: LineLimits) -> Line {
+    Line {
+        limits, state: std.sync.Mutex.new(LineState { waiting: [], working: [], unanswered: 0, is_closed: false }),
+        reasons_to_work: std.sync.Semaphore.new(0), reasons_to_look: std.sync.Semaphore.new(0),
+    }
+}
+
+pub fn Line.release(move line: Line) {
+    let Line { state, .. } = move line
+    let _ = state.into_inner()
+}
+
+/// Takes the request, or gives it back if too many wait already.
+pub fn Line.take(line: view Line, move job: Job) -> Option<Job> {
+    let user_id = job.visit.user.id
+    let offered: Option<Job> = .Some(move job)
+    if add_to(line.state, user_id, line.limits, mut offered) {
+        line.reasons_to_work.release(1)
+        line.reasons_to_look.release(1)
+    }
+    offered
+}
+
+/// Takes the request out of `offered` if there is a place for it.
+priv fn add_to(state: std.sync.Mutex<LineState>, user_id: i64, limits: LineLimits, mut offered: Option<Job>) -> bool {
+    state.with(|mut state: LineState| -> bool {
+        let of_user = [job.visit.user.id for job in state.waiting if job.visit.user.id == user_id].len()
+        if state.is_closed || state.waiting.len() >= limits.waiting || of_user >= limits.waiting_per_user { return false }
+        let .Some(job) = std.mem.replace(mut offered, .None) else { return false }
+        state.waiting.push(move job)
+        state.unanswered += 1
+        true
+    })
+}
+
+/// Waits for the next request whose user has not too many workers already. Returns none at the end of the line.
+pub fn Line.next(line: view Line) -> Option<Job> {
+    loop {
+        let (job, is_closed) = line.state.with() { mut state =>
+            let job: Option<Job> = .None
+            for at in 0..state.waiting.len() {
+                let user_id = state.waiting[at].visit.user.id
+                if [known for known in state.working if known == user_id].len() < line.limits.workers_per_user {
+                    state.working.push(user_id)
+                    job = (try state.waiting.remove(at)).ok()
+                    break
+                }
+            }
+            (move job, state.is_closed)
+        }
+        if move job is .Some(job) { return .Some(move job) }
+        if is_closed { return .None }
+        line.reasons_to_work.acquire(1)
+    }
+}
+
+/// Says that the request of this user from `next` has its answer.
+pub fn Line.finish(line: view Line, user_id: i64) {
+    line.state.with() { mut state =>
+        for at in 0..state.working.len() { if state.working[at] == user_id && (try state.working.remove(at)) is .Ok(_) { break } }
+        state.unanswered -= 1
+    }
+    line.reasons_to_work.release(1)
+}
+
+/// Waits for a request that has waited for too long. Returns none at the end of the line.
+pub fn Line.next_late(line: view Line) -> Option<Job> needs { std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        let patience = line.limits.patience
+        let (job, rest, is_closed) = line.state.with() { mut state =>
+            // They wait in the order in which they came, but the time counts from before the login.
+            let rest = std.u64.MAX
+            let job: Option<Job> = .None
+            for at in 0..state.waiting.len() {
+                let end = std.u64.saturating_add(state.waiting[at].came_at, patience)
+                if end <= now { job = (try state.waiting.remove(at)).ok(); break }
+                rest = std.num.min(rest, end - now)
+            }
+            (move job, rest, state.is_closed)
+        }
+        if move job is .Some(job) { return .Some(move job) }
+        if is_closed { return .None }
+        if rest == std.u64.MAX { line.reasons_to_look.acquire(1) } else { let _ = line.reasons_to_look.acquire_timeout(1, std.time.nanos(rest)) }
+    }
+}
+
+/// Says that the request from `next_late` has its answer.
+pub fn Line.finish_late(line: view Line) { line.state.with() { mut state => state.unanswered -= 1 } }
+
+pub fn Line.in_flight(line: view Line) -> u64 { line.state.with() { mut state => state.unanswered } }
+
+/// Takes no more requests. Those that wait still get their turn.
+pub fn Line.close(line: view Line) {
+    line.state.with() { mut state => state.is_closed = true }
+    line.reasons_to_work.release(line.limits.workers)
+    line.reasons_to_look.release(1)
+}
+
+/// How many workers each kind of request has, for each address.
+@derive(Copy)
+pub struct WorkerCounts { pub pages: u64, pub passwords: u64, pub probes: u64, pub fetches: u64, pub checks: u64 }
+
+/// Shares at most `limit` threads, of which two send those away that wait for too long. With less than one for each kind of
+/// request, there are more threads than `limit`.
+///
+/// Miniflux has no limit for the requests that it works on, but each of them waits for a connection to the database or for a
+/// processor, which checks a password. With both, as many passwords are checked at once as Miniflux does, and they do not
+/// take the place of a request that has a key.
+pub fn worker_counts(limit: u64, connections: u64, processors: u64) -> WorkerCounts {
+    let fetches = std.num.clamp(limit / 6, 1, MAX_FETCHES)
+    // Half of the processors stay free for short requests.
+    let checks = std.num.clamp(limit / 12, 1, std.num.max(processors / 2, 2))
+    let probes = std.num.clamp(limit / 12, 1, MAX_PROBES)
+    let rest = std.u64.saturating_sub(limit, fetches + checks + probes + 2)
+    let for_hashes = std.num.min(processors, rest / 3)
+    let pages = std.num.clamp((rest - for_hashes) / 2, 1, std.num.max(connections, 1))
+    WorkerCounts { pages, passwords: pages + for_hashes, probes, fetches, checks }
+}
+
+/// How many checks of the database run at once. Another one waits, but not for longer than a check may take.
+priv const MAX_PROBES: u64 = 4
+
+/// How many feeds are fetched at once. Each of them can need as much memory as a large feed, for as long as its server takes.
+priv const MAX_FETCHES: u64 = 16
+
+/// The limits of a line with this many workers. A user can have a part of them, and half of the places to wait.
+priv fn line_limits(workers: u64, part: u64) -> LineLimits {
+    LineLimits { workers, workers_per_user: std.num.max(workers / part, 1), waiting: 32, waiting_per_user: 16, patience: PATIENCE }
+}
+
+/// How long a request waits for the others in front of it, in nanoseconds.
+priv const PATIENCE: u64 = 30_000_000_000

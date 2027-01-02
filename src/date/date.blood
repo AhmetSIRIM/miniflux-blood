@@ -215,6 +215,8 @@ pub fn ZonedMoment.of_clock(text: str) -> Option<ZonedMoment> {
     .Some(ZonedMoment { moment, offset: 0 })
 }
 
+pub fn ZonedMoment.of(moment: Moment) -> ZonedMoment { ZonedMoment { moment, offset: 0 } }
+
 /// Takes what the clock shows as the time in the zone, or in the one of the computer without one. A time that the clock
 /// shows twice when it is set back is the one that Go takes.
 pub fn ZonedMoment.settle_in(mut at: ZonedMoment, zone: Option<time.TimeZone>) needs { std.sys.Clock } {
@@ -226,10 +228,29 @@ pub fn ZonedMoment.settle_in(mut at: ZonedMoment, zone: Option<time.TimeZone>) n
 priv fn offset_in(zone: Option<time.TimeZone>, seconds: i64) -> i64 needs { std.sys.Clock } {
     match zone {
         .Some(known) => known.offset_at(seconds).offset_secs.to_i64(),
-        // A timestamp of Blood has nanoseconds in 64 bits, which is not enough for every year.
-        .None => std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.num.clamp(seconds, -9_000_000_000, 9_000_000_000) * 1_000_000_000 }) ?? 0,
+        // A timestamp of Blood has nanoseconds in 64 bits, which is not enough for every year. Before the first of them, each
+        // zone had one offset only.
+        .None => std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.num.max(in_known_year(seconds), -9_000_000_000) * 1_000_000_000 }) ?? 0,
     }
 }
+
+/// Returns the same time of a year with the same calendar that a timestamp can have, if it cannot have the one of the time.
+/// The rules for summer time repeat themselves with the calendar.
+priv fn in_known_year(seconds: i64) -> i64 {
+    let day = seconds.div_floor(86_400)
+    if day < first_day(LAST_KNOWN_YEAR + 1) { return seconds }
+    let year = std.time.civil_from_days(std.num.min(day, std.time.CIVIL_MAX_DAY)).year
+    // No century is among them, so they have every calendar that there is.
+    for known in LAST_KNOWN_YEAR - 27..=LAST_KNOWN_YEAR {
+        let distance = first_day(year) - first_day(known)
+        if distance % 7 == 0 && std.time.is_leap(known) == std.time.is_leap(year) { return seconds - distance * 86_400 }
+    }
+    seconds
+}
+
+priv const LAST_KNOWN_YEAR: i32 = 2254
+
+priv fn first_day(year: i32) -> i64 { std.time.days_from_civil(std.time.Date { year, month: 1, day: 1 }) }
 
 /// Whether RFC 3339 has a form for the time.
 pub fn ZonedMoment.is_writable(at: ZonedMoment) -> bool { at.moment.seconds + at.offset < 253_402_300_800 }
@@ -239,8 +260,11 @@ pub fn ZonedMoment.for_database(at: ZonedMoment) -> str {
     let shown = Moment { seconds: at.moment.seconds + at.offset, nanos: at.moment.nanos }.text()
     let size = at.offset.abs()
     let offset = "${if at.offset < 0 { "-" } else { "+" }}${padded(size / 3600, 2)}:${padded(size / 60 % 60, 2)}:${padded(size % 60, 2)}"
-    let clock = shown[0..shown.len() - 1]
-    if clock.starts_with("0000-") { "0001${clock[4..clock.len()]}$offset BC" } else { "$clock$offset" }
+    let is_negative = shown.starts_with("-")
+    let clock = shown[(if is_negative { 1 } else { 0 })..shown.len() - 1].clone()
+    let .Some((year, rest)) = miniflux_blood.text.cut(clock, "-") else { return "$clock$offset" }
+    let .Some(number): Option<i64> = try std.num.parse_i64(year) else { return "$clock$offset" }
+    if is_negative || number == 0 { "${padded(number + 1, 4)}-$rest$offset BC" } else { "$clock$offset" }
 }
 
 impl std.Json for ZonedMoment {

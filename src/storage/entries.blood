@@ -55,3 +55,117 @@ pub fn mark_all_as_read(user_id: i64) needs { sql.Db, sql.pg.Pg, std.Log } fails
     let count = sql.exec(query, [sql.text("read"), sql.int(user_id), sql.text("unread")]) catch { e => fail Failure { message: "store: unable to mark all entries as read: ${miniflux_blood.database.reason(e, query)}" } }
     std.Log.debug("Marked all entries as read", [.Int("user_id", user_id), .Int("nb_entries", count)])
 }
+
+/// Stores an entry with its enclosures, or nothing at all. Returns whether it is new: an entry that the feed has already
+/// stays as it is, and one that was removed after some time does not come back.
+pub fn add_entry(user_id: i64, feed_id: i64, entry: miniflux_blood.feed.Entry) -> bool needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let has_started = false
+    try {
+        sql.tx_write<bool> { mut tx =>
+            has_started = true
+            provide { sql.InTx(tx.id()) } { if has_entry(feed_id, entry.hash)? { false } else { create_entry(user_id, feed_id, entry)? } }
+        }?
+    } catch {
+        Failure { message } => fail Failure { message },
+        e => fail Failure { message: "store: unable to ${if has_started { "commit" } else { "start" }} transaction: ${miniflux_blood.database.reason(e, "")}" },
+    }
+}
+
+priv fn has_entry(feed_id: i64, hash: str) -> bool needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "SELECT true FROM entries WHERE feed_id=$$1 AND hash=$$2 LIMIT 1"
+    let found = sql.scalar_opt<bool>(query, [sql.int(feed_id), sql.text(hash)]) catch { e => fail Failure { message: "store: unable to check if entry exists: ${miniflux_blood.database.reason(e, query)}" } }
+    found is .Some(_)
+}
+
+/// Returns false if the entry was removed after some time.
+priv fn create_entry(user_id: i64, feed_id: i64, entry: miniflux_blood.feed.Entry) -> bool needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"
+		INSERT INTO entries
+			(
+				title,
+				hash,
+				url,
+				comments_url,
+				published_at,
+				content,
+				author,
+				user_id,
+				feed_id,
+				reading_time,
+				changed_at,
+				document_vectors,
+				tags,
+				language
+			)
+		SELECT
+			$1,
+			$2,
+			$3,
+			$4,
+			$5,
+			$6,
+			$7,
+			$8,
+			$9,
+			$10,
+			now(),
+			setweight(to_tsvector($11), 'A') || setweight(to_tsvector($12), 'B'),
+			$13,
+			$14
+		WHERE NOT EXISTS (
+			SELECT 1 FROM entry_tombstones WHERE feed_id=$9 AND hash=$2
+		)
+		RETURNING
+			id
+	"
+    let arguments = [
+        sql.text(entry.title), sql.text(entry.hash), sql.text(entry.url), sql.text(entry.comments_url),
+        sql.text(miniflux_blood.date.ZonedMoment.of(entry.published_at).for_database()), sql.text(entry.content), sql.text(entry.author),
+        sql.int(user_id), sql.int(feed_id), sql.int(entry.reading_time),
+        sql.text(searchable(entry.title, SEARCHABLE_TITLE)), sql.text(searchable(entry.content, SEARCHABLE_CONTENT)),
+        sql.text(pg.encode_text_array([.Some(tag.clone()) for tag in entry.tags])), sql.text(entry.language),
+    ]
+    let found = sql.scalar_opt<i64>(query, arguments) catch {
+        e => fail Failure { message: "store: unable to create entry ${miniflux_blood.log.quoted(miniflux_blood.url.redacted(entry.url))} (feed #$feed_id): ${miniflux_blood.database.reason(e, query)}" },
+    }
+    let .Some(id) = found else { return false }
+    for enclosure in entry.enclosures { create_enclosure(user_id, id, enclosure)? }
+    true
+}
+
+/// How many bytes of an entry can be searched. The index of PostgreSQL has less than 1 MiB for both, with the places of the
+/// words.
+priv const SEARCHABLE_TITLE: u64 = 200_000
+priv const SEARCHABLE_CONTENT: u64 = 500_000
+
+/// Returns the start of a text that is not shorter than `limit`. Like Miniflux, this ends before the last character if that
+/// one is not ASCII, also if all of it would fit.
+priv fn searchable(text: str, limit: u64) -> str {
+    if text.len() < limit { return text.clone() }
+    let end = limit - 1
+    while end > 0 {
+        end -= 1
+        let byte = text.byte(end)
+        if byte < 0x80 { return text[0..end + 1].clone() }
+        if byte >= 0xc0 { return text[0..end].clone() }
+    }
+    ""
+}
+
+/// Stores a file of an entry, unless it has no address or the entry has one with the same.
+priv fn create_enclosure(user_id: i64, entry_id: i64, enclosure: miniflux_blood.feed.Enclosure) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let address = miniflux_blood.text.trim(enclosure.url)
+    if address == "" { return }
+    let query = r"
+		INSERT INTO enclosures
+			(url, size, mime_type, entry_id, user_id, media_progression)
+		VALUES
+			($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (user_id, entry_id, sha256(url::bytea)) DO NOTHING
+		RETURNING
+			id
+	"
+    let _ = sql.scalar_opt<i64>(query, [sql.text(address), sql.int(enclosure.size), sql.text(enclosure.mime_type), sql.int(entry_id), sql.int(user_id), sql.int(0)]) catch {
+        e => fail Failure { message: "store: unable to create enclosure: ${miniflux_blood.database.reason(e, query)}" },
+    }
+}

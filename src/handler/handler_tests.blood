@@ -1,0 +1,229 @@
+namespace miniflux_blood.handler
+
+/// Knows no mistake of the database server.
+priv layer StubPg: sql.pg.Pg {
+    fn begin_with(_options: pg.TxOptions) -> u64 fails { sql.Error } { fail .Internal }
+    fn notify(_channel: str, _payload: str) fails { sql.Error } { fail .Internal }
+    fn stats() -> pool.Stats { pool.Stats { idle: 0, in_use: 0, max_size: 0, hits: 0, misses: 0, evicted_idle: 0, evicted_lifetime: 0, invalidated: 0, rejected_full: 0 } }
+    fn last_server_error() -> Option<pg.ServerError> { .None }
+    fn clear_stmt_caches() {}
+}
+
+/// An entry with a script, one that a rule blocks, and one without an address.
+priv const FEED: str = "<rss version=\"2.0\"><channel><title>T</title><atom:link xmlns:atom=\"http://www.w3.org/2005/Atom\" rel=\"self\" href=\"https://self.example/\"/><link>https://site.example/</link><item><title>New</title><link>/new?utm_source=x</link><category>a</category><enclosure url=\"https://site.example/a.mp3\" length=\"5\" type=\"audio/mpeg\"/><description>&lt;script&gt;bad&lt;/script&gt;&lt;p onclick=x&gt;good</description></item><item><title>Advert</title><link>/advert</link></item><item><title>Old</title><link>/old</link></item></channel></rss>"
+
+priv fn user() -> miniflux_blood.storage.User {
+    miniflux_blood.storage.User {
+        id: 3, username: "ada", theme: "", language: "", timezone: "", entry_direction: "", entry_order: "", stylesheet: "", custom_js: "", external_font_hosts: "", google_id: "", openid_connect_id: "", entries_per_page: 100,
+        gesture_nav: "", last_login_at: .None, display_mode: "", default_reading_speed: 265, cjk_reading_speed: 500, default_home_page: "", categories_sorting_order: "", media_playback_rate: "1",
+        block_filter_entry_rules: "EntryTitle=Advert", keep_filter_entry_rules: "", mark_read_on_view: true, mark_read_on_media_player_completion: false, always_open_external_links: false, open_external_links_in_new_tab: true,
+        keyboard_shortcuts: true, show_reading_time: true, entry_swipe: true, is_admin: false,
+    }
+}
+
+priv fn rows(value: Option<sql.Val>) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    if value is .Some(found) { items.push(sql.Record { vals: [found.clone()] }) }
+    sql.Rows { columns: ["id"], items }
+}
+
+priv fn created(feed_url: str, settings: miniflux_blood.storage.FeedSettings, free: view std.sync.Semaphore, fetching: miniflux_blood.fetch.Settings = miniflux_blood.fetch.Settings {}) -> str
+    needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs }
+{
+    let turns = Turns.new(1, 1, 0)
+    defer turns.release()
+    match try create_feed(user(), feed_url, settings, fetching, free, turns) { .Ok(id) => "$id", .Err(.Refused { reason }) => "refused: $reason", .Err(.Broken { reason }) => "broken: $reason", .Err(.Busy) => "busy" }
+}
+
+priv fn answer_with(status: u16, body: str) needs { http.ClientStubCtrl } { http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, body: std.bytes.of_str(body) })) }
+
+/// The database has the category, and whether it has a feed with the address.
+priv fn know(has_feed: bool) needs { sql.RecorderCtrl } {
+    sql.RecorderCtrl.reset()
+    sql.RecorderCtrl.push_rows(rows(.Some(sql.bool(true))))
+    sql.RecorderCtrl.push_rows(rows(if has_feed { .Some(sql.bool(true)) } else { .None }))
+}
+
+test "a feed is stored with its entries, the oldest one first, and nothing in them is harmful" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        answer_with(200, FEED)
+        know(false)
+        sql.RecorderCtrl.push_rows(rows(.Some(sql.int(7))))
+        for id in [8i64, 9] {
+            sql.RecorderCtrl.push_begin(1)
+            sql.RecorderCtrl.push_rows(rows(.None))
+            sql.RecorderCtrl.push_rows(rows(.Some(sql.int(id))))
+            if id == 9 { sql.RecorderCtrl.push_rows(rows(.None)) }
+            sql.RecorderCtrl.push_commit_ok()
+        }
+        let free = std.sync.Semaphore.new(1)
+        assert created("https://feeds.example/rss", miniflux_blood.storage.FeedSettings { category_id: 4, crawler: true }, free) == "7"
+        assert free.try_acquire(1)
+        let stored: Vec<str> = []
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Query { sql: query, params } | .Returning { sql: query, params } | .TxQuery { sql: query, params, .. } | .TxReturning { sql: query, params, .. } {
+                if query.contains("INTO feeds") { assert params[0] == sql.text("https://feeds.example/rss") && params[3] == sql.int(4) && params[4] == sql.int(3) && params[7] == sql.bool(true) }
+                if query.contains("INTO entries") {
+                    for at in [2u64, 5, 12] { if params[at] is .Text(text) { stored.push(text.clone()) } }
+                    assert params[11] == params[5]
+                }
+            }
+        }
+        assert stored == ["https://site.example/old", "", "{}", "https://site.example/new", "<p>good</p>", "{a}"]
+    }
+}
+
+test "what a server does wrong is told, and nothing is stored" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let free = std.sync.Semaphore.new(1)
+        for (status, body, expected) in [
+            (404u16, "x", "refused: fetcher: resource not found (404 status code)"), (200, "", "refused: fetcher: empty response body"), (200, "<html></html>", "refused: parser: unable to detect feed format"),
+            (200, "<rss><channel>", "refused: rss: unable to parse feed: "), (200, "<feed xmlns='http://www.w3.org/2005/Atom'><entry>", "refused: atom: unable to parse Atom 1.0 feed: "),
+            (200, "<feed version='0.3'><entry>", "refused: atom: unable to parse Atom 0.3 feed: "), (200, "{", "refused: json: unable to parse feed: "),
+            (200, "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><item>", "refused: rdf: unable to parse feed: "),
+        ] {
+            answer_with(status, body)
+            know(false)
+            assert created("https://feeds.example/rss", miniflux_blood.storage.FeedSettings { category_id: 4 }, free).starts_with(expected)
+            for call in sql.RecorderCtrl.calls() { assert !"$call".contains("INSERT") }
+        }
+    }
+}
+
+test "the address after the redirects cannot be there twice" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "/new")?
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url("https://feeds.example/old"), reply: .Ok { status: 301, headers } })
+        answer_with(200, FEED)
+        know(true)
+        assert created("https://feeds.example/old", miniflux_blood.storage.FeedSettings { category_id: 4 }, std.sync.Semaphore.new(1)) == "refused: fetcher: duplicated feed"
+        let calls = sql.RecorderCtrl.calls()
+        assert "${calls[1]}".contains("https://feeds.example/new")
+    }
+}
+
+test "a category that is gone stops everything before a request is sent" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        sql.RecorderCtrl.push_rows(rows(.None))
+        assert created("https://feeds.example/rss", miniflux_blood.storage.FeedSettings { category_id: 4 }, std.sync.Semaphore.new(1)) == "refused: fetcher: category not found"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+/// What a feed gets from a server that cannot be reached.
+priv fn unreachable(free: view std.sync.Semaphore) -> str {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, sql.Recorder(.Postgres), StubPg, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { SaboteurClient(free) } {
+            know(false)
+            created("https://feeds.example/rss", miniflux_blood.storage.FeedSettings { category_id: 4 }, free)
+        }
+    }
+}
+
+test "nobody waits for a connection to the database while a server answers" {
+    assert unreachable(std.sync.Semaphore.new(1)).contains("1 free")
+}
+
+/// Fails every request, with the number of connections to the database that somebody else can have.
+priv layer SaboteurClient(free: std.sync.Semaphore): http.Client needs { http.Client } {
+    fn open(request: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        fail http.ClientError.Request { method: request.method, url: request.url.clone(), kind: .Connect { detail: "${free.available_permits()} free" } }
+    }
+    ..
+}
+
+test "the log and the reasons have none of the secrets of a feed" {
+    let settings = miniflux_blood.storage.FeedSettings { category_id: 4, username: "secret1", password: "secret2", cookie: "secret3", proxy_url: "http://ada:secret4@proxy.example", user_agent: "secret5" }
+    for uses_proxy in [true, false] {
+        provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Sim, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let used = miniflux_blood.storage.FeedSettings { category_id: 4, username: settings.username.clone(), password: settings.password.clone(), cookie: settings.cookie.clone(), user_agent: settings.user_agent.clone(), proxy_url: if uses_proxy { settings.proxy_url.clone() } else { "" } }
+            for status in [500u16, 200] {
+                answer_with(status, FEED)
+                know(false)
+                assert !created("https://ada:secret6@feeds.example/rss?token=secret7", used, std.sync.Semaphore.new(1)).contains("secret")
+            }
+            let records = "${std.sim.Log.records()}"
+            assert records.contains("Begin feed creation process") && records.contains("Unable to fetch feed")
+            assert !records.contains("secret")
+        }
+    }
+}
+
+/// Tries to create a feed whose addresses have passwords, and returns the outcome. It fails if the log or the outcome has one.
+/// The database answers this many queries and then fails.
+priv fn outcome_without_passwords(address: str, move reply: http.StubReply, queries: u64) -> str needs { std.sys.Clock, std.sys.Fs } fails { http.InvalidHeader } {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Sim, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "https://eve:hidden2@feeds.example/rss?token=hidden3")?
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url("https://feeds.example/old"), reply: .Ok { status: 301, headers } })
+        http.ClientStubCtrl.set_default_reply(.Some(move reply))
+        let known = [rows(.Some(sql.bool(true))), rows(.None), rows(.Some(sql.int(7)))]
+        for at in 0..queries { sql.RecorderCtrl.push_rows(known[at]) }
+        sql.RecorderCtrl.push_rows_err(.Usage)
+        let outcome = created(address, miniflux_blood.storage.FeedSettings { category_id: 4, username: "eve", password: "hidden4" }, std.sync.Semaphore.new(1))
+        assert !outcome.contains("hidden") && !"${std.sim.Log.records()}".contains("hidden")
+        outcome
+    }
+}
+
+test "no failure shows a password in an address" {
+    provide { std.sys.Host } {
+        for address in ["https://ada:hidden1@feeds.example/rss?token=hidden1", "https://ada:hidden1@feeds.example/old"] {
+            let failures: Vec<(http.RequestError, str)> = [
+                (.Dns { host: "feeds.example", detail: "no such host" }, "no such host"), (.Connect { detail: "connection refused" }, "connection refused"), (.Timeout { phase: .Total }, "context deadline exceeded"),
+                (.PrivateAddress { host: "feeds.example", addr: "10.0.0.1" }, "10.0.0.1"),
+                (.InvalidUrl { detail: "bad url: https://feeds.example/rss?token=hidden1" }, "invalid address"), (.Downgrade { target: "http://ada:hidden1@feeds.example/" }, "invalid address"),
+                (.BadRedirect { detail: "https://feeds.example/rss?token=hidden1" }, "invalid address"), (.InvalidHeader { err: .BadNameByte { name: "hidden4", at: 0, byte: 32 } }, "malformed HTTP response"),
+            ]
+            for (kind, expected) in move failures {
+                let outcome = outcome_without_passwords(address, .Err { kind }, 2)?
+                assert outcome.starts_with("refused: fetcher: Get \"https://") && outcome.contains(expected)
+            }
+            assert outcome_without_passwords(address, .Ok { status: 404 }, 2)? == "refused: fetcher: resource not found (404 status code)"
+            assert outcome_without_passwords(address, .BodyErr { kind: .InvalidUrl { detail: "bad url: https://feeds.example/rss?token=hidden1" } }, 2)? == "refused: fetcher: unable to read response body: invalid address"
+            for body in ["", "no feed", "<rss><channel>", "{"] { assert outcome_without_passwords(address, .Ok { status: 200, body: std.bytes.of_str(body) }, 2)?.starts_with("refused: ") }
+            for queries in [0u64, 2, 3] { assert outcome_without_passwords(address, .Ok { status: 200, body: std.bytes.of_str(FEED) }, queries)?.starts_with("broken: ") }
+        }
+        assert outcome_without_passwords("https://ada:hidden1@feeds.example:x/", .Ok { status: 200 }, 2)?.contains("invalid address")
+    }
+}
+
+test "a failure of an entry does not show the password in its address" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Sim, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        answer_with(200, "<rss version=\"2.0\"><channel><title>T</title><item><title>a</title><link>https://ada:hidden@site.example/?token=hidden</link></item></channel></rss>")
+        know(false)
+        sql.RecorderCtrl.push_rows(rows(.Some(sql.int(7))))
+        sql.RecorderCtrl.push_begin(1)
+        sql.RecorderCtrl.push_rows(rows(.None))
+        sql.RecorderCtrl.push_rows_err(.Usage)
+        let outcome = created("https://feeds.example/rss", miniflux_blood.storage.FeedSettings { category_id: 4 }, std.sync.Semaphore.new(1))
+        assert outcome.starts_with("broken: store: unable to create entry \"https://ada:xxxxx@site.example/?token=xxxxx\" (feed #7): ") && !"${std.sim.Log.records()}".contains("hidden")
+    }
+}
+
+test "what the database cannot hold is not stored in another form" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for name in ["ETag", "Last-Modified"] {
+            let headers = http.ClientHeaders.new()
+            headers.set_bytes(name, b"\"\xff\"")?
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, headers, body: std.bytes.of_str(FEED) }))
+            know(false)
+            sql.RecorderCtrl.push_rows_err(.Usage)
+            assert created("https://feeds.example/rss", miniflux_blood.storage.FeedSettings { category_id: 4 }, std.sync.Semaphore.new(1)).starts_with("broken: store: unable to create feed \"https://feeds.example/rss\": ")
+            for call in sql.RecorderCtrl.calls() { assert !"$call".contains("INSERT") }
+        }
+    }
+}
+
+test "a feed is not read while the user has another turn" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        answer_with(200, FEED)
+        know(false)
+        let turns = Turns.new(2, 1, 0)
+        defer turns.release()
+        let outcome = turns.with_turn(user().id) { try create_feed(user(), "https://feeds.example/rss", miniflux_blood.storage.FeedSettings { category_id: 4 }, miniflux_blood.fetch.Settings {}, std.sync.Semaphore.new(1), turns) }
+        assert outcome is .Some(.Err(.Busy))
+        for call in sql.RecorderCtrl.calls() { assert !"$call".contains("INSERT") }
+    }
+}

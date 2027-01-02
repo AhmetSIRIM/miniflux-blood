@@ -1,0 +1,94 @@
+namespace miniflux_blood.handler
+
+/// The processors for the work on feeds: to check the settings of a new one, and to read and clean what was fetched.
+///
+/// A user has one turn at a time, so whoever sends many feeds only waits for them alone. Miniflux has no such limit.
+pub struct Turns {
+    /// How many users work at once.
+    priv most: u64,
+    /// How long one waits, in nanoseconds.
+    priv patience: u64,
+    priv state: std.sync.Mutex<TurnState>,
+    /// One for each place to wait. It has a permit as soon as it is the turn of the one who waits there.
+    priv calls: Vec<std.sync.Semaphore>,
+}
+
+priv struct TurnState {
+    /// The numbers of the users who have a turn.
+    priv working: Vec<i64>,
+    /// In the order in which they came.
+    priv waiting: Vec<Waiting>,
+}
+
+@derive(Copy)
+priv struct Waiting {
+    priv user_id: i64,
+    priv place: u64,
+    /// Whether the user has the turn, and only does not know it yet.
+    priv is_called: bool,
+}
+
+/// `places` is how many can wait at once.
+pub fn Turns.new(most: u64, places: u64, patience: u64) -> Turns {
+    Turns { most, patience, state: std.sync.Mutex.new(TurnState { working: [], waiting: [] }), calls: [std.sync.Semaphore.new(0) for _ in 0..places] }
+}
+
+pub fn Turns.release(move turns: Turns) {
+    let Turns { state, .. } = move turns
+    let _ = state.into_inner()
+}
+
+/// Does the work when it is the turn of the user, or returns none if that takes too long.
+pub fn Turns.with_turn<R: ?Discard>(turns: view Turns, user_id: i64, body: () -> R from { body }) -> Option<R> {
+    if !turns.take(user_id) { return .None }
+    defer turns.give_back(user_id)
+    .Some(body())
+}
+
+priv fn Turns.take(turns: view Turns, user_id: i64) -> bool {
+    let most = turns.most
+    let places = turns.calls.len()
+    let (has_turn, place) = turns.state.with() { mut state =>
+        // If a turn is free and the user has none, nobody else waits for it.
+        if state.working.len() < most && !state.working.contains(user_id) {
+            state.working.push(user_id)
+            (true, places)
+        } else {
+            let place = free_place(state.waiting, places)
+            if place < places { state.waiting.push(Waiting { user_id, place, is_called: false }) }
+            (false, place)
+        }
+    }
+    if has_turn || place == places { return has_turn }
+    let was_called = turns.calls[place].acquire_timeout(1, std.time.nanos(turns.patience))
+    turns.state.with() { mut state =>
+        for at in 0..state.waiting.len() {
+            if state.waiting[at].place == place && (try state.waiting.remove(at)) is .Ok(known) {
+                // The call can come between the end of the patience and this, and its permit must not stay for the next one here.
+                if known.is_called && !was_called { let _ = turns.calls[place].try_acquire(1) }
+                return known.is_called
+            }
+        }
+        was_called
+    }
+}
+
+/// Returns a place where nobody waits, or the number of places if there is none.
+priv fn free_place(waiting: [Waiting], places: u64) -> u64 {
+    for place in 0..places { if !waiting.any(|known| known.place == place) { return place } }
+    places
+}
+
+priv fn Turns.give_back(turns: view Turns, user_id: i64) {
+    let most = turns.most
+    turns.state.with() { mut state =>
+        for at in 0..state.working.len() { if state.working[at] == user_id && (try state.working.remove(at)) is .Ok(_) { break } }
+        for at in 0..state.waiting.len() {
+            let known = state.waiting[at]
+            if known.is_called || state.working.len() >= most || state.working.contains(known.user_id) { continue }
+            state.working.push(known.user_id)
+            state.waiting[at].is_called = true
+            turns.calls[known.place].release(1)
+        }
+    }
+}

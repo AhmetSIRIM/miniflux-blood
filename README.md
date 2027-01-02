@@ -6,8 +6,9 @@ feeds, use the original.
 
 The reference is [Miniflux 2.3.7](https://github.com/miniflux/v2/tree/2.3.7). So far it reads one feed in RSS, Atom or
 JSON Feed, migrates the database, and serves the beginning of the REST API: the health checks, the login, the users, the
-API keys, the categories, the feeds in the database with their icons, whether a service for saved entries is on, and the
-version. It cannot add or refresh a feed yet, entries are not there, and there are no web pages.
+API keys, the categories, the feeds with the icons in the database, whether a service for saved entries is on, and the
+version. It can add a feed with its entries, but not fetch it again or find its icon. The API does not show entries yet,
+and there are no web pages.
 
 ```sh
 blood pkg fetch
@@ -36,6 +37,10 @@ RUN_MIGRATIONS=1 CREATE_ADMIN=1 ADMIN_USERNAME=ada ADMIN_PASSWORD=secret123 buil
 curl -u ada:secret123 http://127.0.0.1:8080/v1/me
 ```
 
+```sh
+curl -u ada:secret123 -H "Content-Type: application/json" -d '{"feed_url":"https://example.org/feed.xml"}' http://127.0.0.1:8080/v1/feeds
+```
+
 It has no TLS, so put it behind a proxy that has if others can reach it.
 
 After many large answers at the same time, such as lists of thousands of feeds, the server keeps a lot of memory for the
@@ -57,6 +62,10 @@ speed is not measured.
 | `HTTPS`, `DISABLE_HSTS` | `HTTPS=1` says that the proxy has TLS, so browsers are told to use only that. `DISABLE_HSTS=1` does not tell them. | `0` |
 | `HTTP_SERVER_TIMEOUT` | How many seconds a connection can be without a request, or an answer can take. | 300 |
 | `HTTP_SERVER_MAX_BODY_SIZE` | The largest body of a request in MiB. A longer one is refused. The pages so far take at most 1 MiB, also if this is larger. | 15 |
+| `HTTP_CLIENT_TIMEOUT` | How many seconds another server has to send a feed. | 20 |
+| `HTTP_CLIENT_MAX_BODY_SIZE` | The largest feed in MiB. | 15 |
+| `HTTP_CLIENT_USER_AGENT` | How the program names itself to other servers. | its own name |
+| `FETCHER_ALLOW_PRIVATE_NETWORKS` | `1` allows feeds on servers in private networks. Every user can add one then. | `0` |
 | `DISABLE_API` | `1` turns the API off. | `0` |
 | `DISABLE_LOCAL_AUTH` | `1` only lets keys in, and no passwords. Like Miniflux, it needs `WEBAUTHN=1` or a service in `OAUTH2_PROVIDER` next to it, although there are no web pages to log in with yet. | `0` |
 | `MAINTENANCE_MODE`, `MAINTENANCE_MESSAGE` | `1` answers everything except the four checks above with the message. | `0` |

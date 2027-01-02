@@ -242,6 +242,13 @@ pub fn has_feed(user_id: i64, id: i64) -> bool needs { sql.Db, sql.pg.Pg } fails
     found is .Some(_)
 }
 
+/// Whether a feed of the user has the address. Like Miniflux, this takes a failure for a no. The database refuses the same
+/// address a second time.
+pub fn has_feed_url(user_id: i64, feed_url: str) -> bool needs { sql.Db } {
+    let found = try sql.scalar_opt<bool>("SELECT true FROM feeds WHERE user_id=$$1 AND feed_url=$$2 LIMIT 1", [sql.int(user_id), sql.text(feed_url)])
+    found is .Ok(.Some(_))
+}
+
 /// Whether another feed of the user has the address. Like Miniflux, this takes a failure for a no; the database refuses the
 /// same one.
 pub fn has_another_feed(user_id: i64, id: i64, feed_url: str) -> bool needs { sql.Db } {
@@ -328,3 +335,108 @@ pub fn remove_feed(user_id: i64, id: i64) needs { sql.Db, sql.pg.Pg } fails { Fa
     let query = "DELETE FROM feeds WHERE id=$$1 AND user_id=$$2"
     let _ = sql.exec(query, [sql.int(id), sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to delete feed #$id: ${miniflux_blood.database.reason(e, query)}" } }
 }
+
+/// What the user says about a new feed. It holds secrets, so it has no `Show`.
+pub struct FeedSettings {
+    pub category_id: i64,
+    pub user_agent: str = "",
+    pub cookie: str = "",
+    pub username: str = "",
+    pub password: str = "",
+    pub proxy_url: str = "",
+    pub scraper_rules: str = "",
+    pub rewrite_rules: str = "",
+    pub urlrewrite_rules: str = "",
+    pub blocklist_rules: str = "",
+    pub keeplist_rules: str = "",
+    pub block_filter_entry_rules: str = "",
+    pub keep_filter_entry_rules: str = "",
+    pub crawler: bool = false,
+    pub disabled: bool = false,
+    pub no_media_player: bool = false,
+    pub ignore_entry_updates: bool = false,
+    pub ignore_http_cache: bool = false,
+    pub allow_self_signed_certificates: bool = false,
+    pub fetch_via_proxy: bool = false,
+    pub hide_globally: bool = false,
+    pub disable_http2: bool = false,
+}
+
+/// What the server of a feed wants to hear in the next request. A feed is not created if the database cannot hold it, because
+/// it is no UTF-8.
+pub struct CacheHeaders { pub etag: Vec<u8>, pub last_modified: Vec<u8> }
+
+/// Creates a feed without its entries, and returns its id.
+pub fn create_feed(user_id: i64, feed: miniflux_blood.feed.Feed, settings: FeedSettings, cache: CacheHeaders) -> i64 needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let etag = text_of(cache.etag, feed.feed_url)?
+    let last_modified = text_of(cache.last_modified, feed.feed_url)?
+    let arguments = [
+        sql.text(feed.feed_url), sql.text(feed.site_url), sql.text(feed.title), sql.int(settings.category_id), sql.int(user_id),
+        sql.text(etag), sql.text(last_modified), sql.bool(settings.crawler), sql.text(settings.user_agent),
+        sql.text(settings.cookie), sql.text(settings.username), sql.text(settings.password), sql.bool(settings.disabled),
+        sql.text(settings.scraper_rules), sql.text(settings.rewrite_rules), sql.text(settings.blocklist_rules),
+        sql.text(settings.keeplist_rules), sql.text(settings.block_filter_entry_rules), sql.text(settings.keep_filter_entry_rules),
+        sql.bool(settings.ignore_http_cache), sql.bool(settings.allow_self_signed_certificates), sql.bool(settings.fetch_via_proxy),
+        sql.bool(settings.hide_globally), sql.text(settings.urlrewrite_rules), sql.bool(settings.no_media_player),
+        // The addresses for notifications, which a new feed does not have yet.
+        sql.text(""), sql.text(""),
+        sql.bool(settings.disable_http2), sql.text(feed.description), sql.text(settings.proxy_url),
+        sql.bool(settings.ignore_entry_updates), sql.text(feed.language),
+    ]
+    sql.scalar<i64>(INSERT, arguments) catch {
+        e => fail not_created(feed.feed_url, e, INSERT),
+    }
+}
+
+priv fn not_created(feed_url: str, e: sql.Error, query: str) -> Failure needs { sql.pg.Pg } {
+    Failure { message: "store: unable to create feed ${miniflux_blood.log.quoted(miniflux_blood.url.redacted(feed_url))}: ${miniflux_blood.database.reason(e, query)}" }
+}
+
+/// Returns the value as a text. One that is no UTF-8 goes to the database, which says what is wrong with it.
+priv fn text_of(value: [u8], feed_url: str) -> str needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    if std.bytes.is_valid_utf8(value) { return std.text.from_utf8_lossy(value) }
+    sql.scalar<str>(DECODE, [sql.bytes(value)]) catch { e => fail not_created(feed_url, e, DECODE) }
+}
+
+priv const DECODE: str = "SELECT convert_from($1, 'UTF8')"
+
+priv const INSERT: str = r"
+		INSERT INTO feeds (
+			feed_url,
+			site_url,
+			title,
+			category_id,
+			user_id,
+			etag_header,
+			last_modified_header,
+			crawler,
+			user_agent,
+			cookie,
+			username,
+			password,
+			disabled,
+			scraper_rules,
+			rewrite_rules,
+			blocklist_rules,
+			keeplist_rules,
+			block_filter_entry_rules,
+			keep_filter_entry_rules,
+			ignore_http_cache,
+			allow_self_signed_certificates,
+			fetch_via_proxy,
+			hide_globally,
+			url_rewrite_rules,
+			no_media_player,
+			apprise_service_urls,
+			webhook_url,
+			disable_http2,
+			description,
+			proxy_url,
+			ignore_entry_updates,
+			language
+		)
+		VALUES
+			($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
+		RETURNING
+			id
+	"

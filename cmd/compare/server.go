@@ -39,6 +39,8 @@ type exchange struct {
 	ends bool
 	// differs says why the programs do not agree. They must not agree then, so that docs/differences.md stays right.
 	differs string
+	// allows is one of the limits for what may differ. The programs can also agree then.
+	allows string
 	// hasTies says that the answer is a list with feeds that can be in any order among each other.
 	hasTies bool
 }
@@ -111,6 +113,12 @@ func compareServers(ours, theirs, database string, port int) error {
 		return err
 	}
 
+	feeds, err := serveFeeds(port+2, port+3)
+	if err != nil {
+		return err
+	}
+	defer feeds.close()
+
 	total, known, differences := 0, 0, 0
 	count := func(name, differs string, lines []string) {
 		total++
@@ -141,7 +149,7 @@ func compareServers(ours, theirs, database string, port int) error {
 		}
 		count("start with "+strings.Join(refusal.variables, " "), refusal.differs, lines)
 	}
-	for _, setting := range settings() {
+	for _, setting := range settings(feeds) {
 		for _, s := range sides {
 			if err := s.start(setting.variables); err != nil {
 				return fmt.Errorf("%s: %w", setting.name, err)
@@ -172,7 +180,11 @@ func compareServers(ours, theirs, database string, port int) error {
 				}
 				lines = append(lines, rows...)
 			}
-			count(setting.name+", "+exchange.name, exchange.differs, lines)
+			differs := exchange.differs
+			if exchange.allows != "" && len(lines) > 0 {
+				differs = exchange.allows
+			}
+			count(setting.name+", "+exchange.name, differs, lines)
 		}
 		if setting.name == "defaults" {
 			if err := compareWithLockedDatabase(sides, count); err != nil {
@@ -214,6 +226,9 @@ func compareServers(ours, theirs, database string, port int) error {
 		}
 	}
 	if err := checkEarlyAnswers(sides[1]); err != nil {
+		return err
+	}
+	if err := checkNewFeeds(sides[1], feeds); err != nil {
 		return err
 	}
 	for _, check := range []func(*side) error{checkClients, checkLogins, checkSlowReader, checkMissingReader} {
@@ -292,6 +307,9 @@ func (s *side) variables(extra []string) []string {
 }
 
 func (s *side) start(extra []string) error {
+	if s.log != nil {
+		s.log.Close()
+	}
 	var err error
 	// The program writes into a file by itself, so that no line waits in this command.
 	if s.log, err = os.CreateTemp("", "compare-"+s.name); err != nil {
@@ -484,7 +502,7 @@ func unpacked(encoding string, body []byte) (string, error) {
 }
 
 var (
-	times    = regexp.MustCompile(`"(last_login_at|last_used_at|created_at)":"([^"]{19}[.0-9]*)([^"]*)"`)
+	times    = regexp.MustCompile(`"(last_login_at|last_used_at|created_at|checked_at|next_check_at)":"([^"]{19}[.0-9]*)([^"]*)"`)
 	newToken = regexp.MustCompile(`"token":"([0-9a-f]{64})"`)
 	// connectionHeader finds the line in the last head. The one before it, with the status 100, has no headers.
 	connectionHeader = regexp.MustCompile(`^(?:HTTP/1.1 100 Continue\r\n\r\n)?(?:[^\r]+\r\n)+?Connection: ([^\r]*)\r\n`)
@@ -538,7 +556,13 @@ func compareAnswers(sides []*side, exchange exchange) ([]string, error) {
 		}
 	}
 	if exchange.hasTies {
-		expected.body, actual.body = withoutTies(expected.body), withoutTies(actual.body)
+		isCategory := strings.Contains(exchange.request, " /v1/categories/")
+		if expected.body, err = sides[0].withoutTies(expected.body, isCategory); err != nil {
+			return nil, err
+		}
+		if actual.body, err = sides[1].withoutTies(actual.body, isCategory); err != nil {
+			return nil, err
+		}
 	}
 	if expected.body != actual.body {
 		note("body", expected.body, actual.body)
@@ -890,6 +914,9 @@ func compareWithBrokenDatabase(admin *sql.DB, sides []*side, count func(name, di
 			if _, err := admin.Exec("ALTER DATABASE " + name + " WITH ALLOW_CONNECTIONS " + answer); err != nil {
 				return err
 			}
+			// Our own connections would be ended too, and the next query would fail or not, depending on the time.
+			s.store.SetMaxIdleConns(0)
+			defer s.store.SetMaxIdleConns(2)
 			_, err := admin.Exec("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1", name)
 			return err
 		}
@@ -981,8 +1008,12 @@ const (
 	inOurLog        = "\n  ours:     "
 )
 
-// otherLines are about the readers of feeds of Miniflux, and about the one mistake here that only our program tells.
-var otherLines = regexp.MustCompile(`^level=DEBUG msg="(?:Starting background scheduler|Worker started|Worker pool shut down|Shutting down worker pool)|^level=ERROR msg="store: unable to fetch user: driver: bad connection"$`)
+// otherLines are about the readers of feeds and the proxies of Miniflux, about the icons and the steps with a feed that only Miniflux has in
+// its log, and about the one mistake here that only our program tells.
+var otherLines = regexp.MustCompile(`^level=DEBUG msg="(?:Starting background scheduler|Worker started|Worker pool shut down|Shutting down worker pool)|` +
+	`^level=DEBUG msg="(?:Begin icon discovery process|Unable to fetch the feed's icon|Unable to fetch icons from HTML document|Fetching default icon|Searching icons? (?:URL in|from) HTML document|Searched icon from HTML document|Downloading icon|Unable to find feed icon|No icon found)|` +
+	`^level=DEBUG msg="(?:Making outgoing request|Request response|Filter rules|Processing entry|Entry is blocked by filter rules|Entry matches (?:regex|filter) rule|Skip reading time estimation for this user|Rewrit(?:e rules applied|ing entry URL)|Cannot find search and replace terms for replace rule)|` +
+	`^level=INFO msg="Initializing proxy rotation"|^level=DEBUG msg="Unable to (?:parse date from|build absolute URL for|resolve absolute URL for)|^level=ERROR msg="store: unable to fetch user: driver: bad connection"$`)
 
 var clientAddress = regexp.MustCompile(`\bclient_ip=\S+`)
 
