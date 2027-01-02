@@ -191,3 +191,62 @@ impl std.Json for Moment {
     }
     fn absent() -> Self fails { std.json.Bad } { std.Json.absent<str>()?; fail std.json.Bad { at: 0, expected: "a date", found: .End } }
 }
+
+/// A point in time with the offset from UTC, in seconds, that counts where the user is.
+@derive(Copy, Eq, Show)
+pub struct ZonedMoment { priv moment: Moment, priv offset: i64 }
+
+/// The start of the year 1 in UTC.
+priv const YEAR_ONE: i64 = -62_135_596_800
+/// The start of the year 0 in UTC.
+priv const YEAR_ZERO: i64 = -62_167_219_200
+
+/// Reads the face of a clock, such as "2025-01-31 10:20:30.5", as if it were in UTC. Returns none if it is no such time.
+/// Like for Miniflux, all times before the year 1 are the start of the year 0.
+pub fn ZonedMoment.of_clock(text: str) -> Option<ZonedMoment> {
+    if text.ends_with(" BC") { return .Some(ZonedMoment { moment: Moment { seconds: YEAR_ZERO }, offset: 0 }) }
+    let (date, rest) = miniflux_blood.text.cut(text, "-")?
+    let .Some(year): Option<i64> = try std.num.parse_i64(date) else { return .None }
+    // The calendar repeats itself after 400 years, and the layout only has years of four digits.
+    let cycle = year / 400
+    let moment = parse_layout("2006-01-02 15:04:05", "${padded(year % 400, 4)}-$rest")?.moment(text)?
+    moment.seconds += cycle * CYCLE_DAYS * 86400
+    if moment.seconds < YEAR_ONE { return .None }
+    .Some(ZonedMoment { moment, offset: 0 })
+}
+
+/// Takes what the clock shows as the time in the zone, or in the one of the computer without one. A time that the clock
+/// shows twice when it is set back is the one that Go takes.
+pub fn ZonedMoment.settle_in(mut at: ZonedMoment, zone: Option<time.TimeZone>) needs { std.sys.Clock } {
+    let seconds = at.moment.seconds
+    at.moment.seconds = seconds - offset_in(zone, seconds - offset_in(zone, seconds))
+    at.offset = offset_in(zone, at.moment.seconds)
+}
+
+priv fn offset_in(zone: Option<time.TimeZone>, seconds: i64) -> i64 needs { std.sys.Clock } {
+    match zone {
+        .Some(known) => known.offset_at(seconds).offset_secs.to_i64(),
+        // A timestamp of Blood has nanoseconds in 64 bits, which is not enough for every year.
+        .None => std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.num.clamp(seconds, -9_000_000_000, 9_000_000_000) * 1_000_000_000 }) ?? 0,
+    }
+}
+
+/// Whether RFC 3339 has a form for the time.
+pub fn ZonedMoment.is_writable(at: ZonedMoment) -> bool { at.moment.seconds + at.offset < 253_402_300_800 }
+
+impl std.Json for ZonedMoment {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.moment.text_at(x.offset), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let moment: Moment = std.Json.from_json_at(bytes, mut at, depth)?
+        ZonedMoment { moment, offset: 0 }
+    }
+    fn absent() -> Self fails { std.json.Bad } { ZonedMoment { moment: std.Json.absent<Moment>()?, offset: 0 } }
+}
+
+impl sql.FromVal for ZonedMoment {
+    fn from_val(v: sql.Val) -> ZonedMoment fails { sql.Error } {
+        let text: str = sql.FromVal.from_val(v)?
+        ZonedMoment.of_clock(text) ?? (fail sql.Error.Decode)
+    }
+}

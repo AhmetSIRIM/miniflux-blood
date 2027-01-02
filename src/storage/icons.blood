@@ -1,0 +1,55 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Reads the icons of feeds. Feeds of several users can share one, and a user only gets those of own feeds.
+namespace miniflux_blood.storage
+
+@derive(sql.Row)
+pub struct Icon {
+    pub id: i64, pub mime_type: str, pub content: Vec<u8>,
+    /// The name of the icon for the web pages. Like in Miniflux, an icon without it cannot be read.
+    pub external_id: str,
+}
+
+pub fn icon_of_feed(user_id: i64, feed_id: i64) -> Option<Icon> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"
+		SELECT
+			icons.id,
+			icons.hash,
+			icons.mime_type,
+			icons.content,
+			icons.external_id
+		FROM icons
+		INNER JOIN feed_icons ON feed_icons.icon_id=icons.id
+		INNER JOIN feeds ON feeds.id=feed_icons.feed_id
+		WHERE
+			feeds.user_id=$1 AND feeds.id=$2
+		LIMIT 1
+	"
+    sql.query_opt<Icon>(query, [sql.int(user_id), sql.int(feed_id)]) catch {
+        e => fail Failure { message: "store: cannot load icon for feed_id=$feed_id user_id=$user_id: ${miniflux_blood.database.reason(e, query)}" },
+    }
+}
+
+pub fn icon(user_id: i64, id: i64) -> Option<Icon> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"
+		SELECT
+			i.id,
+			i.hash,
+			i.mime_type,
+			i.content,
+			i.external_id
+		FROM icons AS i
+		WHERE i.id = $2
+			AND EXISTS (
+				SELECT 1
+				FROM feeds AS f
+				INNER JOIN feed_icons AS fi ON fi.feed_id = f.id
+				WHERE f.user_id = $1
+					AND fi.icon_id = $2
+			)"
+    sql.query_opt<Icon>(query, [sql.int(user_id), sql.int(id)]) catch {
+        e => fail Failure { message: "store: cannot load icon id=$id for user_id=$user_id: ${miniflux_blood.database.reason(e, query)}" },
+    }
+}

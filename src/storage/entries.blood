@@ -32,6 +32,24 @@ pub fn mark_category_as_read(user_id: i64, category_id: i64, before: std.time.Ti
     ])
 }
 
+/// Marks the entries of a feed as read, but only those that were published before this moment.
+pub fn mark_feed_as_read(user_id: i64, feed_id: i64, before: std.time.Timestamp) needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock } fails { Failure } {
+    let query = r"
+		UPDATE
+			entries
+		SET
+			status=$1,
+			changed_at=now()
+		WHERE
+			user_id=$2 AND feed_id=$3 AND status=$4 AND published_at < $5
+	"
+    let arguments = [sql.text("read"), sql.int(user_id), sql.int(feed_id), sql.text("unread"), sql.text(miniflux_blood.date.Moment.of(before).text())]
+    let count = sql.exec(query, arguments) catch { e => fail Failure { message: "store: unable to mark feed entries as read: ${miniflux_blood.database.reason(e, query)}" } }
+    std.Log.debug("Marked feed entries as read", [
+        .Int("user_id", user_id), .Int("feed_id", feed_id), .Int("nb_entries", count), .Str("before", miniflux_blood.date.local_second(before)),
+    ])
+}
+
 pub fn mark_all_as_read(user_id: i64) needs { sql.Db, sql.pg.Pg, std.Log } fails { Failure } {
     let query = "UPDATE entries SET status=$$1, changed_at=now() WHERE user_id=$$2 AND status=$$3"
     let count = sql.exec(query, [sql.text("read"), sql.int(user_id), sql.text("unread")]) catch { e => fail Failure { message: "store: unable to mark all entries as read: ${miniflux_blood.database.reason(e, query)}" } }

@@ -1,0 +1,82 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// The feeds of a user. One of somebody else is answered like one that does not exist.
+namespace miniflux_blood.api
+
+/// Writes feeds that the database gave as JSON. That can take long, so nobody should wait for a connection meanwhile.
+priv fn feeds_reply(request: miniflux_blood.server.Request, move found: Result<Vec<miniflux_blood.storage.StoredFeed>, miniflux_blood.storage.Failure>) -> miniflux_blood.server.Reply needs { std.Log, std.sys.Clock, std.sys.Fs } {
+    let stored = match move found { .Ok(stored) => stored, .Err(failure) => return miniflux_blood.server.server_error(request, failure.message) }
+    let feeds = miniflux_blood.storage.in_zone_of_user(move stored)
+    for feed in feeds { if (try feed.check_times()) is .Err(failure) { return miniflux_blood.server.server_error(request, failure.message) } }
+    miniflux_blood.server.json(request, 200, miniflux_blood.json_output.encode(feeds))
+}
+
+priv fn all_feeds(request: miniflux_blood.server.Request, user_id: i64, free: std.sync.Semaphore) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs } {
+    let found = free.with_permit(1) { try miniflux_blood.storage.feeds(user_id) }
+    feeds_reply(request, move found)
+}
+
+priv fn feeds_of_category(request: miniflux_blood.server.Request, user_id: i64, free: std.sync.Semaphore) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs } {
+    let known = free.with_permit(1) { known_category(request, user_id) }
+    let category = match move known { .Ok(category) => category, .Err(reply) => return reply }
+    let found = free.with_permit(1) { try miniflux_blood.storage.feeds_of_category(user_id, category.id) }
+    feeds_reply(request, move found)
+}
+
+priv fn feed_counters(request: miniflux_blood.server.Request, user_id: i64, free: std.sync.Semaphore) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    let found = free.with_permit(1) { try miniflux_blood.storage.feed_counters(user_id) }
+    match found {
+        .Ok(counters) => miniflux_blood.server.json(request, 200, miniflux_blood.json_output.encode(counters)),
+        .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+    }
+}
+
+/// Returns the feed as it is now, or none if the user has no such one.
+priv fn feed_now(user_id: i64, id: i64, free: std.sync.Semaphore) -> Option<miniflux_blood.storage.Feed> needs { sql.Db, sql.pg.Pg, std.sys.Clock, std.sys.Fs } fails { miniflux_blood.storage.Failure } {
+    let stored = free.with_permit(1) { miniflux_blood.storage.feed(user_id, id)? }
+    let feeds = miniflux_blood.storage.in_zone_of_user(move stored)
+    (try feeds.pop()).ok()
+}
+
+/// The same, but it answers if there is no such feed.
+priv fn known_feed(request: miniflux_blood.server.Request, user_id: i64, id: i64, free: std.sync.Semaphore) -> Result<miniflux_blood.storage.Feed, miniflux_blood.server.Reply> needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs } {
+    match try feed_now(user_id, id, free) {
+        .Ok(.Some(feed)) => .Ok(feed),
+        .Ok(.None) => .Err(miniflux_blood.server.not_found(request)),
+        .Err(failure) => .Err(miniflux_blood.server.server_error(request, failure.message)),
+    }
+}
+
+priv fn feed_reply(request: miniflux_blood.server.Request, status: u16, feed: miniflux_blood.storage.Feed) -> miniflux_blood.server.Reply needs { std.Log } {
+    match try feed.check_times() {
+        .Ok(_) => miniflux_blood.server.json(request, status, miniflux_blood.json_output.encode(feed)),
+        .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+    }
+}
+
+priv fn one_feed(request: miniflux_blood.server.Request, user_id: i64, free: std.sync.Semaphore) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs } {
+    let id = id_in(request)
+    if id == 0 { return miniflux_blood.server.bad_request(request, "invalid feed ID") }
+    match known_feed(request, user_id, id, free) { .Ok(feed) => feed_reply(request, 200, feed), .Err(reply) => reply }
+}
+
+/// Answers if the user has no feed with the number in the path.
+priv fn missing_feed(request: miniflux_blood.server.Request, user_id: i64) -> Option<miniflux_blood.server.Reply> needs { sql.Db, sql.pg.Pg, std.Log } {
+    let id = id_in(request)
+    if id == 0 { return .Some(miniflux_blood.server.bad_request(request, "invalid feed ID")) }
+    match try miniflux_blood.storage.has_feed(user_id, id) {
+        .Ok(true) => .None,
+        .Ok(false) => .Some(miniflux_blood.server.not_found(request)),
+        .Err(failure) => .Some(miniflux_blood.server.server_error(request, failure.message)),
+    }
+}
+
+priv fn removed_feed(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    missing_feed(request, user_id) ?? done(request, try miniflux_blood.storage.remove_feed(user_id, id_in(request)))
+}
+
+priv fn feed_marked_as_read(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock } {
+    missing_feed(request, user_id) ?? done(request, try miniflux_blood.storage.mark_feed_as_read(user_id, id_in(request), std.sys.Clock.wall()))
+}
