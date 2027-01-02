@@ -8,35 +8,33 @@ namespace miniflux_blood.rss
 pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting) -> Source fails { miniflux_blood.xml.Error } {
     let items = Items {}
     let channel = read_channel(data, mut items)?
+    let feed = channel.feed(setting)
     Source {
-        feed: channel.feed(setting), author: channel.author(),
+        site: miniflux_blood.url.Base.of(feed.site_url), feed, author: channel.author(),
         tags: tags_of([channel.categories.clone(), channel.itunes_categories.clone(), [channel.google_play_category.clone()]]),
-        files: items.files, pile: items.pile,
+        taken: items.taken, pile: items.pile,
     }
 }
 
 /// A channel that was read, and what it says about its items.
 pub struct Source {
     priv feed: miniflux_blood.feed.Feed,
+    priv site: miniflux_blood.url.Base,
     /// For items that have none.
     priv author: str,
     priv tags: Vec<str>,
-    priv files: u64,
+    priv taken: miniflux_blood.feed.Taken,
     priv pile: miniflux_blood.feed.Pile,
 }
 
 impl miniflux_blood.feed.Supply for Source {
     fn feed(x: Self) -> miniflux_blood.feed.Feed { x.feed.clone() }
-    fn repeated(x: Self) -> miniflux_blood.feed.Repeated {
-        // An item without an address has the one of the site, also as its title.
-        let per_entry = x.author.len() + miniflux_blood.feed.bytes_of(x.tags) + x.feed.language.len() + 2 * x.feed.site_url.len()
-        miniflux_blood.feed.Repeated { entries: x.pile.len(), files: x.files, per_entry, per_file: x.feed.site_url.len() }
-    }
+    fn taken_bytes(x: Self) -> u64 { x.taken.bytes(x.author.len(), miniflux_blood.feed.bytes_of(x.tags), x.feed) }
     fn is_done(x: Self) -> bool { x.pile.len() == 0 }
     fn next(mut x: Self, setting: miniflux_blood.feed.Setting) -> Option<miniflux_blood.feed.Entry> fails { miniflux_blood.feed.Unreadable } {
         let draft: Option<Draft> = x.pile.pop()?
         let .Some(draft) = draft else { return .None }
-        let entry = draft.entry(x.feed, setting)
+        let entry = draft.entry(x.feed, x.site, setting)
         if entry.author == "" { entry.author = x.author.clone() }
         if entry.tags.len() == 0 { entry.tags = x.tags.clone() }
         .Some(move entry)
@@ -46,8 +44,7 @@ impl miniflux_blood.feed.Supply for Source {
 /// The items of a channel so far.
 priv struct Items {
     pile: miniflux_blood.feed.Pile = miniflux_blood.feed.Pile.new(),
-    /// How many files they have.
-    files: u64 = 0,
+    taken: miniflux_blood.feed.Taken = miniflux_blood.feed.Taken.new(),
     guids: std.BTreeSet<str> = std.BTreeSet.new<str>(),
 }
 
@@ -55,7 +52,7 @@ pub fn Items.add(mut items: Items, item: Item) {
     let draft = item.draft()
     // Some feeds have the same GUID for all items, and only the first one keeps the hash of the GUID.
     if item.guid != "" && !items.guids.insert(item.guid.clone()) { draft.repeats_guid = .Some(true) }
-    items.files += draft.thumbnails.len() + draft.enclosures.len() + draft.files.len()
+    draft.count(mut items.taken)
     items.pile.push(draft)
 }
 
@@ -156,10 +153,30 @@ priv fn Item.draft(item: Item) -> Draft {
     draft
 }
 
-priv fn Draft.entry(draft: Draft, feed: miniflux_blood.feed.Feed, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
+/// Counts what the entry takes from its feed.
+priv fn Draft.count(draft: Draft, mut taken: miniflux_blood.feed.Taken) {
+    if draft.author == "" { taken.authors += 1 }
+    if draft.tags.len() == 0 { taken.tags += 1 }
+    if draft.language == "" { taken.languages += 1 }
+    let has_address = draft.url != ""
+    // Without any text the address is also the title.
+    let times: u64 = if draft.title == "" && miniflux_blood.html.truncate(draft.content, 100).len() == 0 { 2 } else { 1 }
+    // A malformed address stays as it is.
+    if has_address { let _ = taken.add(draft.url, times) }
+    for files in [draft.thumbnails.view_of(), draft.enclosures.view_of(), draft.files.view_of()] {
+        for file in files {
+            let address = miniflux_blood.text.trim(file.address)
+            if address == "" { continue }
+            has_address = taken.add(address, if has_address { 1 } else { 1 + times }) || has_address
+        }
+    }
+    if !has_address { taken.sites += times }
+}
+
+priv fn Draft.entry(draft: Draft, feed: miniflux_blood.feed.Feed, site: miniflux_blood.url.Base, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
     let content = draft.content.clone()
-    let enclosures = draft.all_files(feed.site_url)
-    let url = if draft.url != "" { miniflux_blood.url.resolved(feed.site_url, draft.url, draft.url) } else { "" }
+    let enclosures = draft.all_files(site)
+    let url = if draft.url != "" { site.resolved(draft.url, draft.url) } else { "" }
     if url == "" { url = if enclosures.len() > 0 { enclosures[0].url.clone() } else { feed.site_url.clone() } }
     // Bytes, because the hash covers a character that was cut in two as it is.
     let title = std.bytes.of_str(draft.title)
@@ -217,15 +234,15 @@ priv fn Item.own_files(item: Item) -> Vec<miniflux_blood.media.File> {
 }
 
 /// The files of the item, each address once.
-priv fn Draft.all_files(draft: Draft, site_url: str) -> Vec<miniflux_blood.feed.Enclosure> {
+priv fn Draft.all_files(draft: Draft, site: miniflux_blood.url.Base) -> Vec<miniflux_blood.feed.Enclosure> {
     let out = miniflux_blood.media.Files.new()
-    out.add_all(draft.thumbnails, site_url)
+    out.add_all(draft.thumbnails, site)
     for file in draft.enclosures {
         // Unlike those of the other elements, a malformed address stays here.
-        let url = miniflux_blood.url.resolved(site_url, file.address, file.address)
+        let url = site.resolved(file.address, file.address)
         if !out.has(url) { out.add(file, url) }
     }
-    out.add_all(draft.files, site_url)
+    out.add_all(draft.files, site)
     out.all.clone()
 }
 

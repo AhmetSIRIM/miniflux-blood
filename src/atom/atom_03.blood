@@ -46,7 +46,8 @@ pub fn is_version_03(data: [u8]) -> bool {
 pub fn parse_03(data: [u8], setting: miniflux_blood.feed.Setting) -> Source fails { miniflux_blood.xml.Error } {
     let drafts = Drafts {}
     let source = read_feed_03(data, mut drafts)?
-    Source { feed: source.convert(setting), author: source.author.label(), tags: [], drafts, is_version_03: true }
+    let feed = source.convert(setting)
+    Source { site: miniflux_blood.url.Base.of(feed.site_url), feed, author: source.author.label(), tags: [], drafts, is_version_03: true }
 }
 
 /// Reads the feed, and keeps its entries in `drafts`.
@@ -60,7 +61,7 @@ priv fn read_feed_03(data: [u8], mut drafts: Drafts) -> Feed03 fails { miniflux_
             "title" => feed.title.read(element, mut d)?,
             "link" => { feed.links.push(link_of(element)); d.skip_to_end()? },
             "author" => feed.author.read(mut d)?,
-            "entry" => drafts.add(read_entry_03(element, mut d)?.draft()),
+            "entry" => drafts.add(read_entry_03(element, mut d)?.draft(), false),
             _ => d.skip_to_end()?,
         }
     }

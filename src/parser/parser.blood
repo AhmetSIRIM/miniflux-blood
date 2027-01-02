@@ -32,7 +32,7 @@ pub fn read(data: [u8], setting: miniflux_blood.feed.Setting) -> Source
         .Json => .Json(miniflux_blood.json.parse(data, setting)?),
         .Unknown => fail UnknownFormat {},
     }
-    if source.repeated().is_too_much() { fail miniflux_blood.feed.TooRepetitive {} }
+    if source.taken_bytes() > miniflux_blood.feed.MAX_TAKEN_BYTES { fail miniflux_blood.feed.TooRepetitive {} }
     source
 }
 
@@ -41,8 +41,8 @@ pub fn Source.feed(s: Source) -> miniflux_blood.feed.Feed {
     match s { .Atom(known) => known.feed(), .Json(known) => known.feed(), .Rdf(known) => known.feed(), .Rss(known) => known.feed(), .Empty => miniflux_blood.feed.Feed { title: "", feed_url: "", site_url: "", description: "", language: "", icon_url: "", ttl_minutes: 0, entries: [] } }
 }
 
-priv fn Source.repeated(s: Source) -> miniflux_blood.feed.Repeated {
-    match s { .Atom(known) => known.repeated(), .Json(known) => known.repeated(), .Rdf(known) => known.repeated(), .Rss(known) => known.repeated(), .Empty => miniflux_blood.feed.Repeated {} }
+priv fn Source.taken_bytes(s: Source) -> u64 {
+    match s { .Atom(known) => known.taken_bytes(), .Json(known) => known.taken_bytes(), .Rdf(known) => known.taken_bytes(), .Rss(known) => known.taken_bytes(), .Empty => 0 }
 }
 
 pub fn Source.is_done(s: Source) -> bool {

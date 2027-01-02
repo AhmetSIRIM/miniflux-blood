@@ -40,6 +40,9 @@ pub fn Limits.new(settings: Settings) -> Limits { Limits { shop: miniflux_blood.
 pub fn process_part(mut feed: miniflux_blood.feed.Feed, settings: Settings, mut limits: Limits) needs { std.sys.Clock, std.sys.Stdio } {
     let feed_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(feed.feed_url)
     let site_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(feed.site_url)
+    // They can be long, so they are not copied for each entry.
+    let hosts: Vec<Vec<u8>> = []
+    if feed_url is .Some(feed_url) && site_url is .Some(site_url) { hosts = [feed_url.host_name(), site_url.host_name()] }
     let address_rule = miniflux_blood.rewrite.AddressRule.parse(settings.address_rule)
     let now = miniflux_blood.date.Moment.of(std.sys.Clock.wall())
     let options = miniflux_blood.html.CleaningOptions {
@@ -51,9 +54,7 @@ pub fn process_part(mut feed: miniflux_blood.feed.Feed, settings: Settings, mut 
         let .Ok(entry) = try feed.entries.pop() else { break }
         if blocked[feed.entries.len()] { continue }
         let entry_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(entry.url)
-        if feed_url is .Some(feed_url) && site_url is .Some(site_url) && entry_url is .Some(entry_url) {
-            entry.url = entry_url.without_tracking([feed_url.host_name(), site_url.host_name()])
-        }
+        if entry_url is .Some(entry_url) && hosts.len() > 0 { entry.url = entry_url.without_tracking(hosts) }
         entry.url = address_rule.apply(entry.url)
         entries.push(move entry)
     }

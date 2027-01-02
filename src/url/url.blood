@@ -36,6 +36,24 @@ pub fn resolved(base: str, link: str, otherwise: str) -> str {
     resolve_link(base, link) catch { Malformed { .. } => otherwise.clone() }
 }
 
+/// The address of a document with many links. It can be long, so it is only parsed once.
+pub struct Base { priv url: Option<Url> }
+
+pub fn Base.of(address: str) -> Base {
+    let url: Option<Url> = try Url.parse(address)
+    Base { url }
+}
+
+/// Returns the absolute address of a link, or what `otherwise` is if the link is malformed, or the base of a relative one.
+pub fn Base.resolved(base: Base, link: str, otherwise: str) -> str { base.resolve(link) catch { Malformed { .. } => otherwise.clone() } }
+
+pub fn Base.resolve(base: Base, link: str) -> str fails { Malformed } {
+    match base.url {
+        .Some(url) => url.resolve_link(link)?,
+        .None => if relative_link(link)? is .Some(_) { fail Malformed { reason: "the base is malformed" } } else { absolute_link(link) },
+    }
+}
+
 /// Returns the absolute address of `link` in a document at an address that is parsed already.
 pub fn Url.resolve_link(base: Url, link: str) -> str fails { Malformed } {
     if relative_link(link)? is .Some(parsed) { base.resolve(parsed).text() } else { absolute_link(link) }
@@ -49,6 +67,24 @@ priv fn relative_link(link: str) -> Option<Url> fails { Malformed } {
 }
 
 priv fn absolute_link(link: str) -> str { if link.starts_with("//") { "https:$link" } else { link.clone() } }
+
+/// What the absolute address of a link has from the address of its document.
+@derive(Copy)
+pub enum Borrowed {
+    Nothing,
+    /// The name of the server.
+    Origin,
+    /// Everything up to the last slash of the path.
+    Folder,
+    /// The whole path.
+    Path,
+    All,
+}
+
+pub fn borrowed_by(link: str) -> Borrowed fails { Malformed } {
+    if relative_link(link)? is .None { return .Nothing }
+    if link == "" || link.starts_with("#") { .All } else if link.starts_with("?") { .Path } else if link.starts_with("/") { .Origin } else { .Folder }
+}
 
 /// Whether `link` is a complete address of a web page.
 pub fn is_absolute(link: str) -> bool {

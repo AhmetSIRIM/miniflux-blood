@@ -136,18 +136,21 @@ priv fn repetitive(text: str, count: u64) -> Vec<str> {
     ]
 }
 
+priv fn outcome_of(document: str, setting: miniflux_blood.feed.Setting) -> str {
+    try { let _ = read(std.bytes.of_str(document), setting)?; "read" } catch {
+        miniflux_blood.feed.TooRepetitive {} => "refused",
+        UnknownFormat {} => "unknown",
+        miniflux_blood.json.Error { message } | miniflux_blood.xml.Error { message, .. } => message,
+    }
+}
+
 test "a long text of the feed can only be repeated as often as there is room for it" {
     provide { std.sys.Host } {
         let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
         let text = "x".repeat(1_000_000)
         for document in repetitive(text, 130) { let _ = read(std.bytes.of_str(document), setting)? }
         for document in repetitive(text, 140) {
-            let outcome = try { let _ = read(std.bytes.of_str(document), setting)?; "read" } catch {
-                miniflux_blood.feed.TooRepetitive {} => "refused",
-                UnknownFormat {} => "unknown",
-                miniflux_blood.json.Error { message } | miniflux_blood.xml.Error { message, .. } => message,
-            }
-            assert outcome == "refused"
+            assert outcome_of(document, setting) == "refused"
         }
         // Short texts have no limit, because they grow with the document.
         for document in repetitive("x".repeat(100), 20_000) { let _ = read(std.bytes.of_str(document), setting)? }
@@ -200,5 +203,56 @@ test "a long text of an entry is not copied for each of its files, links and tag
             let (bytes, four_times) = (bytes_to_read(short[at], setting)?, bytes_to_read(long[at], setting)?)
             assert "$at: ${four_times < 6 * bytes}" == "$at: true"
         }
+    }
+}
+
+/// Documents whose feeds have long texts, with entries that have something of their own in place of each. The address of the
+/// site is long too, but an address from the start of a server only takes the name of it.
+priv fn independent(text: str, count: u64) -> Vec<str> {
+    let (rdf, core, atom) = ("http://www.w3.org/1999/02/22-rdf-syntax-ns#", "http://purl.org/dc/elements/1.1/", "http://www.w3.org/2005/Atom")
+    [
+        "<rss><channel><link>https://x.example/$text/</link><webMaster>$text</webMaster><category>$text</category>${"<item><title>a</title><link>/b</link><author>c</author><category>d</category></item>".repeat(count)}</channel></rss>",
+        "<rss><channel><link>https://x.example/$text/</link>${"<item><description>a</description><enclosure url=\"https://y.example/\"/></item>".repeat(count)}</channel></rss>",
+        "<r:RDF xmlns:r=\"$rdf\" xmlns:d=\"$core\"><channel><link>https://x.example/$text/</link><d:creator>$text</d:creator></channel>${"<item><d:title>a</d:title><link>//y.example/b</link><d:creator>c</d:creator></item>".repeat(count)}</r:RDF>",
+        "<feed xmlns=\"$atom\"><link href=\"https://x.example/$text/\"/><author><name>$text</name></author><category term=\"$text\"/>${"<entry><title>a</title><link href=\"https://y.example/b\"/><author><name>c</name></author><category term=\"d\"/></entry>".repeat(count)}</feed>",
+        "<feed xmlns=\"$atom\"><link href=\"https://x.example/$text/\"/>${"<entry><id>https://y.example/a</id></entry>".repeat(count)}</feed>",
+        "<feed version=\"0.3\" xmlns=\"http://purl.org/atom/ns#\"><link href=\"https://x.example/$text/\"/><author><name>$text</name></author>${"<entry><author><name>a</name></author></entry>".repeat(count)}</feed>",
+        "{\"home_page_url\":\"https://x.example/$text/\",\"items\":[{}${",{\"content_text\":\"a\",\"url\":\"\"},{\"url\":\"1:2\",\"external_url\":\"/a\"}".repeat(count)}]}",
+    ]
+}
+
+test "entries that take nothing from a long text of the feed are read, however many they are" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        for document in independent("x".repeat(1_000_000), 200) { assert "${document[0..70]}: ${outcome_of(document, setting)}" == "${document[0..70]}: read" }
+    }
+}
+
+test "the work for entries that take nothing from a long text of the feed does not grow with it" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let (short, long) = (independent("x".repeat(25_000), 100), independent("x".repeat(100_000), 400))
+        for at in 0..short.len() {
+            let (bytes, four_times) = (bytes_to_read(short[at], setting)?, bytes_to_read(long[at], setting)?)
+            assert "$at: ${four_times < 6 * bytes}" == "$at: true"
+        }
+    }
+}
+
+test "an address of the feed counts for each entry that has it in its own" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let (text, count, atom) = ("x".repeat(1_000_000), 70u64, "http://www.w3.org/2005/Atom")
+        // Each of them has the address twice, because it is also the title.
+        for document in [
+            "<rss><channel><link>https://x.example/$text/</link>${"<item/>".repeat(count)}</channel></rss>",
+            "<rss><channel><link>https://x.example/$text/</link>${"<item><link>a</link></item>".repeat(count)}</channel></rss>",
+            "<rss><channel><link>https://x.example/$text</link>${"<item><link>?a</link><description>&lt;b></description></item>".repeat(count)}</channel></rss>",
+            "<rss><channel><link>https://x.example/?$text</link>${"<item><link>#a</link></item>".repeat(count)}</channel></rss>",
+            "<rss><channel><link>https://x.example/$text/</link>${"<item><title>a</title><enclosure url=\"a\"/></item>".repeat(count)}</channel></rss>",
+            "<feed xmlns=\"$atom\"><link href=\"https://x.example/$text/\"/>${"<entry/>".repeat(count)}</feed>",
+            "<feed xmlns=\"$atom\"><link href=\"https://x.example/$text/\"/>${"<entry><id>https://y.example/a</id><link href=\"a\"/></entry>".repeat(count)}</feed>",
+            "{\"home_page_url\":\"https://x.example/$text/\",\"items\":[{}${",{\"url\":\"1:2\",\"external_url\":\"a\"}".repeat(count)}]}",
+        ] { assert outcome_of(document, setting) == "refused" }
     }
 }

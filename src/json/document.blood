@@ -48,8 +48,8 @@ priv struct Items {
     changes: Vec<(u64, u64)> = [],
     /// How many items the last list has. The others stay for the next list, as in `List`.
     size: u64 = 0,
-    /// How many files all items have, of all lists.
-    files: u64 = 0,
+    /// What the items of all lists take from the feed.
+    taken: miniflux_blood.feed.Taken = miniflux_blood.feed.Taken.new(),
 }
 
 @derive(Eq)
@@ -139,7 +139,7 @@ impl Target for Items {
                 if x.size == x.starts.len() { x.starts.push(r.at) } else { x.changes.push((x.size, r.at)) }
                 let item = Item {}
                 Target.fill(mut item, mut r)?
-                x.files += item.attachments.size
+                item.count(mut x.taken)
                 x.size += 1
             }
         }

@@ -7,43 +7,65 @@ namespace miniflux_blood.feed
 pub trait Supply {
     /// What the document says about the feed, without its entries.
     fn feed(x: Self) -> Feed
-    /// How much of the texts of the feed comes again in its entries.
-    fn repeated(x: Self) -> Repeated
+    /// How many bytes the entries take from the texts of the feed, as `Taken.bytes` counts them.
+    fn taken_bytes(x: Self) -> u64
     fn is_done(x: Self) -> bool
     /// Returns the last entry that was not taken yet.
     fn next(mut x: Self, setting: Setting) -> Option<Entry> fails { Unreadable }
 }
 
-/// The texts of a feed that are also in its entries.
+/// What the entries of a document take from its feed, because they have nothing of their own for it. Each number counts
+/// entries, or addresses in them.
 @derive(Copy)
-pub struct Repeated {
-    /// How many entries the document has, and how many files all of them have together.
-    pub entries: u64 = 0,
-    pub files: u64 = 0,
-    /// How many bytes each of both can take from the feed.
-    pub per_entry: u64 = 0,
-    pub per_file: u64 = 0,
+pub struct Taken {
+    pub authors: u64 = 0,
+    pub tags: u64 = 0,
+    pub languages: u64 = 0,
+    /// Those of entries that have no other address than that of the site.
+    pub sites: u64 = 0,
+    priv paths: u64 = 0,
+    priv folders: u64 = 0,
+    priv origins: u64 = 0,
 }
 
-/// The entries of a feed would need far more memory than the document that they are in.
+pub fn Taken.new() -> Taken { Taken {} }
+
+/// Counts what an address that is in an entry `times` times takes from the one of the site. A malformed one takes nothing, and
+/// gives false.
+pub fn Taken.add(mut t: Taken, link: str, times: u64) -> bool {
+    match miniflux_blood.url.borrowed_by(link) catch { miniflux_blood.url.Malformed { .. } => return false } {
+        .Nothing => (),
+        .Origin => { t.origins += times },
+        .Folder => { t.folders += times },
+        .Path => { t.paths += times },
+        .All => { t.sites += times },
+    }
+    true
+}
+
+/// How many bytes that is without those that are free, if the texts of the feed have these sizes.
+pub fn Taken.bytes(t: Taken, author: u64, tags: u64, feed: Feed) -> u64 {
+    let site = miniflux_blood.url.Base.of(feed.site_url)
+    let (paths, folders, origins) = (site.resolved("?", "").len(), site.resolved("a", "").len(), site.resolved("/", "").len())
+    let bytes: u64 = 0
+    for (count, size) in [(t.authors, author), (t.tags, tags), (t.languages, feed.language.len()), (t.sites, feed.site_url.len()), (t.paths, paths), (t.folders, folders), (t.origins, origins)] {
+        bytes = std.u64.saturating_add(bytes, std.u64.saturating_mul(count, std.u64.saturating_sub(size, FREE_BYTES)))
+    }
+    bytes
+}
+
+/// The entries of a feed would repeat too much of what it says about itself.
 @derive(Copy, Eq, Show)
 pub struct TooRepetitive {}
 
 pub const TOO_REPETITIVE: str = "the entries repeat too much of what the feed says about itself"
 
-/// How many bytes an entry or a file can take from its feed without any limit. Most feeds have less.
+/// How many bytes of a text of the feed each entry can take without any limit. Most of them have less.
 priv const FREE_BYTES: u64 = 256
 
-/// How many bytes more than that all of them together can take. A document with a text of a million bytes and a million
-/// entries would need a million times as much memory as it has itself.
-priv const MAX_REPEATED_BYTES: u64 = 128 * 1024 * 1024
-
-/// Whether the entries of a feed would need far more memory than the document that they are in.
-pub fn Repeated.is_too_much(r: Repeated) -> bool {
-    let for_entries = std.u64.saturating_mul(r.entries, std.u64.saturating_sub(r.per_entry, FREE_BYTES))
-    let for_files = std.u64.saturating_mul(r.files, std.u64.saturating_sub(r.per_file, FREE_BYTES))
-    std.u64.saturating_add(for_entries, for_files) > MAX_REPEATED_BYTES
-}
+/// How many bytes more than that all of them together can take. Without a limit, a document could need thousands of times as
+/// much memory as it has itself.
+pub const MAX_TAKEN_BYTES: u64 = 128 * 1024 * 1024
 
 /// The feed with all its entries.
 pub fn whole<S: Supply>(move supply: S, setting: Setting) -> Feed fails { Unreadable } {
@@ -85,7 +107,7 @@ pub struct Unreadable {}
 
 pub const UNREADABLE: str = "an entry could not be read again"
 
-/// What a document says about its entries, in few bytes for each.
+/// What a document says about its entries, as one text. An entry about which it says nothing only needs its place in the list.
 pub struct Pile { priv text: Vec<u8> = [], priv starts: Vec<u64> = [] }
 
 pub fn Pile.new() -> Pile { Pile {} }

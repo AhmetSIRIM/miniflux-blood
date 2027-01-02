@@ -103,3 +103,20 @@ test "a player at the address of the settings stays" {
         assert feed.entries[0].content.contains("<iframe") && feed.entries[0].content.contains("src=\"https://videos.example/a\"")
     }
 }
+
+test "a long name of a server is not copied for each entry" {
+    provide { std.sys.Host } {
+        let bytes: Vec<u64> = []
+        for count in [100u64, 400] {
+            let site = "https://${"x".repeat(count * 100)}.example/"
+            let entries = [miniflux_blood.feed.Entry {
+                hash: "", title: "", url: "https://y.example/?ref=$number", comments_url: "", language: "", published_at: miniflux_blood.date.Moment { seconds: 0 }, content: "", author: "", reading_time: 0, enclosures: [], tags: [],
+            } for number in 0..count]
+            let feed = miniflux_blood.feed.Feed { title: "", feed_url: site.clone(), site_url: site, description: "", language: "", icon_url: "", ttl_minutes: 0, entries }
+            let before = std.perf.heap_bytes()
+            process(mut feed)
+            bytes.push(std.perf.heap_bytes() - before)
+        }
+        assert bytes[1] < 6 * bytes[0]
+    }
+}

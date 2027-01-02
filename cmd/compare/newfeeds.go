@@ -188,6 +188,7 @@ func (f *feedServer) addPages(mux *http.ServeMux) {
 	})
 	repeated := []byte(`<feed xmlns="http://www.w3.org/2005/Atom"><title>repeated</title><author><name>` + strings.Repeat("x", 900_000) + "</name></author>" + strings.Repeat("<entry/>", 200) + "</feed>")
 	page("repeated", func(w http.ResponseWriter, _ *http.Request) { w.Write(repeated) })
+	page("independent/{format}", func(w http.ResponseWriter, r *http.Request) { w.Write(independentFeed(r.PathValue("format"))) })
 	page("parts/{format}", func(w http.ResponseWriter, r *http.Request) { w.Write(feedInParts(r.PathValue("format"), "title")) })
 	page("signed-in", func(w http.ResponseWriter, r *http.Request) {
 		if name, password, _ := r.BasicAuth(); name != "ada" || password != feedPassword {
@@ -309,6 +310,10 @@ func (f *feedServer) settings() []setting {
 		// The rule keeps every entry out of the database.
 		{name: "new feed with a long author", variables: environment(), prepared: again, exchanges: []exchange{
 			one("in many entries", `{"feed_url":`+inJSON(f.at("/new/repeated"))+`,"block_filter_entry_rules":"EntryTitle=."}`, repetitive),
+		}},
+		{name: "new feeds with long texts that no entry takes", variables: environment("HTTP_CLIENT_MAX_BODY_SIZE=15"), prepared: again, exchanges: []exchange{
+			one("RSS", `{"feed_url":`+inJSON(f.at("/new/independent/RSS"))+`,"block_filter_entry_rules":"EntryTitle=."}`, ""),
+			one("Atom", `{"feed_url":`+inJSON(f.at("/new/independent/Atom"))+`,"block_filter_entry_rules":"EntryTitle=^Title 1"}`, ""),
 		}},
 		{name: "new feeds over many proxies", variables: environment("HTTP_CLIENT_PROXIES=" + f.plain.URL + "," + f.plain.URL + "/2"), prepared: again, exchanges: []exchange{
 			one("first", address("http://feeds.example/1"), needsProxy), one("second", address("http://feeds.example/2"), needsProxy),
@@ -452,6 +457,32 @@ func (f *feedServer) newFeeds() []exchange {
 
 // formats are those of feedInParts.
 var formats = []string{"RSS", "RDF", "Atom 1.0", "Atom 0.3", "JSON"}
+
+// independentFeed is a feed with a long text, and with many entries that have something of their own in its place.
+func independentFeed(format string) []byte {
+	start, entry, end, count := "<rss><channel><title>independent</title><link>https://site.example/"+strings.Repeat("long/", 240)+"</link>",
+		"<item><title>Title NUMBER</title><link>https://other.example/entries/NUMBER</link></item>", "</channel></rss>", 65_000
+	if format == "Atom" {
+		start = `<feed xmlns="http://www.w3.org/2005/Atom"><title>independent</title><category term="` + strings.Repeat("x", 1_000_000) + `"/>`
+		entry = `<entry><id>NUMBER</id><title>Title NUMBER</title><link href="https://other.example/NUMBER"/><category term="own"/></entry>`
+		end, count = "</feed>", 140
+	}
+	return repeatedFeed(start, entry, end, count)
+}
+
+// repeatedFeed is a feed that has the entry with each number below count.
+func repeatedFeed(start, entry, end string, count int) []byte {
+	out := []byte(start)
+	for number := range count {
+		// Every third entry has the same id as the one before it.
+		id := number
+		if number%3 == 2 {
+			id--
+		}
+		out = append(out, strings.NewReplacer("ID", strconv.Itoa(id), "NUMBER", strconv.Itoa(number)).Replace(entry)...)
+	}
+	return append(out, end...)
+}
 
 // feedInParts is a feed whose entries get so long with the address of their site that our program does not keep all of them
 // at once. Every third entry has the same id as the one before it.

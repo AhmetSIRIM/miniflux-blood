@@ -102,11 +102,11 @@ pub fn Files.add(mut f: Files, file: File, url: str) {
 }
 
 /// Adds the files whose absolute address is not known yet, and leaves out malformed ones.
-pub fn Files.add_all(mut f: Files, files: [File], site_url: str) {
+pub fn Files.add_all(mut f: Files, files: [File], site: miniflux_blood.url.Base) {
     for file in files {
         let address = miniflux_blood.text.trim(file.address)
         if address == "" { continue }
-        let url = miniflux_blood.url.resolved(site_url, address, "")
+        let url = site.resolved(address, "")
         if url != "" && !f.has(url) { f.add(file, url) }
     }
 }

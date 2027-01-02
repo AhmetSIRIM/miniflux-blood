@@ -10,12 +10,14 @@ pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting) -> Source fails {
     let document = read_document(mut reader)?
     let authors = [trim(name) for name in document.authors.names]
     authors.push(trim(document.author.name))
-    Source { feed: document.feed(setting), authors: miniflux_blood.feed.sorted_names(authors), reader, items: document.items }
+    let feed = document.feed(setting)
+    Source { site: miniflux_blood.url.Base.of(feed.site_url), feed, authors: miniflux_blood.feed.sorted_names(authors), reader, items: document.items }
 }
 
 /// A document that was read, except for its items.
 pub struct Source {
     priv feed: miniflux_blood.feed.Feed,
+    priv site: miniflux_blood.url.Base,
     /// For all items.
     priv authors: Vec<str>,
     priv reader: Reader,
@@ -24,26 +26,22 @@ pub struct Source {
 
 impl miniflux_blood.feed.Supply for Source {
     fn feed(x: Self) -> miniflux_blood.feed.Feed { x.feed.clone() }
-    fn repeated(x: Self) -> miniflux_blood.feed.Repeated {
-        // An item without an address has the one of the site as its title.
-        let per_entry = miniflux_blood.feed.bytes_of(x.authors) + x.feed.language.len() + 2 * x.feed.site_url.len()
-        miniflux_blood.feed.Repeated { entries: x.items.size, files: x.items.files, per_entry, per_file: x.feed.site_url.len() }
-    }
+    fn taken_bytes(x: Self) -> u64 { x.items.taken.bytes(miniflux_blood.feed.bytes_of(x.authors), 0, x.feed) }
     fn is_done(x: Self) -> bool { x.items.starts.len() == 0 }
     fn next(mut x: Self, setting: miniflux_blood.feed.Setting) -> Option<miniflux_blood.feed.Entry> fails { miniflux_blood.feed.Unreadable } {
         let item = x.items.pop(mut x.reader) catch { Error { .. } => fail miniflux_blood.feed.Unreadable {} }
         let .Some(item) = item else { return .None }
-        .Some(item.entry(x.feed, x.authors, setting))
+        .Some(item.entry(x.feed, x.site, x.authors, setting))
     }
 }
 
 priv fn trim(text: str) -> str { miniflux_blood.text.trim(text) }
 
 /// Returns the absolute address of the first link that is neither empty nor malformed, or an empty text.
-priv fn first_address(base: str, links: [str]) -> str {
+priv fn first_address(base: miniflux_blood.url.Base, links: [str]) -> str {
     for link in links {
         if trim(link) == "" { continue }
-        return miniflux_blood.url.resolve_link(base, trim(link)) catch { miniflux_blood.url.Malformed { .. } => continue }
+        return base.resolve(trim(link)) catch { miniflux_blood.url.Malformed { .. } => continue }
     }
     ""
 }
@@ -60,22 +58,22 @@ priv fn Document.feed(d: Document, setting: miniflux_blood.feed.Setting) -> mini
         feed_url: miniflux_blood.url.resolved(setting.address, feed_url, feed_url),
         description: trim(d.description),
         language: miniflux_blood.feed.language_tag(d.language),
-        icon_url: first_address(site_url, [d.favicon.clone(), d.icon.clone()]),
+        icon_url: first_address(miniflux_blood.url.Base.of(site_url), [d.favicon.clone(), d.icon.clone()]),
         ttl_minutes: 0,
         entries: [],
         site_url,
     }
 }
 
-priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, feed_authors: [str], setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
-    let url = first_address(feed.site_url, [item.url.clone(), item.external_url.clone()])
+priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, site: miniflux_blood.url.Base, feed_authors: [str], setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
+    let url = first_address(site, [item.url.clone(), item.external_url.clone()])
     let language = miniflux_blood.feed.language_tag(item.language)
     let authors = [trim(name) for name in item.authors.names]
     authors.push(trim(item.author.name))
     for name in feed_authors { authors.push(name.clone()) }
     let enclosures: Vec<miniflux_blood.feed.Enclosure> = []
     for file in item.attachments.values() {
-        let address = first_address(feed.site_url, [file.url.clone()])
+        let address = first_address(site, [file.url.clone()])
         if address != "" { enclosures.push(miniflux_blood.feed.Enclosure { url: address, mime_type: file.mime_type.clone(), size: file.size }) }
     }
     miniflux_blood.feed.Entry {
@@ -90,6 +88,22 @@ priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, feed_authors: [st
         reading_time: 0,
         enclosures,
         tags: miniflux_blood.feed.sorted_names([trim(tag) for tag in item.tags.values()]),
+    }
+}
+
+/// Counts what the entry takes from its feed.
+pub fn Item.count(item: Item, mut taken: miniflux_blood.feed.Taken) {
+    // It has all authors of the feed next to its own.
+    taken.authors += 1
+    if miniflux_blood.feed.language_tag(item.language) == "" { taken.languages += 1 }
+    // Without any text the address is also the title.
+    let times: u64 = if item.title("") == "" { 2 } else { 1 }
+    for link in [trim(item.url), trim(item.external_url)] {
+        if link != "" && taken.add(link, times) { break }
+    }
+    for file in item.attachments.values() {
+        let address = trim(file.url)
+        if address != "" { let _ = taken.add(address, 1) }
     }
 }
 
