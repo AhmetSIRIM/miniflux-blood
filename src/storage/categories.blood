@@ -11,8 +11,8 @@ pub struct Category { pub id: i64, pub title: str, pub user_id: i64, pub hide_gl
 @derive(sql.Row, std.Json)
 pub struct CountedCategory { pub id: i64, pub title: str, pub user_id: i64, pub hide_globally: bool, pub feed_count: i64, pub total_unread: i64 }
 
-/// Whether the user has a category with this title, in any case. Like Miniflux, this takes a failure for a no, and the
-/// query that follows fails too.
+/// Whether the user has a category with this title, in any case. Like Miniflux, this takes a failure for a no. If only this
+/// query fails, a title that differs in case can be stored a second time; the database refuses the same one.
 pub fn has_category_title(user_id: i64, title: str) -> bool needs { sql.Db } {
     let found = try sql.scalar_opt<bool>("SELECT true FROM categories WHERE user_id=$$1 AND lower(title)=lower($$2) LIMIT 1", [sql.int(user_id), sql.text(title)])
     found is .Ok(.Some(_))

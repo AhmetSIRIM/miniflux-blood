@@ -4,7 +4,7 @@
 
 namespace miniflux_blood.storage
 
-/// Marks the entries of a category as read, but for those that will only be published after this moment.
+/// Marks the entries of a category as read, but only those that were published before this moment.
 pub fn mark_category_as_read(user_id: i64, category_id: i64, before: std.time.Timestamp) needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock } fails { Failure } {
     let query = r"
 		UPDATE

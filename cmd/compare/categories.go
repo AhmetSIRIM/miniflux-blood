@@ -209,7 +209,7 @@ func comparePairs(sides []*side, count func(name, differs string, lines []string
 				answers[at] = append(answers[at], numbersInPair.ReplaceAllString(<-got, "number"))
 			}
 			slices.Sort(answers[at])
-			stored, err := s.store.Query("SELECT title FROM categories WHERE upper(title) = 'TWIN' ORDER BY title")
+			stored, err := s.store.Query("SELECT title FROM categories WHERE upper(title) = 'TWIN' UNION ALL SELECT 'changed or removed: ' || count(*) FROM categories WHERE id IN (2003, 2004) ORDER BY 1")
 			if err != nil {
 				return err
 			}
