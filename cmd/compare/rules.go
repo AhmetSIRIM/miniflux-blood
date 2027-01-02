@@ -172,7 +172,13 @@ func compareCases(ours, theirs, kind, name string, cases []ruleCase, limit time.
 				text, _ := json.Marshal(cases[i])
 				goes, _ := json.Marshal(expected[i])
 				comes, _ := json.Marshal(actual[i])
-				fmt.Printf("%.20000s\n  Miniflux %.20000s\n  ours     %.20000s\n", text, goes, comes)
+				// The start of a large result can be the same.
+				same := 0
+				for same < min(len(goes), len(comes)) && goes[same] == comes[same] {
+					same++
+				}
+				from := max(0, same-10_000)
+				fmt.Printf("%.20000s\n  from byte %d, the first different one is %d\n  Miniflux %.20000s\n  ours     %.20000s\n", text, from, same, goes[from:], comes[from:])
 			}
 		}
 	}

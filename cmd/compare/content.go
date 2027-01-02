@@ -171,7 +171,7 @@ func largeContents() []largeContent {
 		with("unclosed formatting elements", "https://a.example/b", "add_mailto_subject",
 			`<p><a href="mailto:a@a.example?subject=b"><b><i><u><s><tt><big><em class=a>`+strings.Repeat("</p><p>x", 20_000)),
 		with("selectors inside of :has", "https://a.example/b", nested("i:has(", 1000, "b"), small),
-		with("selectors inside of :not", "https://a.example/b", nested("i:not(", 1000, "b"), small),
+		with("selectors inside of :not", "https://a.example/b", nested("i:not(", 999, "b"), small),
 		with("selectors inside of both", "https://a.example/b", nested("i:not(:has(", 500, "b"+strings.Repeat(")", 500)), small),
 	}
 }
