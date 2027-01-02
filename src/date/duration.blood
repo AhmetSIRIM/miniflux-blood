@@ -33,20 +33,28 @@ pub fn duration(text: str) -> Option<i64> {
             at += 1
         }
         let digits = at - start
-        let part = 0.0f64
+        let part: u64 = 0
+        let scale = 1.0f64
         if at < text.len() && text.byte(at) == '.' {
             at += 1
             let first = at
-            while at < text.len() && is_digit(text.byte(at)) { at += 1 }
+            let fits = true
+            while at < text.len() && is_digit(text.byte(at)) {
+                // The first digit that does not fit ends the number, even if a later one would fit again.
+                let digit = (text.byte(at) - '0').to_u64()
+                fits = fits && part <= (MAX_DURATION - digit) / 10
+                if fits { part = part * 10 + digit; scale *= 10.0 }
+                at += 1
+            }
             digits += at - first
-            part = std.num.parse_f64("0.${text[first..at]}") ?? 0.0
         }
         if digits == 0 { return .None }
         let unit_start = at
         while at < text.len() && text.byte(at) != '.' && !is_digit(text.byte(at)) { at += 1 }
         let unit = unit_of(text[unit_start..at]) ?? 0
         if unit == 0 || whole > MAX_DURATION / unit { return .None }
-        let value = whole * unit + (part * unit.to_f64()).to_u64()
+        // In this order, the result is rounded as in Go.
+        let value = whole * unit + (part.to_f64() * (unit.to_f64() / scale)).to_u64()
         if value > MAX_DURATION || total > MAX_DURATION - value { return .None }
         total += value
     }
