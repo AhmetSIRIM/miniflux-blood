@@ -15,10 +15,10 @@ priv fn test_entry() -> miniflux_blood.feed.Entry {
     }
 }
 
-priv fn blocks(texts: RuleTexts) -> bool needs { std.sys.Stdio } { texts.rules().blocks(test_entry(), now()) }
+priv fn blocks(texts: RuleTexts) -> bool needs { std.sys.Stdio } { texts.blocked([test_entry()], now())[0] }
 
 priv fn fits(text: str, entry: miniflux_blood.feed.Entry) -> bool needs { std.sys.Stdio } {
-    RuleTexts { user_block: text.clone() }.rules().blocks(entry, now())
+    RuleTexts { user_block: text.clone() }.blocked([entry.clone()], now())[0]
 }
 
 test "each line with an equals sign is a rule" {
@@ -50,6 +50,36 @@ test "what blocks an entry counts before what keeps it" {
         ] {
             assert blocks(RuleTexts { user_block: block.clone(), user_keep: keep.clone() }) == expected
             assert blocks(RuleTexts { feed_block: block.clone(), feed_keep: keep.clone() }) == expected
+        }
+    }
+}
+
+test "every entry gets its own answer" {
+    let other = test_entry()
+    other.title = "Other"
+    other.author = "Nobody"
+    let entries = [test_entry(), other, test_entry()]
+    provide { std.sys.Host } {
+        for (texts, expected) in [
+            (RuleTexts { user_block: "EntryTitle=Other" }, [false, true, false]), (RuleTexts { feed_keep: "EntryTitle=Other" }, [true, false, true]),
+            (RuleTexts { blocklist: "Nobody" }, [false, true, false]), (RuleTexts { keeplist: "Nobody" }, [true, false, true]),
+            (RuleTexts { blocklist: "Nobody", keeplist: "Nobody" }, [true, true, true]), (RuleTexts { user_keep: "EntryTitle=Other", keeplist: "Author" }, [true, false, true]),
+            (RuleTexts { user_block: "EntryTitle=Other", feed_block: "EntryAuthor=Test" }, [true, true, true]), (RuleTexts {}, [false, false, false]),
+        ] { let answers = texts.blocked(entries, now()); for i in 0..3u64 { assert answers[i] == expected[i] } }
+        assert RuleTexts { user_block: "EntryTitle=Other" }.blocked([], now()).len() == 0
+    }
+}
+
+test "equal patterns are made ready once, and only some are ready at the same time" {
+    let patterns = ReadyPatterns {}
+    provide { std.sys.Host } {
+        for i in 0..MAX_READY * 2 + 10 {
+            for text in ["Test", "T${i}|Test"] {
+                let marks: Vec<bool> = [false]
+                assert patterns.mark(text, mut marks, [test_entry()], is_anywhere) && marks[0]
+            }
+            // Also where all had to go, the pattern that every round uses comes back.
+            assert patterns.known.len() <= MAX_READY && (i + 2 > MAX_READY || patterns.known.len() == i + 2)
         }
     }
 }

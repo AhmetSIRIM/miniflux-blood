@@ -27,14 +27,14 @@ pub fn process(mut feed: miniflux_blood.feed.Feed, settings: Settings = Settings
 {
     let feed_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(feed.feed_url)
     let site_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(feed.site_url)
-    let rules = settings.rules.rules()
     let address_rule = miniflux_blood.rewrite.AddressRule.parse(settings.address_rule)
     let now = miniflux_blood.date.Moment.of(std.sys.Clock.wall())
     let options = miniflux_blood.html.CleaningOptions { opens_new_tab: settings.opens_new_tab }
+    let blocked = settings.rules.blocked(feed.entries, now)
     let entries: Vec<miniflux_blood.feed.Entry> = []
     while true {
         let .Ok(entry) = try feed.entries.pop() else { break }
-        if rules.blocks(entry, now) { continue }
+        if blocked[feed.entries.len()] { continue }
         let entry_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(entry.url)
         if feed_url is .Some(feed_url) && site_url is .Some(site_url) && entry_url is .Some(entry_url) {
             entry.url = entry_url.without_tracking([feed_url.host_name(), site_url.host_name()])

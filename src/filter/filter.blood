@@ -16,21 +16,20 @@ pub struct RuleTexts {
     pub keeplist: str = "",
 }
 
-/// Rules that are ready to look at entries.
-pub struct Rules {
-    priv block: Vec<Rule>,
-    priv keep: Vec<Rule>,
-    priv blocklist: Option<miniflux_blood.pattern.Pattern>,
-    priv keeplist: Option<miniflux_blood.pattern.Pattern>,
-}
+/// How many patterns are ready at once. Each takes a lot more memory than its text.
+priv const MAX_READY: u64 = 1024
+
+/// The patterns of rules that were needed before, so that rules with the same pattern share it. What is not valid is none.
+priv struct ReadyPatterns { priv known: std.Map<str, Option<miniflux_blood.pattern.Pattern>> = std.Map.new() }
 
 @derive(Copy)
 priv enum Field { Title, Url, CommentsUrl, Content, Author, Tag }
 
 priv enum Rule {
-    Field(Field, miniflux_blood.pattern.Pattern),
+    /// A field and the pattern for it.
+    Field(Field, str),
     Date(DateRule),
-    /// A rule with a mistake. It fits no entry, but where entries have to fit a rule to stay, it counts as one.
+    /// A rule with a mistake outside of its pattern. It fits no entry, but where entries have to fit a rule to stay, it counts as one.
     Broken,
 }
 
@@ -44,23 +43,47 @@ priv enum DateRule {
     Older(i64),
 }
 
-/// Reads the rules once for all entries. A pattern with a mistake is ignored, with a warning.
-pub fn RuleTexts.rules(t: RuleTexts) -> Rules needs { std.sys.Stdio } {
-    Rules {
-        block: rules_in([t.user_block.clone(), t.feed_block.clone()]),
-        keep: rules_in([t.user_keep.clone(), t.feed_keep.clone()]),
-        blocklist: if t.blocklist == "" { .None } else { pattern(t.blocklist) },
-        keeplist: if t.keeplist == "" { .None } else { pattern(t.keeplist) },
+/// Tells for each entry whether the rules keep it out. What blocks an entry counts before what keeps it. As soon as there is a
+/// rule that keeps entries, all others are out. A pattern with a mistake is ignored, with a warning.
+pub fn RuleTexts.blocked(t: RuleTexts, entries: [miniflux_blood.feed.Entry], now: miniflux_blood.date.Moment) -> Vec<bool> needs { std.sys.Stdio } {
+    // Each rule looks at all entries before the next one, so that its pattern is not needed again after that.
+    let patterns = ReadyPatterns {}
+    let blocked: Vec<bool> = [false for _ in entries]
+    for rule in rules_in([t.user_block.clone(), t.feed_block.clone()]) { rule.mark(mut blocked, entries, now, mut patterns) }
+    let kept = blocked.clone()
+    let keeping = rules_in([t.user_keep.clone(), t.feed_keep.clone()])
+    for rule in keeping { rule.mark(mut kept, entries, now, mut patterns) }
+    let kept_by_list = blocked.clone()
+    if t.blocklist != "" { let _ = patterns.mark(t.blocklist, mut blocked, entries, is_anywhere) }
+    let has_keeplist = t.keeplist != "" && patterns.mark(t.keeplist, mut kept_by_list, entries, is_anywhere)
+    if keeping.len() == 0 {
+        // A list that is missing or has a mistake keeps everything.
+        if !has_keeplist { return blocked }
+        kept = kept_by_list
     }
+    for i in 0..entries.len() { blocked[i] = blocked[i] || !kept[i] }
+    blocked
 }
 
-priv fn pattern(text: str) -> Option<miniflux_blood.pattern.Pattern> needs { std.sys.Stdio } {
-    let found: Option<miniflux_blood.pattern.Pattern> = try miniflux_blood.pattern.Pattern.parse(text)
-    if found is .None { std.sys.Stdio.eprintln("a rule is ignored, because its pattern is not valid: ${std.json.encode(text)}") }
-    found
+/// Marks the entries that fit a pattern, and returns whether the pattern is valid. What is marked already is not looked at.
+fn ReadyPatterns.mark(
+    mut r: ReadyPatterns, text: str, mut marks: Vec<bool>, entries: [miniflux_blood.feed.Entry],
+    fits: (miniflux_blood.pattern.Pattern, miniflux_blood.feed.Entry) -> bool,
+) -> bool needs { std.sys.Stdio } {
+    if !r.known.contains(text) {
+        if r.known.len() == MAX_READY { r.known.clear() }
+        let pattern: Option<miniflux_blood.pattern.Pattern> = try miniflux_blood.pattern.Pattern.parse(text)
+        r.known.insert(text.clone(), move pattern)
+    }
+    if r.known.get_view(text) is .Some(.Some(pattern)) {
+        for i in 0..entries.len() { marks[i] = marks[i] || fits(pattern, entries[i]) }
+        return true
+    }
+    std.sys.Stdio.eprintln("a rule is ignored, because its pattern is not valid: ${std.json.encode(text)}")
+    false
 }
 
-priv fn rules_in(texts: [str]) -> Vec<Rule> needs { std.sys.Stdio } {
+priv fn rules_in(texts: [str]) -> Vec<Rule> {
     let out: Vec<Rule> = []
     for text in texts { for line in text.split("\n") { if parts_of(line) is .Some((field, value)) { out.push(rule(field, value)) } } }
     out
@@ -72,7 +95,7 @@ priv fn parts_of(line: str) -> Option<(str, str)> {
     .Some((miniflux_blood.text.trim(field), miniflux_blood.text.trim(value)))
 }
 
-priv fn rule(field: str, value: str) -> Rule needs { std.sys.Stdio } {
+priv fn rule(field: str, value: str) -> Rule {
     let wanted: Field = match field {
         "EntryDate" => return if date_rule(value) is .Some(rule) { .Date(rule) } else { .Broken },
         "EntryTitle" => .Title,
@@ -83,7 +106,7 @@ priv fn rule(field: str, value: str) -> Rule needs { std.sys.Stdio } {
         "EntryTag" => .Tag,
         _ => return .Broken,
     }
-    if pattern(value) is .Some(pattern) { .Field(wanted, pattern) } else { .Broken }
+    .Field(wanted, value.clone())
 }
 
 priv fn date_rule(text: str) -> Option<DateRule> {
@@ -108,33 +131,25 @@ priv fn age(text: str) -> Option<i64> {
     .Some(miniflux_blood.text.integer(text[0..text.len() - 1])?.wrapping_mul(86_400_000_000_000))
 }
 
-/// Whether the rules keep an entry out. What blocks an entry counts before what keeps it. As soon as there is a rule that
-/// keeps entries, all others are out.
-pub fn Rules.blocks(r: Rules, entry: miniflux_blood.feed.Entry, now: miniflux_blood.date.Moment) -> bool {
-    if fits_any(r.block, entry, now) { return true }
-    if r.blocklist is .Some(pattern) && is_anywhere(pattern, entry) { return true }
-    if r.keep.len() > 0 { return !fits_any(r.keep, entry, now) }
-    if r.keeplist is .Some(pattern) { return !is_anywhere(pattern, entry) }
-    false
-}
-
-priv fn fits_any(rules: [Rule], entry: miniflux_blood.feed.Entry, now: miniflux_blood.date.Moment) -> bool {
-    for rule in rules { if rule.fits(entry, now) { return true } }
-    false
-}
-
-priv fn Rule.fits(r: Rule, entry: miniflux_blood.feed.Entry, now: miniflux_blood.date.Moment) -> bool {
+/// Marks the entries that fit the rule.
+priv fn Rule.mark(r: Rule, mut marks: Vec<bool>, entries: [miniflux_blood.feed.Entry], now: miniflux_blood.date.Moment, mut patterns: ReadyPatterns)
+    needs { std.sys.Stdio }
+{
     match r {
-        .Date(rule) => fits_date(rule, entry.published_at, now),
-        .Field(field, pattern) => match field {
-            .Title => pattern.is_in(entry.title),
-            .Url => pattern.is_in(entry.url),
-            .CommentsUrl => pattern.is_in(entry.comments_url),
-            .Content => pattern.is_in(entry.content),
-            .Author => pattern.is_in(entry.author),
-            .Tag => is_in_any(pattern, entry.tags),
-        },
-        .Broken => false,
+        .Date(rule) => for i in 0..entries.len() { marks[i] = marks[i] || fits_date(rule, entries[i].published_at, now) },
+        .Field(field, text) => { let _ = patterns.mark(text, mut marks, entries, { pattern, entry => is_in_field(pattern, field, entry) }) },
+        .Broken => {},
+    }
+}
+
+priv fn is_in_field(pattern: miniflux_blood.pattern.Pattern, field: Field, entry: miniflux_blood.feed.Entry) -> bool {
+    match field {
+        .Title => pattern.is_in(entry.title),
+        .Url => pattern.is_in(entry.url),
+        .CommentsUrl => pattern.is_in(entry.comments_url),
+        .Content => pattern.is_in(entry.content),
+        .Author => pattern.is_in(entry.author),
+        .Tag => is_in_any(pattern, entry.tags),
     }
 }
 
