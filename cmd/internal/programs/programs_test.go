@@ -75,10 +75,18 @@ func TestTheEndOfAProgramLeavesAnotherOneWithItsNumber(t *testing.T) {
 
 func TestAChildInAnotherGroupDoesNotKeepItsParentRunning(t *testing.T) {
 	var output bytes.Buffer
-	command := exec.Command("sh", "-c", `perl -e 'setpgrp(0, 0); print "$$\n"; close STDERR; $| = 1; sleep 20' & sleep 0.5`)
+	// The program ends when its child has written its number, which the child does when it has left the group.
+	command := exec.Command("sh", "-c", `perl -e 'setpgrp(0, 0); $| = 1; print "$$\n"; print STDERR "x\n"; close STDERR; sleep 20' 2>&3 & read line <&4`)
 	command.Stdout = &output
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	command.ExtraFiles = []*os.File{writer, reader}
 	started := time.Now()
-	err := Run(command, time.Minute, nothing)
+	err = Run(command, time.Minute, nothing)
 	if took := time.Since(started); took > 15*time.Second || !errors.Is(err, exec.ErrWaitDelay) {
 		t.Fatalf("the program ends after %s: %v", took, err)
 	}
@@ -88,4 +96,28 @@ func TestAChildInAnotherGroupDoesNotKeepItsParentRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	syscall.Kill(id, syscall.SIGKILL)
+}
+
+func TestAProgramThatIsOnlyStoppedHasNotEnded(t *testing.T) {
+	p, err := Start(exec.Command("sleep", "1"), time.Minute, nothing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := p.command.Process.Pid
+	if err := syscall.Kill(id, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { result <- p.Wait() }()
+	select {
+	case err := <-result:
+		t.Fatalf("it counts as ended: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := syscall.Kill(id, syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
 }

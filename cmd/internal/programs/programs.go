@@ -280,13 +280,23 @@ func (p *Program) forget() error {
 
 // waitForEnd returns when a process that this command has started has ended, and leaves its result for who asks for it.
 func waitForEnd(id int) error {
-	const oneProcess = 1
-	// The system writes what has happened here. That needs less than this on every one.
-	var result [256]byte
+	const (
+		oneProcess = 1
+		// The place of what has happened in the result, and its value for a process that only waits to go on.
+		code    = 2
+		stopped = 5
+	)
+	// The system writes the result here. It needs less than this on every one.
+	var result [64]int32
 	for {
 		_, _, mistake := syscall.Syscall6(syscall.SYS_WAITID, oneProcess, uintptr(id), uintptr(unsafe.Pointer(&result)), syscall.WEXITED|syscall.WNOWAIT, 0, 0)
-		if mistake == 0 {
+		if mistake == 0 && result[code] != stopped {
 			return nil
+		}
+		if mistake == 0 {
+			// macOS also returns for a stopped process, and would do so again at once.
+			time.Sleep(50 * time.Millisecond)
+			continue
 		}
 		if mistake != syscall.EINTR {
 			return fmt.Errorf("waiting for a program: %w", mistake)
