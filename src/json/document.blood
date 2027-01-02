@@ -68,7 +68,7 @@ priv struct Hub {}
 priv fn read_document(mut r: Reader) -> Document fails { Error } {
     let document = Document {}
     Target.fill(mut document, mut r)?
-    document.items.finish()
+    document.items.finish(mut r)?
     document
 }
 
@@ -147,12 +147,25 @@ impl Target for Items {
     }
 }
 
-/// Leaves only the items of the last list, and sorts what changes them for `pop`.
-priv fn Items.finish(mut items: Items) {
+/// Leaves only the items of the last list, and sorts what changes them for `pop`. An item that was changed counts once more,
+/// because it can take something else from the feed than each of its values alone.
+priv fn Items.finish(mut items: Items, mut r: Reader) fails { Error } {
     let size = items.size
     items.starts.truncate(size)
     items.changes = [(number, start) for (number, start) in items.changes if number < size]
     items.changes.sort()
+    let at: u64 = 0
+    while at < items.changes.len() {
+        let (number, item) = (items.changes[at].0, Item {})
+        r.at = items.starts[number]
+        Target.fill(mut item, mut r)?
+        while at < items.changes.len() && items.changes[at].0 == number {
+            r.at = items.changes[at].1
+            Target.fill(mut item, mut r)?
+            at += 1
+        }
+        item.count(mut items.taken)
+    }
 }
 
 /// Reads the last item and takes it out. It has been read before without a mistake.

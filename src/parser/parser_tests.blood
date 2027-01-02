@@ -332,3 +332,13 @@ test "a site with many dots in its address is not read for each link to it" {
         }
     }
 }
+
+test "an item in two lists counts with what it has from both" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let document = "{\"home_page_url\":\"https://x.example/${"x".repeat(10_000)}\",\"items\":[{\"url\":\"/a\",\"external_url\":\"#\"}],\"items\":[{\"url\":\"\"}]}"
+        let (bytes, counted) = address_bytes(document, setting)?
+        assert bytes > 20_000
+        assert counted > 19_000
+    }
+}

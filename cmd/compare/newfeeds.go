@@ -517,7 +517,8 @@ func feedWithLinks(format, site string) string {
 	case "Atom 0.3":
 		return `<feed version="0.3" xmlns="http://purl.org/atom/ns#"><title>links</title><link href="` + site + `"/>` + all + "</feed>"
 	}
-	return `{"title":"links","home_page_url":"` + site + `","items":[` + strings.Join(entries, ",") + "]}"
+	// The second list changes what the items of the first one have.
+	return `{"title":"links","home_page_url":"` + site + `","items":[{"url":"/a","external_url":"#"},{"url":"a","title":"a title"}],"items":[{"url":""},{"title":""},` + strings.Join(entries, ",") + "]}"
 }
 
 // repeatedFeed is a feed that has the entry with each number below count.
