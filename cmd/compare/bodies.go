@@ -22,7 +22,7 @@ func bodies() []exchange {
 	}
 	spaces := func(count int) string { return strings.Repeat(" ", count) }
 
-	for _, page := range [][2]string{{"POST", "/v1/api%2Dkeys"}, {"POST", "/v1/%61pi-keys"}, {"PUT", "/v1/%75sers/1"}, {"PUT", "/v1/users/%31"}, {"POST", "/%761/user%73"}} {
+	for _, page := range [][2]string{{"POST", "/v1/api%2Dkeys"}, {"POST", "/v1/%61pi-keys"}, {"PUT", "/v1/%75sers/1"}, {"PUT", "/v1/users/%31"}, {"POST", "/%761/user%73"}, {"POST", "/v1/%63ategories"}, {"PUT", "/v1/categories/%31"}} {
 		for _, size := range []int{300_000, limit} {
 			add(fmt.Sprintf("%s %s with %d bytes", page[0], page[1], size), send(page[0], page[1], padded(size), admin))
 			add(fmt.Sprintf("%s %s with %d bytes in pieces", page[0], page[1], size), chunked(page[0], page[1], []string{padded(size)}, admin))
@@ -32,7 +32,7 @@ func bodies() []exchange {
 	}
 	odd("long body for an escaped page that reads none", send("POST", "/v1/%6De", padded(300_000), admin), unreadBody)
 
-	for _, page := range [][2]string{{"POST", "/v1/api-keys"}, {"PUT", "/v1/users/1"}, {"POST", "/v1/users"}, {"PUT", "/v1/users/abc"}} {
+	for _, page := range [][2]string{{"POST", "/v1/api-keys"}, {"PUT", "/v1/users/1"}, {"POST", "/v1/users"}, {"PUT", "/v1/users/abc"}, {"POST", "/v1/categories"}, {"PUT", "/v1/categories/1"}, {"PUT", "/v1/categories/99"}} {
 		for _, sent := range [][2]string{
 			{"a number that the limit cuts", spaces(limit-1) + "12"},
 			{"a number at the limit", spaces(limit-1) + "1"},
@@ -44,7 +44,7 @@ func bodies() []exchange {
 			{"an object, and less than Go skips", "{}" + spaces(200_000)},
 			{"a mistake, and more than the limit", "x" + spaces(limit)},
 			{"a mistake, and more than Go skips", "x" + spaces(300_000)},
-			{"a wrong type, and more than the limit", `{"description":1,"username":1}` + spaces(limit)},
+			{"a wrong type, and more than the limit", `{"description":1,"username":1,"title":1}` + spaces(limit)},
 			{"a long object, and more than Go skips", padded(500_000) + spaces(600_000)},
 			{"a long object, and more than Go skips or has read", padded(600_000) + spaces(448_577)},
 			{"a long object", padded(300_000)},
@@ -61,6 +61,7 @@ func bodies() []exchange {
 		}
 	}
 	odd("body above the limit from a user without rights", send("POST", "/v1/users", padded(limit+1), user), tooLong)
+	odd("body above the limit for a category that does not exist", send("PUT", "/v1/categories/99", padded(limit+1), admin), tooLong)
 	odd("body above the limit for no number", send("PUT", "/v1/users/abc", padded(limit+1), admin), tooLong)
 	odd("object, and more spaces than the limit", send("PUT", "/v1/users/1", "{}"+spaces(limit), admin), tooLong)
 	pieces := slices.Repeat([]string{spaces(8_000)}, 50)
@@ -132,7 +133,7 @@ func withoutLogin(base string) []exchange {
 	}{
 		{"GET", "/readyz", checkBody}, {"POST", "/readiness", checkBody}, {"GET", base + "/healthcheck", checkBody}, {"HEAD", base + "/healthcheck", checkBody},
 		{"GET", "/ready%7A", checkBody}, {"GET", base + "/%68ealthcheck", checkBody},
-		{"GET", "/liveness", ""}, {"POST", "/healthz", ""}, {"GET", base + "/v1/me", ""}, {"POST", base + "/v1/users", ""}, {"PUT", base + "/v1/%75sers/1", ""}, {"GET", base + "/v1/nothing", ""},
+		{"GET", "/liveness", ""}, {"POST", "/healthz", ""}, {"GET", base + "/v1/me", ""}, {"POST", base + "/v1/users", ""}, {"PUT", base + "/v1/%75sers/1", ""}, {"POST", base + "/v1/categories", ""}, {"PUT", base + "/v1/%63ategories/1", ""}, {"GET", base + "/v1/nothing", ""},
 	} {
 		name := page.method + " " + page.path
 		for _, request := range [][2]string{

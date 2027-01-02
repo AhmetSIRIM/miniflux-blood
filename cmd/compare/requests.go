@@ -20,6 +20,7 @@ const (
 	webPages    = "the web pages are not written yet"
 	longValue   = "a long value is cut in the log"
 	serverError = "the reason of an error in the server is only in the log"
+	longTitle   = "the reason of an error in the server is only in the log, which has the start of a long value"
 	oddBytes    = "a str of Blood only holds UTF-8, so the log has another character"
 	oddName     = "the reason of an error in the server is only in the log, which has another character for a byte that is no UTF-8"
 	cutBody     = "the HTTP server of Blood closes the connection when a body ends early"
@@ -44,6 +45,7 @@ var limits = map[string]limit{
 	redirected:  {parts: []string{"Content-Length"}},
 	numberZone:  {parts: []string{"body"}},
 	ownZone:     {parts: []string{"body"}},
+	checkBody:   {ours: map[string]string{"status": "413", "body": "Content Too Large\n", "X-Content-Type-Options": "[nosniff]"}},
 	partsRead:   {parts: []string{"Connection"}},
 	textsRead: {parts: []string{"body"}, line: func(expected, actual string) bool {
 		return strings.HasPrefix(expected, `level=WARN msg="Bad Request" error="invalid escape sequence `) && strings.HasPrefix(actual, `level=WARN msg="Bad Request" error="invalid escape sequence `)
@@ -52,16 +54,21 @@ var limits = map[string]limit{
 	oldProtocol: {parts: []string{"Connection", "Protocol"}},
 	oddBytes:    {line: isLineWithBytes},
 	oddName:     {parts: []string{"body"}, line: isLineWithBytes},
-	longValue: {line: func(expected, actual string) bool {
-		before, after, isCut := strings.Cut(actual, "...[cut]")
-		return isCut && strings.HasPrefix(expected, before) && strings.HasSuffix(expected, after)
-	}},
+	longValue:   {line: isCutLine},
+	longTitle:   {parts: []string{"body"}, line: isCutLine},
+}
+
+func isCutLine(expected, actual string) bool {
+	before, after, isCut := strings.Cut(actual, "...[cut]")
+	return isCut && strings.HasPrefix(expected, before) && strings.HasSuffix(expected, after)
 }
 
 // limit has the names of the parts of an answer that may differ, and what may differ in a line of the log.
 type limit struct {
 	parts []string
 	line  func(expected, actual string) bool
+	// ours has parts that may only differ if they are this in our answer. A status among them has to differ.
+	ours map[string]string
 }
 
 var escapedByte = regexp.MustCompile(`\\x[89a-f][0-9a-f]`)
@@ -77,8 +84,14 @@ func unexplained(reason string, lines []string) []string {
 		return nil
 	}
 	var out []string
+	if status := limit.ours["status"]; status != "" && !slices.ContainsFunc(lines, func(line string) bool { return strings.HasPrefix(line, "status: ") }) {
+		out = append(out, "status: both programs have the same, and ours should be "+status)
+	}
 	for _, line := range lines {
 		name, _, _ := strings.Cut(line, ": ")
+		if part, isKnown := limit.ours[name]; isKnown && strings.HasSuffix(line, ", ours "+strconv.Quote(part)) {
+			continue
+		}
 		expected, actual, isLog := strings.Cut(strings.TrimPrefix(line, inLogOfMiniflux), inOurLog)
 		if isLog && (limit.line == nil || !limit.line(expected, actual)) || !isLog && !slices.Contains(limit.parts, name) {
 			out = append(out, line)
@@ -335,6 +348,10 @@ func settings() []setting {
 				`{"block_filter_entry_rules":"EntryTitle=a+\nEntryDate=max-age:3d","external_font_hosts":"a.example b.example"}`,
 			}, 300),
 			changesOfUsers())},
+		// The log has the local time, in a zone that the database does not have.
+		{name: "categories", variables: []string{"HTTP_SERVER_MAX_BODY_SIZE=1", "LOG_LEVEL=debug", "TZ=Asia/Kathmandu"}, prepared: preparedCategories, exchanges: slices.Concat(changesOfCategories(),
+			damaged("POST", "/v1/categories", ownerKey, []string{`{"title":"a","hide_globally":true,"other":[1,{"a":null}]}`, `{"TITLE":"\u00e9\ud83d\udc4b","hide_globally":null}`}, 150),
+			damaged("PUT", "/v1/categories/2003", ownerKey, []string{`{"title":"Blogs","hide_globally":false}`, `{"title":"\u00e9\ud83d\udc4b","hide_globally":true,"other":-1.5e3}`}, 150))},
 		// A limit of 15 MiB, which our program lowers.
 		{name: "long settings", prepared: []string{
 			"UPDATE users SET last_login_at = '2024-07-01 21:30:00+00' WHERE id = 4",

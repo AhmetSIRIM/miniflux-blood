@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// The categories that a user sorts feeds into. One of somebody else is answered like one that does not exist.
+namespace miniflux_blood.api
+
+/// Calls for the category in the path, and answers if the user has no such one.
+priv fn known_category(request: miniflux_blood.server.Request, user_id: i64) -> Result<miniflux_blood.storage.Category, miniflux_blood.server.Reply> needs { sql.Db, sql.pg.Pg, std.Log } {
+    let id = id_in(request)
+    if id == 0 { return .Err(miniflux_blood.server.bad_request(request, "invalid category ID")) }
+    match try miniflux_blood.storage.category(user_id, id) {
+        .Ok(.Some(category)) => .Ok(category),
+        .Ok(.None) => .Err(miniflux_blood.server.not_found(request)),
+        .Err(failure) => .Err(miniflux_blood.server.server_error(request, failure.message)),
+    }
+}
+
+priv fn all_categories(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    let encoded = if wants_counts(request) {
+        let user = match known_user(request, user_id) { .Ok(user) => user, .Err(reply) => return reply }
+        try { miniflux_blood.json_output.encode(miniflux_blood.storage.counted_categories(user.id, user.categories_sorting_order)?) }
+    } else { try { miniflux_blood.json_output.encode(miniflux_blood.storage.categories(user_id)?) } }
+    match encoded { .Ok(text) => miniflux_blood.server.json(request, 200, text), .Err(failure) => miniflux_blood.server.server_error(request, failure.message) }
+}
+
+/// Go takes these words for true. Any other text counts as false.
+priv fn wants_counts(request: miniflux_blood.server.Request) -> bool {
+    match miniflux_blood.text.from_bytes(miniflux_blood.url.parameter(request.query, "counts")) { "1" | "t" | "T" | "true" | "TRUE" | "True" => true, _ => false }
+}
+
+priv fn new_category(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user_id: i64, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply
+    needs { sql.Db, sql.pg.Pg, std.Log }
+{
+    let fields = match fields_of(request, body, site, "CategoryCreationRequest", [
+        miniflux_blood.json_input.Field { name: "title", kind: .Text }, miniflux_blood.json_input.Field { name: "hide_globally", kind: .Flag },
+    ], mut keeps_open) { .Ok(fields) => fields, .Err(reply) => return reply }
+    let title = fields.text("title") ?? ""
+    if title == "" { return miniflux_blood.server.bad_request(request, NO_TITLE) }
+    free.with_permit(1) {
+        if miniflux_blood.storage.has_category_title(user_id, title) { return miniflux_blood.server.bad_request(request, TITLE_IS_TAKEN) }
+        match try miniflux_blood.storage.create_category(user_id, title, fields.flag("hide_globally") ?? false) {
+            .Ok(category) => miniflux_blood.server.json(request, 201, miniflux_blood.json_output.encode(category)),
+            .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+        }
+    }
+}
+
+priv const NO_TITLE: str = "The title is mandatory."
+priv const TITLE_IS_TAKEN: str = "This category already exists."
+
+/// Like Miniflux, this looks for the category before it reads the body.
+priv fn changed_category(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user_id: i64, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply
+    needs { sql.Db, sql.pg.Pg, std.Log }
+{
+    let found = free.with_permit(1) { known_category(request, user_id) }
+    let category = match move found { .Ok(category) => category, .Err(reply) => return reply }
+    let changes = match fields_of(request, body, site, "CategoryModificationRequest", [
+        miniflux_blood.json_input.Field { name: "title", kind: .Text, has_null: true }, miniflux_blood.json_input.Field { name: "hide_globally", kind: .Flag, has_null: true },
+    ], mut keeps_open) { .Ok(fields) => fields, .Err(reply) => return reply }
+    if changes.text("title") is .Some(title) && title == "" { return miniflux_blood.server.bad_request(request, NO_TITLE) }
+    free.with_permit(1) {
+        if changes.text("title") is .Some(title) {
+            if miniflux_blood.storage.has_another_category(user_id, category.id, title) { return miniflux_blood.server.bad_request(request, TITLE_IS_TAKEN) }
+            category.title = title
+        }
+        category.hide_globally = changes.flag("hide_globally") ?? category.hide_globally
+        match try miniflux_blood.storage.update_category(category) {
+            .Ok(_) => miniflux_blood.server.json(request, 201, miniflux_blood.json_output.encode(category)),
+            .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+        }
+    }
+}
+
+priv fn removed_category(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    let id = id_in(request)
+    if id == 0 { return miniflux_blood.server.bad_request(request, "invalid category ID") }
+    match try miniflux_blood.storage.has_category(user_id, id) {
+        .Ok(true) => done(request, try miniflux_blood.storage.remove_category(user_id, id)),
+        .Ok(false) => miniflux_blood.server.not_found(request),
+        .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+    }
+}
+
+priv fn category_marked_as_read(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock } {
+    match known_category(request, user_id) {
+        .Ok(category) => done(request, try miniflux_blood.storage.mark_category_as_read(user_id, category.id, std.sys.Clock.wall())),
+        .Err(reply) => reply,
+    }
+}
