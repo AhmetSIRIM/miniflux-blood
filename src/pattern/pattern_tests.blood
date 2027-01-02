@@ -2,7 +2,8 @@ namespace miniflux_blood.pattern
 
 test "what the syntax of Go allows" {
     for pattern in [
-        "", "a|b*?", "|", "(?:)*", "(?i)x(?-i:y)", "(?P<name_1>a)(?<b>c)", "(?<a>b)(?<a>c)", "[]a-]", "[^]]", "[[:alpha:]-z]", "[a[:^digit:]]", "[[]", "{", "a{,3}", "a{01}", "a{2}{x", "a*(?i)*",
+        "", "a|b*?", "|", "(?:)*", "(?i)x(?-i:y)", "(?P<name_1>a)(?<b>c)", "(?<a>b)(?<a>c)", "[]a-]", "[^]]", "[[:alpha:]-z]", "[a[:^digit:]]", "[[]",
+        "{", "a{,3}", "a{01}", "a{2}{x", "a*(?i)*",
         r"\Qa", r"\Q(\E", r"\pL\p{^Greek}\PN", r"\x41\x{10FFFF}\07\12\_", "^*$+", "a{1000}", "(a{100}){10}", "ğ[ğ-ş]", r"\bfoo\B\A\z", "(?s-m:.)",
     ] { assert is_valid(pattern) }
     assert is_valid("${"(".repeat(998)}a${")".repeat(998)}")
@@ -10,8 +11,61 @@ test "what the syntax of Go allows" {
 
 test "what the syntax of Go refuses" {
     for pattern in [
-        "a**", "a*{2}", "(", ")", "*", "a|*", "[", "[a", "[z-a]", "[[:foo:]]", r"\", r"\1", r"\8", r"\h", r"\C", r"\Z", r"[\b]", r"\p{foo}", r"\p", "(?=a)", "(?!a)", "(?<=a)", "(?<a", "(?<1-2>a)", "(?i-)", "(?x)a", "(?",
+        "a**", "a*{2}", "(", ")", "*", "a|*", "[", "[a", "[z-a]", "[[:foo:]]",
+        r"\", r"\1", r"\8", r"\h", r"\C", r"\Z", r"[\b]", r"\p{foo}", r"\p", "(?=a)", "(?!a)", "(?<=a)", "(?<a", "(?<1-2>a)", "(?i-)", "(?x)a", "(?",
         "a{1001}", "(a{100}){11}", "a{2,1}", r"\x{110000}", r"\x4", r"\Q(\E)*",
     ] { assert !is_valid(pattern) }
     assert !is_valid("${"(".repeat(1001)}a${")".repeat(1001)}")
+}
+
+priv fn places(pattern: str, text: str) -> str {
+    let found: Option<Replacement> = try Replacement.parse(pattern, "<$0>")
+    let .Some(replacement) = found else { return "not valid" }
+    replacement.replace_all(text, 1000) ?? "too long"
+}
+
+test "patterns find what they find in Go" {
+    for (pattern, text, expected) in [
+        ("a|ab", "abab", "<a>b<a>b"), ("(?:a|ab)$", "abab", "ab<ab>"), ("a+?", "aa", "<a><a>"), ("(?U)a+", "aa", "<a><a>"), ("(?U)a+?", "aa", "<aa>"),
+        ("a{2,3}", "aaaaa", "<aaa><aa>"), ("x*", "axb", "<>a<x>b<>"),
+        ("^a", "a\na", "<a>\na"), ("(?m)^a", "a\na", "<a>\n<a>"), ("a$", "a\na", "a\n<a>"), ("(?m)a$", "a\na", "<a>\n<a>"), ("a.b", "a\nb", "a\nb"),
+        ("(?s)a.b", "a\nb", "<a\nb>"), ("(?s:.)(?m:$).", "\na\nb", "\na\nb"),
+        (r"\bé", "é", "é"), (r"\B", "aé", "aé<>"), (r"\w+", "ağ_1", "<a>ğ<_1>"), (r"\s", "a\u{a0}b c", "a\u{a0}b< >c"), ("[a&&b]+", "a&b", "<a&b>"),
+        (r"[\d-z]+", "1-zy", "<1-z>y"), (r"\Qa.b\E+", "a.bb", "<a.bb>"), (r"\pL+", "aĞ日1", "<aĞ日>1"), (r"[^\pL]", "a1", "a<1>"),
+        ("(?i)k", "kK\u{212a}", "<k><K><\u{212a}>"), ("(?i)[^k]", "kK\u{212a}x", "kK\u{212a}<x>"), (r"(?i)\W", "ſs-", "ſs<->"),
+        ("a(?i)b(?-i)c", "aBc abC", "<aBc> abC"), ("(?:(?i)a)a", "Aa AA", "<Aa> AA"), ("(?i:a|b)c", "Bc BC", "<Bc> BC"), ("a(?i)b|c", "C", "<C>"),
+        ("(?:ab){2}", "ababab", "<abab>ab"), ("(?:ab)*c", "ababc", "<ababc>"), ("(?:)*a", "a", "<a>"), ("^*a", "ba", "b<a>"),
+        ("a*(?i)*b", "aab", "<aab>"), (r"\x{d800}|b", "\u{fffd}b", "\u{fffd}<b>"), ("a{0}b", "ab", "a<b>"), ("{1", "{1", "<{1>"), ("{1}", "1", "not valid"),
+        (r"[^\x00-\x{10FFFF}]", "a", "a"),
+    ] { assert places(pattern, text) == expected }
+}
+
+test "a replacement names the groups of its pattern" {
+    for (replacement, expected) in [
+        (r"$1", "b"), (r"${1}x", "bx"), (r"$1x", ""), (r"$0", "abc"), (r"$2", ""), (r"$3", "c"), (r"$3$1", "cb"), (r"$last", "c"), (r"$last-", "c-"),
+        (r"${last}1", "c1"), (r"$last1", ""), (r"$lastğ", ""), (r"$last٣", ""), (r"$9", ""), (r"$01", ""), (r"$1234567890", ""),
+        (r"$$1", r"$1"), (r"$$$1", r"$b"), (r"$", r"$"), (r"$-", r"$-"), (r"${1", r"${1"), (r"${}", r"${}"), (r"${1 }", r"${1 }"), ("x", "x"),
+    ] {
+        let .Ok(r) = try Replacement.parse("a(b)(x)?(?P<last>c)", replacement) else { assert false; return }
+        assert r.replace_all("-abc-", 1000) == .Some("-$expected-")
+    }
+    // The first of several groups with the same name counts that took part.
+    let .Ok(r) = try Replacement.parse("(?<n>a)|(?<n>b)", r"[$n]") else { assert false; return }
+    assert r.replace_all("ab", 1000) == .Some("[a][b]")
+    let .Ok(both) = try Replacement.parse("(?<n>a)(?<n>b)", r"[$n]") else { assert false; return }
+    assert both.replace_all("ab", 1000) == .Some("[a]")
+}
+
+test "a replacement that makes the text too long gives none" {
+    let .Ok(r) = try Replacement.parse("a", "$0$0$0") else { assert false; return }
+    assert r.replace_all("aaa", 9) == .Some("aaaaaaaaa")
+    assert r.replace_all("aaa", 8) is .None
+    assert r.replace_all("bbb", 2) is .None
+}
+
+test "a pattern that the package for patterns cannot take is not valid" {
+    assert is_valid("${"(a|".repeat(30)}b${")".repeat(30)}")
+    assert !is_valid("${"(a|".repeat(100)}b${")".repeat(100)}")
+    assert !is_valid("a".repeat(1_100_000))
+    assert !is_valid("[\\pL]".repeat(30_000)) && !is_valid("[\\pL\\PL]".repeat(2000))
 }
