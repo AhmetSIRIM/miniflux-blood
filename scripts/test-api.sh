@@ -7,11 +7,15 @@ set -euo pipefail
 readonly SOURCE=$1
 readonly PATCH=testdata/miniflux/server-tests.patch
 # The tests of what the server has so far. Others can pass as well, only because a missing page is a page not found.
-readonly TESTS='^(TestHealthcheckEndpoint|TestVersionEndpoint|TestInvalidCredentials|TestGetMeEndpoint)$'
+# TestMarkUserAsReadEndpoint is one that needs more: it starts with a new feed.
+TESTS="TestHealthcheckEndpoint|TestVersionEndpoint|TestInvalidCredentials|TestAPIKeysEndpoint|TestFetchIntegrationsStatusEndpoint"
+TESTS+="|TestGetMeEndpoint|TestGetUser.*|TestCreateUser.*|TestCannotCreateDuplicateUser|TestRemoveUser.*|TestUpdateUser.*"
+TESTS+="|TestRegularUsersCannotUpdateOtherUsers|TestCannotMarkUserAsReadAsOtherUser"
+readonly TESTS
 TEST_PROGRAM="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
 export TEST_PROGRAM
 
 : "${TEST_DATABASE_URL:?names the database for the tests}"
 git -C "${SOURCE}" checkout --quiet -- internal/http/server/servertest
 git -C "${SOURCE}" apply "${PWD}/${PATCH}"
-go test -C "${SOURCE}" -count=1 -v -run "${TESTS}" ./internal/api
+go test -C "${SOURCE}" -count=1 -v -run "^(${TESTS})$" ./internal/api

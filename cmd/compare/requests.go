@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -12,11 +13,19 @@ type refusedStart struct {
 }
 
 const (
-	transport  = "the HTTP server of Blood answers it by itself, with other words"
-	oddPath    = "the router of Blood does not give this path to the API"
-	redirected = "the HTTP server of Blood says how long the answer to GET is"
-	webPages   = "the web pages are not written yet"
-	longValue  = "a long value is cut in the log"
+	transport   = "the HTTP server of Blood answers it by itself, with other words"
+	oddPath     = "the router of Blood does not give this path to the API"
+	redirected  = "the HTTP server of Blood says how long the answer to GET is"
+	webPages    = "the web pages are not written yet"
+	longValue   = "a long value is cut in the log"
+	serverError = "the reason of an error in the server is only in the log"
+	cutBody     = "the HTTP server of Blood closes the connection when a body ends early"
+	smallBody   = "the pages for settings take at most 1 MiB, so that a wrong key cannot fill the memory with more"
+	smallPieces = "the sizes of the pieces of a body count too, and have 64 KiB more than the limit"
+	ownZone     = "a time zone that the system does not know changes nothing, and Miniflux uses the one of the computer"
+	patternSize = "the size of a pattern that is nearly too large is counted in another way"
+	wideNumber  = "a number that is too large for its column is compared with it, and is not a mistake"
+	tooLong     = "a body that says that it is too long is refused before it is read, and before the login"
 )
 
 var refusals = []refusedStart{
@@ -63,7 +72,9 @@ func settings() []setting {
 	agent := "User-Agent: compare \"1\" = é"
 	var defaults []exchange
 	add := func(name, request string) { defaults = append(defaults, exchange{name: name, request: request}) }
-	odd := func(name, request, why string) { defaults = append(defaults, exchange{name, request, why}) }
+	odd := func(name, request, why string) {
+		defaults = append(defaults, exchange{name: name, request: request, differs: why})
+	}
 
 	for _, path := range []string{"/liveness", "/healthz", "/readiness", "/readyz", "/healthcheck"} {
 		for _, method := range []string{"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"} {
@@ -257,6 +268,24 @@ func settings() []setting {
 		{name: "defaults", exchanges: append(defaults, forwarded()...)},
 		{name: "HTTPS", variables: []string{"HTTPS=1"}, exchanges: forwarded()},
 		{name: "HTTPS without HSTS", variables: []string{"HTTPS=1", "DISABLE_HSTS=1"}, exchanges: forwarded()},
+		{name: "changes", variables: []string{"HTTP_SERVER_MAX_BODY_SIZE=1"}, prepared: prepared, exchanges: slices.Concat(changes(),
+			damaged("POST", "/v1/api-keys", key, []string{`{"description":"a","other":[1,{"a":null}]}`, `{"DESCRIPTION":"\u00e9\ud83d\udc4b","description":null}`}, 150),
+			damaged("PUT", "/v1/users/2", "X-Auth-Token: key of nobody", []string{
+				`{"theme":"dark_serif","entries_per_page":12,"media_playback_rate":1.5,"is_admin":false,"stylesheet":"\u00e9\ud83d\udc4b"}`,
+				`{"block_filter_entry_rules":"EntryTitle=a+\nEntryDate=max-age:3d","external_font_hosts":"a.example b.example"}`,
+			}, 300),
+			changesOfUsers())},
+		// A limit of 15 MiB, which our program lowers.
+		{name: "long settings", prepared: []string{
+			// Only Miniflux has made this key.
+			"DELETE FROM api_keys WHERE description = 'padded'",
+			"UPDATE users SET last_login_at = '2024-07-01 21:30:00+00' WHERE id = 4",
+		}, exchanges: longSettings()},
+		{name: "unknown time zone", variables: []string{"TZ=America/New_York"}, prepared: []string{"UPDATE users SET timezone = 'Nowhere/City' WHERE id = 1"}, exchanges: []exchange{
+			{name: "user", request: get("/v1/users/4", key), differs: ownZone},
+			{name: "a known one again", request: send("PUT", "/v1/users/1", `{"timezone":"Asia/Kathmandu"}`, key)},
+			{name: "user in the known one", request: get("/v1/users/4", key)},
+		}},
 		{name: "base path", variables: []string{"BASE_URL=https://example.org/mini/flux/"}, exchanges: []exchange{
 			{name: "healthcheck", request: get("/mini/flux/healthcheck")},
 			{name: "healthcheck at the root", request: get("/healthcheck")},
@@ -264,6 +293,12 @@ func settings() []setting {
 			{name: "liveness below", request: get("/mini/flux/liveness"), differs: webPages},
 			{name: "API", request: get("/mini/flux/v1/me", key)},
 			{name: "API at the root", request: get("/v1/me", key)},
+			{name: "body", request: send("POST", "/mini/flux/v1/api-keys", `{"description":""}`, key)},
+			{name: "long body", request: send("POST", "/mini/flux/v1/api-keys", strings.Repeat(" ", 1<<20), key)},
+			{name: "long body for another base", request: send("POST", "/other/base/v1/api-keys", strings.Repeat(" ", 1<<20), key)},
+			{name: "user by name", request: get("/mini/flux/v1/users/nobody", key)},
+			{name: "user by id", request: get("/mini/flux/v1/users/1", key)},
+			{name: "change of a user", request: send("PUT", "/mini/flux/v1/users/1", `{"theme":"light_serif"}`, key)},
 			{name: "API without a slash", request: get("/mini/flux/v1?a=b")},
 			{name: "base without a slash", request: get("/mini/flux?a=b")},
 			{name: "part of the base", request: get("/mini/")},
@@ -291,6 +326,7 @@ func settings() []setting {
 		{name: "odd base path", variables: []string{"BASE_URL=https://example.org/é|b(c%61"}, exchanges: []exchange{
 			{name: "API", request: get("/%C3%A9%7Cb(ca/v1/me", key)},
 			{name: "API without a slash", request: get("/%C3%A9%7Cb(ca/v1", key)},
+			{name: "long body", request: send("POST", "/%C3%A9%7Cb(ca/v1/api-keys", strings.Repeat(" ", 1<<20), key)},
 			{name: "API with other escapes", request: get("/%c3%a9%7Cb(ca/v1/me", key)},
 			{name: "escaped rest", request: get("/%C3%A9%7Cb(ca/v1/m%65", key)},
 			{name: "escaped bracket", request: get("/%C3%A9%7Cb%28ca/v1/me", key)},

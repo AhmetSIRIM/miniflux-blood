@@ -268,9 +268,31 @@ var bodyHeaders = []string{"X-Other: none", "X-Auth-Token: wrong"}
 
 // checkMemory sends large bodies from several clients at once, which must not fill the memory.
 func checkMemory(s *side) error {
-	// Less than half of what the bodies need, and far more than the rest does.
-	const clients, limit = 20, 80 << 20
-	for _, header := range bodyHeaders {
+	// Less than a third of what the largest bodies need, and far more than the rest does.
+	const clients, limit = 20, 50 << 20
+	// settingsSize is what our program takes for settings.
+	const settingsSize = 1 << 20
+	const kind, wrongKey = "Content-Type: application/json", "X-Auth-Token: wrong"
+	// All are without their ends, so that the program goes on waiting for them.
+	announced := func(path string, size int, header string) string {
+		return strings.TrimSuffix(withBody("POST", path, size, header, kind), "a")
+	}
+	inPieces := func(path, piece string) string {
+		return bare("POST", path, wrongKey, kind, "Transfer-Encoding: chunked") + strings.Repeat(piece, settingsSize/len(piece))
+	}
+	small, extended := "1\r\na\r\n", "1;"+strings.Repeat("x", 1000)+"\r\na\r\n"
+	for _, asked := range []struct{ name, request string }{
+		{"no login", announced("/v1/me", bodySize, "X-Other: none")},
+		{"no login, page with a body", announced("/v1/users", bodySize, "X-Other: none")},
+		{"no login that can work", announced("/v1/api-keys", bodySize, "Authorization: Basic wrong")},
+		{"wrong key", announced("/v1/me", bodySize, wrongKey)},
+		{"wrong key, page with a body", announced("/v1/api-keys", bodySize, wrongKey)},
+		{"wrong key, body at the limit", announced("/v1/api-keys", settingsSize, wrongKey)},
+		{"wrong key, small pieces", inPieces("/v1/me", small)},
+		{"wrong key, pieces with extensions", inPieces("/v1/me", extended)},
+		{"wrong key, page with a body, small pieces", inPieces("/v1/api-keys", small)},
+		{"wrong key, page with a body, pieces with extensions", inPieces("/v1/api-keys", extended)},
+	} {
 		if err := s.start(nil); err != nil {
 			return err
 		}
@@ -278,8 +300,6 @@ func checkMemory(s *side) error {
 		if err != nil {
 			return err
 		}
-		// Without its last byte, so that the program goes on waiting for it.
-		request := strings.TrimSuffix(withBody("POST", "/v1/me", bodySize, header), "a")
 		var connections []net.Conn
 		for range clients {
 			connection, err := net.DialTimeout("tcp", s.address, patience)
@@ -290,14 +310,14 @@ func checkMemory(s *side) error {
 			connection.SetDeadline(time.Now().Add(patience))
 			connections = append(connections, connection)
 			// A server that does not want the body can close the connection.
-			io.WriteString(connection, request)
+			io.WriteString(connection, asked.request)
 		}
 		after, err := s.memory()
 		if err != nil {
 			return err
 		}
 		if after-before > limit {
-			return fmt.Errorf("%s keeps the bodies of clients with %q in memory: %d MiB more", s.name, header, (after-before)>>20)
+			return fmt.Errorf("%s keeps the bodies of clients in memory (%s): %d MiB more", s.name, asked.name, (after-before)>>20)
 		}
 		for _, connection := range connections {
 			connection.Close()

@@ -33,6 +33,8 @@ import (
 type exchange struct {
 	name    string
 	request string
+	// ends says that the client sends nothing more, and only waits.
+	ends bool
 	// differs says why the programs do not agree. They must not agree then, so that docs/differences.md stays right.
 	differs string
 }
@@ -41,6 +43,8 @@ type exchange struct {
 type setting struct {
 	name      string
 	variables []string
+	// prepared are queries that run before the requests. With them, each request is also followed by a look at the tables.
+	prepared  []string
 	exchanges []exchange
 }
 
@@ -58,6 +62,8 @@ type side struct {
 	log    *os.File
 	// read says how much of the log was looked at.
 	read int64
+	// token is the newest key that the program has made.
+	token string
 }
 
 const (
@@ -133,10 +139,24 @@ func compareServers(ours, theirs, database string, port int) error {
 			}
 		}
 		count(setting.name+", start of the log", "", differencesInLog(sides, false))
+		for _, query := range setting.prepared {
+			for _, s := range sides {
+				if _, err := s.store.Exec(query); err != nil {
+					return err
+				}
+			}
+		}
 		for _, exchange := range setting.exchanges {
 			lines, err := compareAnswers(sides, exchange)
 			if err != nil {
 				return fmt.Errorf("%s, %s: %w", setting.name, exchange.name, err)
+			}
+			if len(setting.prepared) > 0 {
+				rows, err := differencesInTables(sides)
+				if err != nil {
+					return fmt.Errorf("%s, %s: %w", setting.name, exchange.name, err)
+				}
+				lines = append(lines, rows...)
 			}
 			count(setting.name+", "+exchange.name, exchange.differs, lines)
 		}
@@ -340,6 +360,11 @@ type answer struct {
 }
 
 func (s *side) ask(method, request string) (answer, error) {
+	return s.askAndEnd(method, request, false)
+}
+
+// askAndEnd also closes its side of the connection if the request ends.
+func (s *side) askAndEnd(method, request string, ends bool) (answer, error) {
 	connection, err := net.DialTimeout("tcp", s.address, patience)
 	if err != nil {
 		return answer{}, err
@@ -347,9 +372,18 @@ func (s *side) ask(method, request string) (answer, error) {
 	defer connection.Close()
 	connection.SetDeadline(time.Now().Add(patience))
 	// A server can answer and close before it has read everything, so this can fail without harm.
-	go io.WriteString(connection, request)
+	go func() {
+		io.WriteString(connection, strings.ReplaceAll(request, "{token}", s.token))
+		if ends {
+			connection.(*net.TCPConn).CloseWrite()
+		}
+	}()
 	start := time.Now()
 	response, err := http.ReadResponse(bufio.NewReader(connection), &http.Request{Method: method})
+	if ends && errors.Is(err, io.ErrUnexpectedEOF) {
+		// The connection is closed without an answer.
+		return answer{header: http.Header{}}, nil
+	}
 	if err != nil {
 		return answer{}, fmt.Errorf("%s: %w", s.name, err)
 	}
@@ -374,6 +408,10 @@ func (s *side) ask(method, request string) (answer, error) {
 		return answer{}, fmt.Errorf("%s: %w", s.name, err)
 	}
 	got.markTimes(start)
+	if found := newToken.FindStringSubmatch(got.body); found != nil {
+		s.token = found[1]
+		got.body = strings.Replace(got.body, found[1], "token", 1)
+	}
 	return got, nil
 }
 
@@ -396,12 +434,13 @@ func unpacked(encoding string, body []byte) (string, error) {
 }
 
 var (
-	lastLogin = regexp.MustCompile(`"last_login_at":"([^"]*)"`)
+	times    = regexp.MustCompile(`"(last_login_at|last_used_at|created_at)":"([^"]{19}[.0-9]*)([^"]*)"`)
+	newToken = regexp.MustCompile(`"token":"([0-9a-f]{64})"`)
 	// The program itself decides these, so they only have to be there.
 	buildFacts = regexp.MustCompile(`"(commit|build_date|go_version|compiler)":"[^"]+"`)
 )
 
-// markTimes replaces the times that are right now.
+// markTimes replaces the times that are right now, and the times of this run in the bodies.
 func (a *answer) markTimes(start time.Time) {
 	isNow := func(at time.Time, err error) bool {
 		return err == nil && !at.Before(start.Add(-2*time.Second)) && !at.After(time.Now().Add(2*time.Second))
@@ -410,18 +449,22 @@ func (a *answer) markTimes(start time.Time) {
 		a.header.Set("Date", now)
 	}
 	a.body = buildFacts.ReplaceAllString(a.body, `"$1":"known"`)
-	if found := lastLogin.FindStringSubmatch(a.body); found != nil && isNow(time.Parse(time.RFC3339Nano, found[1])) {
-		a.body = strings.Replace(a.body, found[1], now, 1)
-	}
+	a.body = times.ReplaceAllStringFunc(a.body, func(pair string) string {
+		found := times.FindStringSubmatch(pair)
+		if at, err := time.Parse(time.RFC3339Nano, found[2]+found[3]); err == nil && time.Since(at).Abs() < time.Hour {
+			return fmt.Sprintf("%q:%q", found[1], now+found[3])
+		}
+		return pair
+	})
 }
 
 func compareAnswers(sides []*side, exchange exchange) ([]string, error) {
 	method, _, _ := strings.Cut(exchange.request, " ")
-	expected, err := sides[0].ask(method, exchange.request)
+	expected, err := sides[0].askAndEnd(method, exchange.request, exchange.ends)
 	if err != nil {
 		return nil, err
 	}
-	actual, err := sides[1].ask(method, exchange.request)
+	actual, err := sides[1].askAndEnd(method, exchange.request, exchange.ends)
 	if err != nil {
 		return nil, err
 	}
