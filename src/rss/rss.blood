@@ -151,6 +151,8 @@ priv fn Item.draft(item: Item) -> Draft {
     for group in item.groups { for file in group.contents { draft.files.push(file.clone()) } }
     for file in item.media.peer_links { draft.files.push(file.clone()) }
     for group in item.groups { for file in group.peer_links { draft.files.push(file.clone()) } }
+    draft.thumbnails = miniflux_blood.media.distinct(draft.thumbnails)
+    draft.files = miniflux_blood.media.distinct(draft.files)
     draft
 }
 
@@ -196,16 +198,22 @@ priv fn Item.author_name(item: Item) -> str {
     if author != "" { miniflux_blood.html.strip_tags(author) } else { item.author.clone() }
 }
 
-/// The files of the elements `enclosure` that have an address, each with its original one if the item has that.
+/// The files of the elements `enclosure` that have an address, each address once. If the item has an original address, it
+/// replaces those that end like it. It can be long, so it is not copied for each of them.
 priv fn Item.own_files(item: Item) -> Vec<miniflux_blood.media.File> {
     let out: Vec<miniflux_blood.media.File> = []
-    let original = item.original_enclosure_link.clone()
-    let segment = last_segment(original)
+    let has_original = item.original_enclosure_link != ""
+    let original = trim(item.original_enclosure_link)
+    let segment = last_segment(item.original_enclosure_link)
+    let is_used = false
     for file in item.enclosures {
-        let address = trim(if original != "" && file.address.ends_with(segment) { original } else { file.address })
+        let is_same = has_original && file.address.ends_with(segment)
+        if is_same && is_used { continue }
+        if is_same { is_used = true }
+        let address = if is_same { original.clone() } else { trim(file.address) }
         if address != "" { out.push(miniflux_blood.media.File { address, mime_type: file.mime_type.clone(), size: file.size.clone() }) }
     }
-    out
+    miniflux_blood.media.distinct(out)
 }
 
 /// The files of the item, each address once.

@@ -172,3 +172,33 @@ test "the work for a document grows with its size, however many parts it has" {
         }
     }
 }
+
+/// A document of each format with a single entry, which has one long text in many places and many files, links and tags.
+priv fn crowded(text: str, count: u64) -> Vec<str> {
+    let file = "<m:content url=\"a\"/><m:thumbnail url=\"a\"/><m:peerLink href=\"b\"/><m:group><m:content url=\"a\"/></m:group>"
+    let media = "<m:description>$text</m:description>${file.repeat(count)}"
+    [
+        "<rss xmlns:f=\"http://rssnamespace.org/feedburner/ext/1.0\"><channel><item><f:origEnclosureLink>$text/a</f:origEnclosureLink>${"<enclosure url=\"a\"/>".repeat(count)}</item></channel></rss>",
+        """
+            <rss xmlns:m="http://search.yahoo.com/mrss/" xmlns:a="http://www.w3.org/2005/Atom"><channel><item><guid>$text</guid><link>$text</link><title>$text</title><author>$text</author>
+            <description>$text</description><comments>$text</comments><category>$text</category>${"<category>a</category><a:link href=\"a\"/><enclosure url=\"a\"/>".repeat(count)}$media</item></channel></rss>
+        """,
+        """
+            <feed xmlns="http://www.w3.org/2005/Atom" xmlns:m="http://search.yahoo.com/mrss/"><entry><id>$text</id><link href="$text"/><title>$text</title><author><name>$text</name></author>
+            <category term="$text"/><content>$text</content>${"<link rel=\"enclosure\" href=\"a\"/><category term=\"a\"/><author><name>a</name></author>".repeat(count)}$media</entry></feed>
+        """,
+        "<feed version=\"0.3\" xmlns=\"http://purl.org/atom/ns#\"><entry><id>$text</id><title>$text</title><content>$text</content>${"<link href=\"a\"/>".repeat(count)}</entry></feed>",
+        "{\"items\":[{\"id\":\"$text\",\"url\":\"$text\",\"title\":\"$text\",\"content_text\":\"$text\",\"authors\":[{\"name\":\"$text\"}${",{\"name\":\"a\"}".repeat(count)}],\"tags\":[\"$text\"${",\"a\"".repeat(count)}],\"attachments\":[{\"url\":\"$text\"}${",{\"url\":\"a\"}".repeat(count)}]}]}",
+    ]
+}
+
+test "a long text of an entry is not copied for each of its files, links and tags" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let (short, long) = (crowded("x".repeat(10_000), 100), crowded("x".repeat(40_000), 400))
+        for at in 0..short.len() {
+            let (bytes, four_times) = (bytes_to_read(short[at], setting)?, bytes_to_read(long[at], setting)?)
+            assert "$at: ${four_times < 6 * bytes}" == "$at: true"
+        }
+    }
+}

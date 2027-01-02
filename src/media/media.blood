@@ -68,6 +68,13 @@ pub fn file_of(element: miniflux_blood.xml.Element, address: str, mime_type: str
     File { address: element.attribute(address) ?? "", mime_type: mime_type.clone(), size: element.attribute(size) ?? "" }
 }
 
+/// Returns the files without those whose address, as it is in the document, is there before.
+pub fn distinct(move files: Vec<File>) -> Vec<File> {
+    let known = std.BTreeSet.new<str>()
+    files.retain(|file| known.insert(miniflux_blood.text.trim(file.address)))
+    files
+}
+
 /// The file as an enclosure with its absolute address. A size that is no number gives 0, and one that does not fit the
 /// nearest one that does.
 pub fn File.enclosure(file: File, url: str) -> miniflux_blood.feed.Enclosure {

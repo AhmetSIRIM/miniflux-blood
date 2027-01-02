@@ -148,6 +148,7 @@ priv fn Entry10.draft(e: Entry10) -> Draft {
     for group in e.groups { for file in group.contents { draft.files.push(file.clone()) } }
     for file in e.media.peer_links { draft.files.push(file.clone()) }
     for group in e.groups { for file in group.peer_links { draft.files.push(file.clone()) } }
+    draft.files = miniflux_blood.media.distinct(draft.files)
     draft
 }
 
