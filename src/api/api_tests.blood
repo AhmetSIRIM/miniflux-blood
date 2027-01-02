@@ -232,7 +232,7 @@ priv fn outcome_of_body(body: str, is_announced: bool) -> (str, bool) {
         sql.RecorderCtrl.push_rows(row_of_user(1, true))
         for _ in 0..2 { sql.RecorderCtrl.push_exec(1) }
         let asked = request("POST", "/v1/api-keys", [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
-        if is_announced { asked.body_length = body.len() }
+        if is_announced { asked.body_length = body.len() } else { asked.is_chunked = true }
         let keeps_open = true
         let reply = answer(asked, std.bytes.of_str(body), site([("HTTP_SERVER_MAX_BODY_SIZE", "1")]), std.sync.Semaphore.new(1), mut keeps_open)
         (miniflux_blood.text.from_bytes(reply.body), keeps_open)

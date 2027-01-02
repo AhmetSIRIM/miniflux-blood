@@ -78,7 +78,8 @@ priv fn finished(request: Request, site: Site, start: u64, move reply: Reply) ->
 /// The pool could also wait for one, but nothing can end that.
 pub fn answer(move request: Request, body: [u8], site: Site, came_at: u64, free: std.sync.Semaphore) -> Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     let start = std.sys.Clock.now()
-    let keeps_open = request.can_skip(body.len)
+    // Without a length, Go only knows that the body is empty when it reads it.
+    let keeps_open = request.can_skip(body.len) && !(request.expects_continue && request.is_chunked)
     let reply = match begin(mut request, site) {
         .Nothing(reply) => reply,
         .Page | .Password => finished(request, site, start, miniflux_blood.api.answer(request, body, site, free, mut keeps_open)),
