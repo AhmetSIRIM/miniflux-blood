@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// The REST API of Miniflux.
+namespace miniflux_blood.api
+
+/// The version of Miniflux whose API this is. Clients decide with it what they can ask for.
+priv const VERSION: str = "2.3.7"
+
+/// Answers a request for a path below "/v1/" if that needs no database: what browsers ask first, and a login that cannot
+/// work.
+pub fn early_answer(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site) -> Option<miniflux_blood.server.Reply> needs { std.Log } {
+    if request.method == "OPTIONS" {
+        let reply = with_access_headers(miniflux_blood.server.empty(204))
+        reply.set("Access-Control-Max-Age", "3600")
+        return .Some(reply)
+    }
+    let .Hopeless(mistake) = attempt_of(request, !site.config.disables_local_auth) else { return .None }
+    let reply = refusal(request, mistake)
+    ask_for_password(mut reply)
+    .Some(with_access_headers(reply))
+}
+
+/// Whether a request that `early_answer` left has a password to check, and not a key.
+pub fn has_password(request: miniflux_blood.server.Request) -> bool { request.value("X-Auth-Token").len() == 0 }
+
+/// Answers a request that `early_answer` left. It waits for one of the connections to the database that `free` counts.
+pub fn answer(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, free: std.sync.Semaphore) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    let reply = match attempt_of(request, !site.config.disables_local_auth) {
+        .Key(token) => free.with_permit(1) { page_for(request, site, log_in_with_key(request, token)) },
+        .Password(username, password) => {
+            note_missing_key(request)
+            if is_right(username, password, free) { free.with_permit(1) { page_for(request, site, log_in_with_name(request, username)) } } else { refused(request, WRONG_PASSWORD, username) }
+        },
+        .Hopeless(mistake) => refusal(request, mistake),
+    }
+    // Miniflux sends it with every answer after this way to log in, also when that worked.
+    if has_password(request) { ask_for_password(mut reply) }
+    with_access_headers(reply)
+}
+
+priv fn with_access_headers(move reply: miniflux_blood.server.Reply) -> miniflux_blood.server.Reply {
+    reply.set("Access-Control-Allow-Origin", "*")
+    reply.set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+    reply.set("Access-Control-Allow-Headers", "X-Auth-Token, Authorization, Content-Type, Accept")
+    reply
+}
+
+priv fn ask_for_password(mut reply: miniflux_blood.server.Reply) { reply.set("WWW-Authenticate", "Basic realm=\"Restricted\"") }
+
+priv fn page_for(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, move login: Result<i64, miniflux_blood.server.Reply>) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    match move login { .Ok(user_id) => page(request, site, user_id), .Err(refusal) => refusal }
+}
+
+priv fn page(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    let name = miniflux_blood.server.route_of(request.escaped_path)
+    if name != "/v1/me" && name != "/v1/version" { return miniflux_blood.server.plain(404, "404 page not found") }
+    if request.method != "GET" && request.method != "HEAD" {
+        let reply = miniflux_blood.server.plain(405, "Method Not Allowed")
+        reply.set("Allow", "GET, HEAD")
+        return reply
+    }
+    if name == "/v1/version" { version(request, site) } else { current_user(request, user_id) }
+}
+
+priv fn current_user(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    match try miniflux_blood.storage.user_by_id(user_id) {
+        .Ok(.Some(user)) => miniflux_blood.server.json(request, 200, miniflux_blood.json_output.encode(user)),
+        .Ok(.None) => miniflux_blood.server.not_found(request),
+        .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+    }
+}
+
+@derive(std.Json)
+priv struct Version {
+    priv version: str, priv commit: str, priv build_date: str, priv go_version: str, priv compiler: str, priv arch: str, priv os: str,
+}
+
+priv fn version(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site) -> miniflux_blood.server.Reply {
+    // In the words of Go, which clients know from Miniflux.
+    let arch = match site.arch { .Some(.Aarch64) => "arm64", .Some(.X86_64) => "amd64", .None => "unknown" }
+    let os = match std.os.target() { .MacOs => "darwin", .Linux => "linux", .Windows => "windows", .Wasm => "wasip1" }
+    let unknown = "Unknown (built outside VCS)"
+    miniflux_blood.server.json(request, 200, miniflux_blood.json_output.encode(Version {
+        version: VERSION, commit: unknown.clone(), build_date: unknown, go_version: "none", compiler: "blood", arch, os,
+    }))
+}

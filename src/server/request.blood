@@ -1,0 +1,111 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// What a client asks.
+namespace miniflux_blood.server
+
+// MINIFLUX-BLOOD-PATCH-6
+/// Stands in the log for the address of a client, which is not known.
+pub const CLIENT_IP: str = ""
+
+pub struct Request {
+    pub method: str,
+    /// The path as Miniflux logs it: without escapes, and without the path of BASE_URL.
+    pub path: str,
+    /// The same path with its escapes.
+    pub escaped_path: str,
+    pub query: str,
+    /// The number after "HTTP/1.".
+    pub minor_version: u8 = 1,
+    pub headers: Vec<Header>,
+}
+
+/// A header with its value as it came, because that can be any bytes.
+pub struct Header { pub name: str, pub value: Vec<u8> }
+
+/// Takes over what the HTTP server of Blood read.
+pub fn Request.of(request: http.Request) -> Request {
+    let path = miniflux_blood.text.from_bytes(request.path())
+    Request {
+        method: method_name(request.method()),
+        path: path.clone(), escaped_path: path,
+        query: miniflux_blood.text.from_bytes(request.query()),
+        minor_version: request.head.minor,
+        headers: headers_in(request.rx, request.head.headers),
+    }
+}
+
+priv fn method_name(method: http.Method) -> str {
+    match method {
+        .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Delete => "DELETE", .Patch => "PATCH",
+        .Options => "OPTIONS", .Connect => "CONNECT", .Trace => "TRACE", .Query => "QUERY",
+    }
+}
+
+priv fn headers_in(received: [u8], lines: std.bytes.Span) -> Vec<Header> {
+    let headers: Vec<Header> = []
+    let at = lines.off.to_u64()
+    let end = at + lines.len.to_u64()
+    while at < end {
+        let stop = at
+        while stop < end && received[stop] != '\n' { stop += 1 }
+        let line = received[at..stop]
+        let colon: u64 = 0
+        while colon < line.len && line[colon] != ':' { colon += 1 }
+        if colon < line.len { headers.push(Header { name: miniflux_blood.text.from_bytes(line[0..colon]), value: trimmed(line[colon + 1..line.len]) }) }
+        at = stop + 1
+    }
+    headers
+}
+
+priv fn trimmed(value: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    let end = value.len
+    while at < end && is_space(value[at]) { at += 1 }
+    while end > at && is_space(value[end - 1]) { end -= 1 }
+    value[at..end].to_vec()
+}
+
+priv fn is_space(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\r' }
+
+/// Returns the values of all headers with this name.
+pub fn Request.values(request: Request, name: str) -> Vec<Vec<u8>> {
+    [header.value.clone() for header in request.headers if std.text.eq_ignore_ascii_case(header.name, name)]
+}
+
+/// Returns the value of the first header with this name, or nothing.
+pub fn Request.value(request: Request, name: str) -> Vec<u8> {
+    for header in request.headers { if std.text.eq_ignore_ascii_case(header.name, name) { return header.value.clone() } }
+    []
+}
+
+pub fn Request.text(request: Request, name: str) -> str { miniflux_blood.text.from_bytes(request.value(name)) }
+
+/// What a client sent to log in. The bytes need not be UTF-8.
+pub struct Credentials { pub username: Vec<u8>, pub password: Vec<u8> }
+
+/// Reads the header of the login with a name and a password, or returns none if it is missing or broken.
+pub fn Request.credentials(request: Request) -> Option<Credentials> {
+    let value = request.value("Authorization")
+    let scheme = std.bytes.of_str("basic ")
+    if value.len() < scheme.len() { return .None }
+    for at in 0..scheme.len() { if std.text.ascii_lower(value[at]) != scheme[at] { return .None } }
+    let encoded = value[scheme.len()..value.len()]
+    // MINIFLUX-BLOOD-PATCH-8
+    //
+    // What this patch does: It checks the padding of base64 before the text is decoded. Go ignores the bits that are left
+    // over, but not a mistake in the padding, and Blood either refuses both or takes both.
+    //
+    // What this patch affects, side effects included: Only the login with a name and a password.
+    //
+    // Remove this patch when Blood fixes: https://github.com/anomalyco/blood/issues/461
+    let padding: u64 = 0
+    while padding < encoded.len() && encoded[encoded.len() - 1 - padding] == '=' { padding += 1 }
+    if encoded.len() % 4 != 0 || padding > 2 { return .None }
+    for at in 0..encoded.len() - padding { if encoded[at] == '=' { return .None } }
+    let .Ok(plain) = try std.enc.base64_decode_vec_with(encoded, .Standard, .Lenient) else { return .None }
+    for at in 0..plain.len() { if plain[at] == ':' { return .Some(Credentials { username: plain[0..at].to_vec(), password: plain[at + 1..plain.len()].to_vec() }) } }
+    .None
+}

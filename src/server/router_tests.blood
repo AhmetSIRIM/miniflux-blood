@@ -1,0 +1,139 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.server
+
+/// Knows one mistake of the database server, and nothing else.
+priv layer StubPg(message: str): sql.pg.Pg {
+    fn begin_with(_options: pg.TxOptions) -> u64 fails { sql.Error } { fail .Internal }
+    fn notify(_channel: str, _payload: str) fails { sql.Error } { fail .Internal }
+    fn stats() -> pool.Stats { pool.Stats { idle: 0, in_use: 0, max_size: 0, hits: 0, misses: 0, evicted_idle: 0, evicted_lifetime: 0, invalidated: 0, rejected_full: 0 } }
+    fn last_server_error() -> Option<pg.ServerError> { .Some(pg.ServerError { severity: "ERROR", code: "42P01", message: message.clone() }) }
+    fn clear_stmt_caches() {}
+}
+
+priv fn site(variables: Vec<(str, str)>) -> Site {
+    provide { std.sys.Fs.Empty } {
+        Site {
+            config: miniflux_blood.config.config_of(variables) ?? miniflux_blood.config.Config { listen_addresses: [], base_path: "/refused" },
+            arch: .Some(.Aarch64),
+        }
+    }
+}
+
+/// Returns the status, and the address of a redirect.
+priv fn outcome(move asked: Request, variables: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    provide { sql.Recorder(.Postgres), StubPg(""), std.Log.Null, std.sys.Clock.Fixed } {
+        let reply = answer(move asked, site(variables), 0, std.sync.Semaphore.new(1))
+        for (name, value) in reply.headers { if name == "Location" { return "${reply.status} $value" } }
+        "${reply.status}"
+    }
+}
+
+test "paths are cleaned as in Go" {
+    provide { std.tasks.PoolTasks } {
+        for (path, expected) in [
+            ("/liveness", "200"), ("/%6civeness", "200"), ("//liveness", "307 /liveness"), ("/v1/./me", "307 /v1/me"), ("/v1/../liveness", "307 /liveness"),
+            ("/../..", "307 /"), ("/v1", "307 /v1/"), ("/v1//", "307 /v1/"), ("//evil.example/%2e", "307 /evil.example/%2e"), ("/", "404"), ("/nothing", "404"), ("/v1/me", "401"), ("/v1x", "404"),
+            ("/%zz", "400"), ("/v1%2Fme", "404"),
+        ] { assert outcome(request("GET", path, []), []) == expected }
+        let asked = request("GET", "/v1//me", [])
+        asked.query = "a=b"
+        assert outcome(move asked, []) == "307 /v1/me?a=b"
+    }
+}
+
+test "the path of BASE_URL comes first, except for the checks of the system" {
+    provide { std.tasks.PoolTasks } {
+        let variables: Vec<(str, str)> = [("BASE_URL", "https://example.org/base/")]
+        for (method, path, expected) in [
+            ("OPTIONS", "/base/v1/users", "204"), ("OPTIONS", "/v1/users", "404"), ("GET", "/base", "307 /base/"), ("GET", "/liveness", "200"), ("GET", "/base/liveness", "404"),
+            ("GET", "/b%61se/v1/me", "404"), ("GET", "/basement/v1/me", "404"), ("GET", "/base/v1", "307 /v1/"),
+        ] { assert outcome(request(method, path, []), variables) == expected }
+        assert outcome(request("OPTIONS", "/v1/users", []), []) == "204"
+    }
+}
+
+test "without the API or during maintenance, nobody can log in" {
+    provide { std.tasks.PoolTasks } {
+        assert outcome(request("GET", "/v1/me", []), [("DISABLE_API", "1")]) == "404"
+        assert outcome(request("GET", "/v1/me", []), [("MAINTENANCE_MODE", "1")]) == "200"
+    }
+}
+
+test "the reason why the database does not answer stays in the log" {
+    provide { sql.Recorder(.Postgres), StubPg("host db.internal, password of ada"), std.Log.Sim, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        for path in ["/readiness", "/healthcheck"] {
+            sql.RecorderCtrl.push_rows_err(.Usage)
+            let reply = answer(request("GET", path, []), site([]), 0, std.sync.Semaphore.new(1))
+            assert reply.status == 503
+            assert miniflux_blood.text.from_bytes(reply.body) == "Database Connection Error\n"
+        }
+        for path in ["/liveness", "/v1/me", "//x"] { let _ = answer(request("GET", path, []), site([]), 0, std.sync.Semaphore.new(1)) }
+        let reasons: u64 = 0
+        for record in std.sim.Log.records() { if "$record".contains("host db.internal, password of ada") { reasons += 1 } }
+        assert reasons == 2
+    }
+}
+
+test "a check of the database ends after the time it has, whatever the requests before it do" {
+    provide { sql.Recorder(.Postgres), StubPg(""), std.Log.Sim, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        std.sys.Clock.TestControl.advance(std.time.seconds(5))
+        let nobody_is_done = std.sync.Semaphore.new(0)
+        for (came_at, path) in [(0u64, "/readiness"), (0u64, "/healthcheck"), (1_000_000u64, "/readyz")] {
+            assert answer(request("GET", path, []), site([]), came_at, nobody_is_done).status == 503
+        }
+        assert sql.RecorderCtrl.call_count() == 0
+        assert "${std.sim.Log.records()}".contains("context deadline exceeded")
+    }
+}
+
+/// The name "admin" and the password "password".
+priv const LOGIN: (str, str) = ("Authorization", "Basic YWRtaW46cGFzc3dvcmQ=")
+
+test "only what the database has to say waits for it" {
+    provide { std.Log.Null, std.sys.Clock.Fixed } {
+        let cases: Vec<(str, str, Vec<(str, str)>, str)> = [
+            ("GET", "/v1/me", [LOGIN], "password"), ("GET", "/v1/me", [("X-Auth-Token", "key")], "page"), ("GET", "/v1/me", [LOGIN, ("X-Auth-Token", "key")], "page"), ("POST", "/v1/nothing", [LOGIN], "password"),
+            ("GET", "/readiness", [], "check"), ("HEAD", "/readyz", [], "check"), ("GET", "/healthcheck", [], "check"), ("POST", "/healthcheck", [], "404"),
+            ("GET", "/liveness", [], "200"), ("GET", "/healthz", [LOGIN], "200"), ("GET", "//v1/me", [LOGIN], "307"), ("GET", "/v1", [LOGIN], "307"), ("GET", "/nothing", [LOGIN], "404"),
+            ("OPTIONS", "/v1/me", [LOGIN], "204"), ("GET", "/v1/me", [], "401"), ("POST", "/v1/me", [LOGIN, ("Origin", "null")], "403"), ("GET", "/v1/me", [("Authorization", "Basic OnBhc3N3b3Jk")], "401"),
+            ("GET", "/v1/me", [("Authorization", "Basic /zpwYXNzd29yZA==")], "401"), ("GET", "/v1/me", [("Authorization", "Basic YWRtaW4AOng=")], "401"), ("GET", "/%zz", [LOGIN], "400"),
+        ]
+        for (method, path, headers, expected) in cases {
+            let asked = request(method, path, headers)
+            assert (match begin(mut asked, site([])) { .Nothing(reply) => "${reply.status}", .Check => "check", .Page => "page", .Password => "password" }) == expected
+        }
+        let asked = request("GET", "/v1/me", [LOGIN])
+        assert begin(mut asked, site([("MAINTENANCE_MODE", "1")])) is .Nothing(_)
+    }
+}
+
+test "a path of BASE_URL outside of ASCII has pages below it" {
+    provide { std.tasks.PoolTasks } {
+        let variables: Vec<(str, str)> = [("BASE_URL", "https://example.org/\u{e9}|b")]
+        for (path, expected) in [("/%C3%A9%7Cb/v1/me", "401"), ("/%C3%A9%7Cb", "307 /%C3%A9%7Cb/"), ("/%c3%a9%7Cb/v1/me", "404"), ("/v1/me", "404"), ("/%C3%A9%7Cb/v1", "307 /v1/")] {
+            assert outcome(request("GET", path, []), variables) == expected
+        }
+    }
+}
+
+test "nobody can say that a client is another one or uses HTTPS" {
+    provide { sql.Recorder(.Postgres), StubPg(""), std.Log.Sim, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let reply = answer(request("GET", "/v1/me", [("X-Forwarded-Proto", "https"), ("X-Forwarded-For", "203.0.113.195"), ("X-Real-Ip", "203.0.113.195")]), site([]), 0, std.sync.Semaphore.new(1))
+        for (name, _) in reply.headers { assert name != "Strict-Transport-Security" }
+        assert std.sim.Log.len() > 0
+        assert !"${std.sim.Log.records()}".contains("203.0.113.195")
+    }
+}
+
+test "damaged paths never crash the program" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.PoolTasks } {
+        let _ = seed
+        let path = "/"
+        for _ in 0..t.pick(12) { path.push(["/", ".", "..", "%", "%2e", "%2F", "v1", "me", "\u{e9}", "{x}", "%00", "base"][t.pick(12)]) }
+        let status = outcome(request("GET", path, []), [("BASE_URL", "http://localhost/base")])
+        assert status is "200" | "400" | "401" | "404" || status.starts_with("307 /")
+    }
+}

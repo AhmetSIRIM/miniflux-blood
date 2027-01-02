@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.config
+
+priv fn read_all(variables: Vec<(str, str)>) -> Config fails { Failure } { provide { std.sys.Fs.Empty } { config_of(variables)? } }
+
+priv fn refusal(variables: Vec<(str, str)>) -> str { match try read_all(variables) { .Ok(_) => "none", .Err(failure) => failure.message } }
+
+test "nothing has to be set" {
+    let config = read_all([])?
+    assert config.listen_addresses == ["127.0.0.1:8080"]
+    assert config.base_path == ""
+    assert config.timeout_seconds == 300
+    assert config.maintenance_message == "Miniflux is currently under maintenance"
+    assert !config.creates_admin && !config.disables_api && !config.disables_local_auth && !config.is_in_maintenance && !config.runs_migrations && !config.is_https
+}
+
+test "the path of BASE_URL has no slash at the end" {
+    for (address, expected) in [("https://example.com", ""), ("https://example.com/", ""), ("https://example.com/app", "/app"), ("https://example.com/app/", "/app"), ("HTTP://example.com/a/b", "/a/b"), ("https://example.com/%C3%A9", "/\u{e9}"), ("https://example.com/\u{e9}|%61", "/\u{e9}|a")] {
+        assert read_all([("BASE_URL", address.clone())])?.base_path == expected
+    }
+    for address in ["example.com/app/", "ftp://example.com", "https://example.com/a%20b", "https://example.com/a//b", "https://example.com/a/../b", "https://example.com/{a}", "https://example.com/%FF", "https://example.com/a%0Ab", "https://example.com/a\\b", "https://example.com/a."] {
+        assert refusal([("BASE_URL", address.clone())]) != "none"
+    }
+}
+
+test "a text that is no UTF-8 is refused, and not changed" {
+    for name in ["ADMIN_USERNAME", "ADMIN_PASSWORD", "ADMIN_PASSWORD_FILE", "BASE_URL", "MAINTENANCE_MESSAGE"] {
+        provide { std.sys.Env.Test, std.sys.Fs.Empty } {
+            std.sys.Env.Test.set_bytes(name, b"pass\xffword")?
+            let found = match try Config.from_environment() { .Ok(_) => "none", .Err(failure) => failure.message }
+            assert found == "the environment variable $name is no UTF-8 text"
+        }
+    }
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.write("/secret", b"pass\xffword")?
+        std.sys.Env.Test.set("ADMIN_PASSWORD_FILE", "/secret")
+        std.sys.Env.Test.set_bytes("SOMETHING_ELSE", b"\xff")?
+        let found = match try Config.from_environment() { .Ok(_) => "none", .Err(failure) => failure.message }
+        assert found == "error reading secret file for key ADMIN_PASSWORD_FILE: secret file is no UTF-8 text"
+    }
+}
+
+test "lists leave out what is empty or there already" {
+    assert read_all([("LISTEN_ADDR", "0.0.0.0:8080, 127.0.0.1:8081,,0.0.0.0:8080,/unix.socket")])?.listen_addresses == ["0.0.0.0:8080", "127.0.0.1:8081", "/unix.socket"]
+    assert read_all([("LISTEN_ADDR", "0.0.0.0:8080"), ("PORT", "3000")])?.listen_addresses == [":3000"]
+}
+
+test "a switch has the words of Miniflux" {
+    for (value, expected) in [("1", true), ("YES", true), ("true", true), ("on", true), ("0", false), ("No", false), ("false", false), ("off", false), ("", false)] {
+        assert read_all([("RUN_MIGRATIONS", value.clone())])?.runs_migrations == expected
+    }
+    assert refusal([("RUN_MIGRATIONS", "Maybe")]) == "invalid boolean value for key RUN_MIGRATIONS: invalid boolean value: \"maybe\""
+}
+
+test "a wrong value is refused in the words of Miniflux" {
+    for (name, value, expected) in [
+        ("HTTP_SERVER_TIMEOUT", "0", "invalid value for key HTTP_SERVER_TIMEOUT: value must be greater or equal than 1"),
+        ("HTTP_SERVER_TIMEOUT", "abc", "invalid value for key HTTP_SERVER_TIMEOUT: value must be an integer"),
+        ("HTTP_SERVER_MAX_BODY_SIZE", "0", "invalid value for key HTTP_SERVER_MAX_BODY_SIZE: value must be greater or equal than 1"),
+        ("PORT", "65536", "invalid value for key PORT: value must be between 1 and 65535"),
+        ("LOG_LEVEL", "loud", "invalid value for key LOG_LEVEL: value must be one of: debug, info, warning, error"),
+    ] { assert refusal([(name.clone(), value.clone())]) == expected }
+    assert refusal([("ADMIN_PASSWORD_FILE", "/nowhere")]) == "error reading secret file for key ADMIN_PASSWORD_FILE: open /nowhere: no such file or directory"
+    assert refusal([("DISABLE_LOCAL_AUTH", "1")]).starts_with("DISABLE_LOCAL_AUTH is enabled but none of ")
+}
+
+test "what this server does not have is refused, and not ignored" {
+    for (name, value) in [("CERT_DOMAIN", "example.com"), ("CERT_FILE", "/a"), ("KEY_FILE", "/a"), ("DISABLE_HTTP_SERVICE", "1"), ("LOG_DATE_TIME", "1"), ("LOG_FORMAT", "json"), ("LOG_FILE", "/a"), ("TRUSTED_REVERSE_PROXY_NETWORKS", "10.0.0.0/8"), ("AUTH_PROXY_HEADER", "X-User")] {
+        assert refusal([(name.clone(), value.clone())]).contains(name)
+        assert refusal([(name.clone(), value.clone())]).contains("not supported")
+    }
+}

@@ -1,0 +1,188 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-FileCopyrightText: Copyright 2009, 2022 The Go Authors.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Writes the log as log/slog of Go does it, so that tools that read the log of Miniflux can read this one.
+namespace miniflux_blood.log
+
+/// Writes lines such as `level=INFO msg="Starting HTTP server" listen_address=127.0.0.1:8080`.
+///
+/// The layers of the package `log` have another format, which cannot be changed. Each line waits until the reader of the log
+/// has room for it.
+pub layer Lines(least: std.log.Level): std.Log needs { Output, std.sys.Clock } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= least.severity() }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level.severity() >= least.severity() { put(line_of(level, msg, fields)) { () } }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = move open.into_parts() }
+}
+
+/// The place where the lines go. `std.sys.Stdio` does not tell how much was written before an error.
+pub shareable service Output {
+    /// Writes the start of `bytes`, and returns how many of them.
+    fn write(bytes: [u8]) -> u64 fails { std.os.Errno };
+}
+
+/// Writes to an open file of the program: 1 is the standard output, and 2 the one for errors.
+pub layer OpenFile(number: i32): Output needs { std.os.Libc } {
+    fn write(bytes: [u8]) -> u64 fails { std.os.Errno } { std.os.Libc.write(number, bytes)?.to_u64() }
+}
+
+/// How many lines may wait to be written, and how many bytes.
+priv const MOST_LINES: u64 = 10_000
+priv const MOST_BYTES: u64 = 4_194_304
+
+/// How long the end of the program waits for the reader of the log to go on, and for all of the lines.
+priv const STILL_NANOSECONDS: u64 = 2_000_000_000
+priv const LAST_NANOSECONDS: u64 = 30_000_000_000
+
+/// The size of the lines that are not written yet, how many others were lost, and how many writes were done.
+@derive(Copy)
+pub struct Waiting { priv bytes: u64, priv lost: u64, priv writes: u64 }
+
+/// Returns an empty queue for lines, which needs a `waiting` as well.
+pub fn lines() -> std.sync.Channel<str> { std.sync.Channel.new(MOST_LINES) }
+
+pub fn waiting() -> std.sync.Mutex<Waiting> { std.sync.Mutex.new(Waiting { bytes: 0, lost: 0, writes: 0 }) }
+
+/// Adds a line, or counts it as lost if there is no room. A line that is longer than all the room still gets in alone.
+priv fn add(lines: std.sync.Channel<str>, waiting: std.sync.Mutex<Waiting>, move line: str) {
+    waiting.with() { mut now =>
+        let bytes = now.bytes + line.len()
+        if (now.bytes == 0 || bytes <= MOST_BYTES) && (move lines.try_send(move line)) is .Ok(_) { now.bytes = bytes } else { now.lost += 1 }
+    }
+}
+
+/// Writes the lines until the queue is closed, and says how many were lost.
+pub fn write(lines: std.sync.Channel<str>, waiting: std.sync.Mutex<Waiting>) needs { Output, std.sys.Clock } {
+    // The lines that wait now come before the next message about lost ones.
+    let first: u64 = 0
+    while true {
+        let line = lines.recv() catch { std.sync.ChannelClosed { .. } => return }
+        first = std.u64.saturating_sub(first, 1)
+        while line != "" {
+            put(line) { waiting.with() { mut now => now.writes += 1 } }
+            waiting.with() { mut now =>
+                now.bytes -= line.len()
+                line = if first == 0 && now.lost > 0 { line_of(.Warn, "Lines of the log are lost because they could not be written in time", [.Uint("count", now.lost)]) } else { "" }
+                if line != "" {
+                    now.lost = 0
+                    first = lines.len()
+                }
+                now.bytes += line.len()
+            }
+        }
+    }
+}
+
+/// Waits until everything is written, as long as the reader goes on, but not without an end. Returns whether it is.
+pub fn finish(waiting: std.sync.Mutex<Waiting>) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let start = std.sys.Clock.now()
+    let (writes, last) = (state(waiting).writes, start)
+    while state(waiting).bytes > 0 {
+        let now = std.sys.Clock.now()
+        if state(waiting).writes != writes {
+            writes = state(waiting).writes
+            last = now
+        }
+        if now - last > STILL_NANOSECONDS || now - start > LAST_NANOSECONDS { return false }
+        std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => return false }
+    }
+    true
+}
+
+priv fn state(waiting: std.sync.Mutex<Waiting>) -> Waiting { waiting.with() { now => now } }
+
+/// Writes a line, and calls `goes_on` whenever the output took some of it.
+///
+/// The whole line goes to the system at once, so that it seldom mixes with those of another program that writes to the same place.
+priv fn put(line: str, goes_on: () -> ()) needs { Output, std.sys.Clock } {
+    let content = "$line\n"
+    let at: u64 = 0
+    while at < content.len() {
+        match try Output.write(std.bytes.of_str(content)[at..content.len()]) {
+            .Ok(count) if count > 0 => {
+                at += count
+                goes_on()
+            },
+            .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+            // Whoever started the program can have made the output one that says so when it is full, and does not wait.
+            .Err(std.os.Errno { code }) if code == std.os.EAGAIN => std.sys.Clock.sleep(std.time.millis(5)),
+            // The output is gone, and there is no other place that could tell about it.
+            _ => return,
+        }
+    }
+}
+
+/// Like `Lines`, but leaves them to the task that runs `write`. So a line costs the same time whoever reads the log.
+pub layer QueuedLines(least: std.log.Level, lines: std.sync.Channel<str>, waiting: std.sync.Mutex<Waiting>): std.Log {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= least.severity() }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level.severity() >= least.severity() { add(lines, waiting, line_of(level, msg, fields)) }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = move open.into_parts() }
+}
+
+priv fn line_of(level: std.log.Level, message: str, fields: [std.log.Field]) -> str {
+    let out = "level=${match level { .Trace => "DEBUG-4", .Debug => "DEBUG", .Info => "INFO", .Warn => "WARN", .Error => "ERROR" }} msg=${word(message)}"
+    for field in std.log.own_fields(fields) {
+        let value = match field.value { .Str(text) => word(shortened(text)), .Int(number) => "$number", .Uint(number) => "$number", .Float(number) => "$number", .Bool(truth) => "$truth" }
+        out.push(" ${word(field.key)}=$value")
+    }
+    out
+}
+
+/// The longest value in the log, in bytes. A client can send far longer ones, and would fill the queue with them.
+priv const LONGEST_VALUE: u64 = 1024
+
+/// Returns the start of a text that is too long for the log, with a mark.
+priv fn shortened(text: str) -> str {
+    if text.len() <= LONGEST_VALUE { return text.clone() }
+    "${text[0..text.floor_char_boundary(LONGEST_VALUE)]}...[cut]"
+}
+
+/// Returns the text in quotes if it would not read as one word.
+priv fn word(text: str) -> str {
+    let is_plain = text != ""
+    for char in text.chars() { if needs_quotes(char) { is_plain = false } }
+    if is_plain { text.clone() } else { quoted(text) }
+}
+
+/// Go leaves out 0x7f here, and only escapes it if something else needs the quotes.
+priv fn needs_quotes(char: std.text.Char) -> bool {
+    if char == '\u{7f}' { return false }
+    char == ' ' || char == '"' || char == '=' || char == '\u{fffd}' || !miniflux_blood.text.is_printable(char)
+}
+
+/// Returns the text in quotes, with escapes for what could not be seen or would break the line.
+pub fn quoted(text: str) -> str {
+    let out = "\""
+    for char in text.chars() {
+        match char {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            '\u{7}' => out.push("\\a"),
+            '\u{8}' => out.push("\\b"),
+            '\u{b}' => out.push("\\v"),
+            '\u{c}' => out.push("\\f"),
+            _ => if miniflux_blood.text.is_printable(char) { out.push_char(char) } else { out.push(escape(char)) },
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn escape(code: u32) -> str {
+    let digits = "0123456789abcdef"
+    let (mark, count): (str, u32) = if code < 0x80 { ("x", 2) } else if code < 0x10000 { ("u", 4) } else { ("U", 8) }
+    let out = "\\$mark"
+    for at in 0..count { let digit = (code >> (4 * (count - 1 - at)) & 15).to_u64()
+        out.push(digits[digit..digit + 1]) }
+    out
+}

@@ -1,0 +1,55 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.server
+
+test "the encoding is the best one that the client takes" {
+    for (accepted, expected) in [
+        ("", "identity"), ("*;q=0", "identity"), ("gzip", "gzip"), ("gzip,br", "br"), ("br,gzip,deflate", "br"), ("unknown", "identity"), (",", "identity"),
+        ("gzip;q=0,br;q=0", "identity"), ("gzip;q=0.5,br;q=0.8", "br"), ("*;q=0,gzip,br", "br"), ("*;q=0,gzip,br;q=0", "gzip"), ("*;q=0.5,gzip;q=0.8,br", "br"),
+        ("*;q=0.5,gzip;q=0.8,br;q=0", "gzip"), ("gzip;q=abc,deflate", "deflate"), ("gzip;q= 0.5, deflate;q=0.8", "deflate"), ("gzip ; q=0.5, deflate;q=0.8", "gzip"),
+        ("gzip, deflate, br, zstd", "br"), ("deflate, gzip", "gzip"), ("br;q=0, gzip", "gzip"), ("*", "identity"), ("identity", "identity"), (" , gzip , ", "gzip"),
+    ] { assert preferred_encoding(accepted) == expected }
+}
+
+test "only long answers are packed" {
+    let asked = request("GET", "/", [("Accept-Encoding", "gzip")])
+    let short = json(asked, 200, "a".repeat(1024))
+    assert short.body.len() == 1024
+    assert !short.headers.contains(("Content-Encoding", "gzip"))
+    let long = json(asked, 200, "a".repeat(1025))
+    assert long.body.len() < 1024
+    assert long.headers.contains(("Content-Encoding", "gzip"))
+    assert long.headers.contains(("Vary", "Accept-Encoding"))
+    assert json(request("GET", "/", []), 200, "a".repeat(1025)).body.len() == 1025
+}
+
+test "a mistake has the words of Miniflux, and no query in the log" {
+    provide { std.Log.Sim } {
+        let asked = request("GET", "/v1/me", [])
+        asked.query = "secret=1"
+        for (reply, status, body) in [
+            (unauthorized(asked), 401u16, r#"{"error_message":"access unauthorized"}"#), (forbidden(asked), 403u16, r#"{"error_message":"access forbidden"}"#),
+            (not_found(asked), 404u16, r#"{"error_message":"resource not found"}"#), (server_error(asked, "the reason"), 500u16, r#"{"error_message":"internal server error"}"#),
+            (json_error(asked, 400, "a < b"), 400u16, r#"{"error_message":"a \u003c b"}"#),
+        ] {
+            assert reply.status == status
+            assert miniflux_blood.text.from_bytes(reply.body) == body
+            assert reply.headers.contains(("Content-Type", "application/json"))
+            assert reply.headers.contains(("X-Frame-Options", "DENY"))
+        }
+        assert std.sim.Log.len() == 4
+        for record in std.sim.Log.records() { assert !"$record".contains("secret") }
+    }
+}
+
+test "a redirect names its target in the body too" {
+    let reply = redirect(request("GET", "//evil.example", []), "/evil.example?a=\"b\"")
+    assert reply.status == 307
+    assert reply.headers.contains(("Location", "/evil.example?a=\"b\""))
+    assert miniflux_blood.text.from_bytes(reply.body) == "<a href=\"/evil.example?a=&#34;b&#34;\">Temporary Redirect</a>.\n\n"
+    // Without the body, the HTTP server would say that the answer to GET is empty.
+    assert redirect(request("HEAD", "//a", []), "/a").body == redirect(request("GET", "//a", []), "/a").body
+    assert redirect(request("POST", "//a", []), "/a").body.len() == 0
+}

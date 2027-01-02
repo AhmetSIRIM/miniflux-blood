@@ -70,3 +70,23 @@ test "a referrer keeps its fragment and gets no path" {
     assert Url.parse("http://a:b@x.example?a=b#c")?.referrer_text()? == "http://x.example?a=b#c"
     assert Url.parse("http://x.example")?.referrer_text()? == "http://x.example"
 }
+
+test "a path is cleaned as by the server of Go" {
+    for (path, expected) in [
+        ("", "/"), ("/", "/"), ("a", "/a"), ("/a/", "/a/"), ("/a//b", "/a/b"), ("//", "/"), ("/a/./b", "/a/b"), ("/a/../b", "/b"), ("/..", "/"), ("/../a/", "/a/"), ("/a/..", "/"), ("/a/.", "/a"),
+        ("/a/...", "/a/..."), ("/a/b/../", "/a/"),
+    ] { assert clean_path(path) == expected }
+}
+
+test "the path of BASE_URL is taken away as by the server of Go" {
+    for (path, base, expected) in [
+        ("/app/v1", "/app", "/v1"), ("/app/", "/app", "/"), ("/app", "/app", "none"), ("/apple", "/app", "none"), ("/v1", "/app", "none"), ("/app/v%31", "/app", "/v%31"), ("/a%70p/v1", "/app", "none"),
+        ("/%C3%A9/v1", "/\u{e9}", "/v1"), ("/%c3%a9/v1", "/\u{e9}", "none"), ("/%C3%A9/v%31", "/\u{e9}", "none"), ("/%C3%A9/%C3%A9", "/\u{e9}", "/%C3%A9"), ("/app/%FF", "/app", "/%FF"),
+        ("/a%7Cb/v1", "/a|b", "/v1"), ("/a(b/v1", "/a(b", "/v1"), ("/a%25b/v1", "/a%b", "/v1"),
+    ] { assert (without_base(path, base)? ?? "none") == expected }
+}
+
+test "a path of BASE_URL has to lead to pages" {
+    for path in ["", "/app", "/a/b", "/\u{e9}", "/a|b", "/a%b", "/..."] { assert can_be_base(path) }
+    for path in ["/a b", "/{a}", "/a//b", "/a/../b", "/a/", "/a%41"] { assert !can_be_base(path) }
+}

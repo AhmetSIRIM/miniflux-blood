@@ -1,0 +1,30 @@
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.log
+
+/// Writes a number of nanoseconds as Go does it for a `time.Duration`, such as "1h2m3.5s", "57.66ms" or "250\u{b5}s".
+pub fn duration(nanoseconds: u64) -> str {
+    if nanoseconds == 0 { return "0s" }
+    if nanoseconds < 1000 { return "${nanoseconds}ns" }
+    if nanoseconds < 1_000_000 { return "${decimal(nanoseconds, 1000)}\u{b5}s" }
+    if nanoseconds < 1_000_000_000 { return "${decimal(nanoseconds, 1_000_000)}ms" }
+    let minutes = nanoseconds / 60_000_000_000
+    let seconds = "${decimal(nanoseconds % 60_000_000_000, 1_000_000_000)}s"
+    if minutes == 0 { seconds } else if minutes < 60 { "${minutes}m$seconds" } else { "${minutes / 60}h${minutes % 60}m$seconds" }
+}
+
+/// Divides by a power of ten, without zeros at the end.
+priv fn decimal(number: u64, divisor: u64) -> str {
+    let rest = number % divisor
+    let out = "${number / divisor}"
+    if rest > 0 { out.push(".") }
+    let digit = divisor / 10
+    while rest > 0 {
+        out.push("${rest / digit}")
+        rest = rest % digit
+        digit = digit / 10
+    }
+    out
+}

@@ -4,6 +4,11 @@
 // It serves the sample feeds, the files named as arguments, damaged copies of all of
 // them, and answers that are not plain files, such as redirects. Both programs fetch
 // each address on their own. The command fails when two results differ.
+//
+// With -database it compares the servers instead, each on a database of its own, which
+// it creates on that PostgreSQL server and removes again. Their names start with
+// w_srv_compare_. A difference that is known has its reason next to the request in
+// requests.go, and the command also fails if it is gone.
 package main
 
 import (
@@ -51,10 +56,18 @@ func main() {
 	theirs := flag.String("theirs", "", "the program built from testdata/miniflux")
 	damaged := flag.Int("damaged", 0, "how many damaged copies to make of each feed")
 	seed := flag.Uint64("seed", 1, "decides how the copies are damaged")
+	database := flag.String("database", "", "the address of a PostgreSQL server: compare the programs as servers there, and not the feeds")
+	port := flag.Int("port", 18081, "the first of the two ports for the servers")
 	update := flag.Bool("update", false, "store what Miniflux reads from the samples as the expected results")
 	flag.Parse()
 	if *ours == "" || *theirs == "" {
 		log.Fatal("compare: -ours and -theirs are needed")
+	}
+	if *database != "" {
+		if err := compareServers(*ours, *theirs, *database, *port); err != nil {
+			log.Fatal("compare: ", err)
+		}
+		return
 	}
 	if err := run(*ours, *theirs, *damaged, *seed, *update, flag.Args()); err != nil {
 		log.Fatal("compare: ", err)

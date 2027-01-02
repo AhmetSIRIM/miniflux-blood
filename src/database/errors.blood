@@ -1,0 +1,23 @@
+/// Mistakes of queries, in the words of Miniflux.
+namespace miniflux_blood.database
+
+// MINIFLUX-BLOOD-PATCH-7
+//
+// What this patch does: It takes the message about a failed query from the last error that the pool keeps, because an
+// error of `sql` only has its kind.
+//
+// What this patch affects, side effects included: Of two queries that fail at the same moment, one can get the message of
+// the other. So the message only goes to the log: nothing is decided by it, and no client gets it, although Miniflux
+// sends it with the status 500.
+//
+// Remove this patch when Blood fixes: https://github.com/anomalyco/blood/issues/2528
+
+/// Says what the server did not like about a query.
+pub fn reason(e: sql.Error, query: str) -> str needs { sql.pg.Pg } {
+    match e {
+        .Connection | .Timeout | .Busy => "driver: bad connection",
+        .Decode => "sql: a column has a value that does not fit",
+        .NotFound => "sql: no rows in result set",
+        _ => match sql.pg.Pg.last_server_error() { .Some(error) => described(.Server(error), query), .None => "sql: $e" },
+    }
+}

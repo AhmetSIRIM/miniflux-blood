@@ -5,7 +5,8 @@ An experimental rewrite of [Miniflux](https://github.com/miniflux/v2), a feed re
 feeds, use the original.
 
 The reference is [Miniflux 2.3.7](https://github.com/miniflux/v2/tree/2.3.7). So far it reads one feed in RSS, Atom
-or JSON Feed, and migrates the database:
+or JSON Feed, migrates the database, and serves the beginning of the REST API: the health checks, the login, `/v1/me`
+and `/v1/version`. There are no web pages yet.
 
 ```sh
 blood pkg fetch
@@ -23,6 +24,19 @@ database of the other one.
 DATABASE_URL="postgres://ada:secret@localhost/miniflux?sslmode=disable" build/miniflux_blood -migrate
 ```
 
+Without an argument, the program is the server. This creates the database of a new one, and its first user:
+
+```sh
+export DATABASE_URL="postgres://ada:secret@localhost/miniflux?sslmode=disable"
+RUN_MIGRATIONS=1 CREATE_ADMIN=1 ADMIN_USERNAME=ada ADMIN_PASSWORD=secret123 build/miniflux_blood
+```
+
+```sh
+curl -u ada:secret123 http://127.0.0.1:8080/v1/me
+```
+
+It has no TLS, so put it behind a proxy that has if others can reach it.
+
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `DATABASE_URL` | The database, as a URL or as pairs such as `user=ada dbname=miniflux`. `PGPASSWORD` and the other variables of PostgreSQL fill in what it leaves out. | the one of Miniflux |
@@ -30,6 +44,18 @@ DATABASE_URL="postgres://ada:secret@localhost/miniflux?sslmode=disable" build/mi
 | `DATABASE_MIN_CONNS` | How many connections stay open. | 1 |
 | `DATABASE_MAX_CONNS` | How many connections there can be. | 20 |
 | `DATABASE_CONNECTION_LIFETIME` | After how many minutes a connection is replaced. | 5 |
+| `RUN_MIGRATIONS` | `1` migrates the database at the start of the server. | `0` |
+| `CREATE_ADMIN` | `1` creates the user in `ADMIN_USERNAME` and `ADMIN_PASSWORD`, or in the files that `ADMIN_USERNAME_FILE` and `ADMIN_PASSWORD_FILE` name, unless it exists. | `0` |
+| `LISTEN_ADDR` | One or more addresses such as `127.0.0.1:8080`, with commas in between. Without a host, every address of the computer. | `127.0.0.1:8080` |
+| `PORT` | A port on every address of the computer, in place of `LISTEN_ADDR`. | |
+| `BASE_URL` | The address of the server for its users. Its path comes before the one of every page, except for `/liveness`, `/healthz`, `/readiness` and `/readyz`. | `http://localhost` |
+| `HTTPS`, `DISABLE_HSTS` | `HTTPS=1` says that the proxy has TLS, so browsers are told to use only that. `DISABLE_HSTS=1` does not tell them. | `0` |
+| `HTTP_SERVER_TIMEOUT` | How many seconds a connection can be without a request, or an answer can take. | 300 |
+| `HTTP_SERVER_MAX_BODY_SIZE` | The largest body of a request in MiB. It is only checked so far, because no page reads a body yet. | 15 |
+| `DISABLE_API` | `1` turns the API off. | `0` |
+| `DISABLE_LOCAL_AUTH` | `1` only lets keys in, and no passwords. Like Miniflux, it needs `WEBAUTHN=1` or a service in `OAUTH2_PROVIDER` next to it, although there are no web pages to log in with yet. | `0` |
+| `MAINTENANCE_MODE`, `MAINTENANCE_MESSAGE` | `1` answers everything except the four checks above with the message. | `0` |
+| `LOG_LEVEL`, `LOG_FILE` | `debug`, `info`, `warning` or `error`, and `stderr` or `stdout`. | `info`, `stderr` |
 
 [Differences from Miniflux](docs/differences.md) lists what does not work as in the original.
 

@@ -18,10 +18,10 @@ priv struct Server {
 ///
 /// Give them to `sql.pg.Pooled` to run queries. The caller closes them.
 pub fn connect(settings: Settings) -> sql.pg.Pool
-    needs { crypto.Crypto, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
+    needs { crypto.Crypto, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
     fails { Failure }
 {
-    if settings.has_default_address { std.sys.Stdio.eprintln("level=INFO msg=\"The default value for DATABASE_URL is used\"") }
+    if settings.has_default_address { std.Log.info("The default value for DATABASE_URL is used") }
     let server = server_of(server_options(settings.address, settings.variables)?, settings.variables)?
     // The pool only says that a connection failed, and not why, so the first one is made without it.
     try_out(server)?

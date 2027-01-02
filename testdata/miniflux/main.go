@@ -2,8 +2,9 @@
 // with the names and the order that miniflux_blood uses. Miniflux keeps this code
 // in internal packages, so the command is built inside a checkout of Miniflux.
 //
-// With an option of Miniflux, such as -migrate, it does what Miniflux does. With
-// "migrate-to <version>" it stops at an older version of the database.
+// Without an argument, or with an option of Miniflux such as -migrate, it does what
+// Miniflux does. With "migrate-to <version>" it stops at an older version of the
+// database.
 package main
 
 import (
@@ -63,7 +64,7 @@ type feed struct {
 var schemaVersion int
 
 func main() {
-	if len(os.Args) == 2 && strings.HasPrefix(os.Args[1], "-") {
+	if len(os.Args) == 1 || len(os.Args) == 2 && strings.HasPrefix(os.Args[1], "-") {
 		cli.Parse()
 		return
 	}
@@ -75,7 +76,7 @@ func main() {
 		return
 	}
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: miniflux <address of a feed> | <option of Miniflux> | migrate-to <version>")
+		fmt.Fprintln(os.Stderr, "usage: miniflux [<address of a feed> | <option of Miniflux> | migrate-to <version>]")
 		os.Exit(2)
 	}
 	result, err := read(os.Args[1])

@@ -1,0 +1,16 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Checks that the database fits this program.
+namespace miniflux_blood.database
+
+/// Refuses a database whose migrations have not all run.
+pub fn check_version(pool: sql.pg.Pool)
+    needs { crypto.Crypto, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Failure }
+{
+    let current = current_version(pool)?
+    let expected = migrations().len().to_i64()
+    if current < expected { fail Failure { message: "the database schema is not up to date: current=v$current expected=v$expected" } }
+}

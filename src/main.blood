@@ -1,16 +1,25 @@
-/// Fetches a feed and writes it as JSON, or migrates the database.
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Serves Miniflux, migrates its database, or fetches a feed and writes it as JSON.
 namespace miniflux_blood
 
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         let is_migration = args.len() == 1 && args[0] is "-migrate" | "--migrate"
-        if args.len() != 1 || (args[0].starts_with("-") && !is_migration) {
-            std.sys.Stdio.eprintln("usage: miniflux_blood <address of a feed> | -migrate")
+        if args.len() > 1 || (args.len() == 1 && args[0].starts_with("-") && !is_migration) {
+            std.sys.Stdio.eprintln("usage: miniflux_blood [<address of a feed> | -migrate]")
             return 2
         }
+        if args.len() == 0 {
+            return provide { std.os.Libc, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+                try { start()?; 0 } catch { Failure { message } => { std.sys.Stdio.eprintln(message); 1 } }
+            }
+        }
         if is_migration {
-            return provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+            return provide { std.os.Libc, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
                 try { migrate_database()?; 0 } catch { miniflux_blood.database.Failure { message } => { std.sys.Stdio.eprintln(message); 1 } }
             }
         }
@@ -38,13 +47,73 @@ pub fn main() -> u8 fails { std.sys.IoError } {
     }
 }
 
-fn migrate_database()
-    needs { crypto.Crypto, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
+/// Checks the settings and the database in the order of Miniflux, and serves until it is told to stop.
+fn start()
+    needs { crypto.Crypto, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
+    fails { Failure }
+{
+    let config = miniflux_blood.config.Config.from_environment() catch { miniflux_blood.config.Failure { message } => fail Failure { message } }
+    provide { miniflux_blood.log.OpenFile(if config.logs_to_output { 1 } else { 2 }) } {
+        provide { miniflux_blood.log.Lines(config.log_level) } {
+            let pool = connect() catch { miniflux_blood.database.Failure { message } => fail Failure { message } }
+            defer pool.close()
+            try { prepare(pool, config)? } catch { miniflux_blood.database.Failure { message } => fail Failure { message } }
+            if config.creates_admin { create_admin(pool, config)? }
+            miniflux_blood.server.serve(pool, config) catch { miniflux_blood.server.Failure { message } => fail Failure { message } }
+        }
+    }
+}
+
+fn connect() -> sql.pg.Pool
+    needs { crypto.Crypto, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
     fails { miniflux_blood.database.Failure }
 {
-    let pool = miniflux_blood.database.connect(miniflux_blood.database.Settings.from_environment()?)?
-    defer pool.close()
-    miniflux_blood.database.migrate(pool)?
+    miniflux_blood.database.connect(miniflux_blood.database.Settings.from_environment()?)?
+}
+
+fn prepare(pool: sql.pg.Pool, config: miniflux_blood.config.Config)
+    needs { crypto.Crypto, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { miniflux_blood.database.Failure }
+{
+    if config.runs_migrations { miniflux_blood.database.migrate(pool)? }
+    miniflux_blood.database.check_version(pool)?
+}
+
+/// Creates the administrator that the settings name, unless there is a user with this name.
+fn create_admin(pool: sql.pg.Pool, config: miniflux_blood.config.Config)
+    needs { crypto.Crypto, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Failure }
+{
+    let username = config.admin_username.clone()
+    provide { sql.pg.Pooled(pool) } {
+        let exists = miniflux_blood.storage.user_exists(username) catch { miniflux_blood.storage.Failure { message } => fail Failure { message } }
+        if exists {
+            std.Log.info("Skipping admin user creation because it already exists", [.Str("username", username)])
+            return
+        }
+        if username == "" { fail Failure { message: "The username is mandatory." } }
+        for char in username.chars() {
+            if !miniflux_blood.text.is_letter_or_number(char) && char != '_' && char != '-' && char != '@' && char != '.' {
+                fail Failure { message: "Invalid username. Only letters, numbers, and the characters _ - @ . are allowed." }
+            }
+        }
+        if config.admin_password.len() < 6 { fail Failure { message: "The password must have at least 6 characters." } }
+        let user = miniflux_blood.storage.create_admin(username, config.admin_password) catch { miniflux_blood.storage.Failure { message } => fail Failure { message } }
+        std.Log.info("Created new admin user", [.Str("username", user.username), .Int("user_id", user.id)])
+    }
+}
+
+fn migrate_database()
+    needs { crypto.Crypto, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
+    fails { miniflux_blood.database.Failure }
+{
+    provide { miniflux_blood.log.OpenFile(2) } {
+        provide { miniflux_blood.log.Lines(.Info) } {
+            let pool = connect()?
+            defer pool.close()
+            miniflux_blood.database.migrate(pool)?
+        }
+    }
 }
 
 struct Failure { message: str }
