@@ -47,7 +47,7 @@ pub fn Room.take(mut r: Room, bytes: u64) fails { Unreadable } {
 /// Leaves no bytes, and says so.
 priv fn Room.exceeded(mut r: Room) -> Unreadable {
     r.left = 0
-    Unreadable { reason: "the content of the feed has more than $MAX_CONTENT_BYTES bytes" }
+    Unreadable { reason: "the content of the feed has more than $MAX_CONTENT_BYTES bytes", is_limit: true }
 }
 
 priv struct Cleaner {
@@ -322,7 +322,7 @@ priv fn Cleaner.absolute(mut c: Cleaner, link: str) -> Option<str> fails { Unrea
     let .Some(text) = address else { return .None }
     if text.len() > c.room.addresses_left {
         c.room.addresses_left = 0
-        fail Unreadable { reason: "the addresses in the content of the feed have more than $MAX_ADDRESS_BYTES bytes" }
+        fail Unreadable { reason: "the addresses in the content of the feed have more than $MAX_ADDRESS_BYTES bytes", is_limit: true }
     }
     c.room.addresses_left -= text.len()
     if has_valid_scheme(text) { .Some(text) } else { .None }

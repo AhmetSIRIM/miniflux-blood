@@ -66,7 +66,9 @@ pub fn store_entry(user_id: i64, feed_id: i64, entry: miniflux_blood.feed.Entry,
             provide { sql.InTx(tx.id()) } {
                 let known = entry_id(feed_id, entry.hash)?
                 if known is .Some(id) {
-                    if updates_known { update_entry(user_id, feed_id, id, entry)? }
+                    if updates_known {
+                        if entry.missing_content is .Some(_) { update_entry(user_id, feed_id, id, with_known_content(entry, id)?)? } else { update_entry(user_id, feed_id, id, entry)? }
+                    }
                     false
                 } else { create_entry(user_id, feed_id, entry)? }
             }
@@ -81,6 +83,21 @@ priv fn entry_id(feed_id: i64, hash: str) -> Option<i64> needs { sql.Db, sql.pg.
     let query = "SELECT id FROM entries WHERE feed_id=$$1 AND hash=$$2 LIMIT 1"
     sql.scalar_opt<i64>(query, [sql.int(feed_id), sql.text(hash)]) catch { e => fail Failure { message: "store: unable to fetch entry ID: ${miniflux_blood.database.reason(e, query)}" } }
 }
+
+/// Returns the entry with the content that the database has for it, and with what was made of that.
+priv fn with_known_content(entry: miniflux_blood.feed.Entry, id: i64) -> miniflux_blood.feed.Entry needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "SELECT content, reading_time FROM entries WHERE id=$$1 FOR UPDATE"
+    let known: Option<KnownContent> = sql.query_opt<KnownContent>(query, [sql.int(id)]) catch { e => fail Failure { message: "store: unable to fetch the content of an entry: ${miniflux_blood.database.reason(e, query)}" } }
+    let out = entry.clone()
+    if known is .Some(known) {
+        out.content = known.content.clone()
+        out.reading_time = known.reading_time
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct KnownContent { content: str, reading_time: i64 }
 
 /// Changes what the feed says about an entry. The user keeps the status and everything else that is not from the feed.
 priv fn update_entry(user_id: i64, feed_id: i64, id: i64, entry: miniflux_blood.feed.Entry) needs { sql.Db, sql.pg.Pg } fails { Failure } {

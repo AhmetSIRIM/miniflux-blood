@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -407,7 +408,7 @@ func checkRefreshes(s *side, feeds *feedServer) error {
 			return err
 		}
 	}
-	for _, check := range []func(*side, *feedServer) error{checkRefreshesAtOnce, checkChangesMeanwhile, checkOthersMeanwhile, checkHiddenPasswordsOfRefreshes, checkRefreshWithoutPrivateNetworks} {
+	for _, check := range []func(*side, *feedServer) error{checkRefreshesAtOnce, checkChangesMeanwhile, checkOthersMeanwhile, checkHiddenPasswordsOfRefreshes, checkRefreshWithoutPrivateNetworks, checkContentStays} {
 		if err := check(s, feeds); err != nil {
 			return err
 		}
@@ -441,6 +442,43 @@ func checkRefreshesAtOnce(s *side, feeds *feedServer) error {
 	}
 	if most := slow.most.Load(); most != 1 {
 		return fmt.Errorf("%s asks for the same feed %d times at once", s.name, most)
+	}
+	return s.stop()
+}
+
+// checkContentStays lets new entries of a feed use up what our program has for the content of all of them. The entry that
+// was there before gets its new title, and keeps its content with the reading time.
+func checkContentStays(s *side, feeds *feedServer) error {
+	if _, err := s.store.Exec("INSERT INTO feeds (id, user_id, category_id, title, feed_url, site_url) VALUES (8320, 1301, 7301, '', $1, '')", feeds.at("/new/told/long")); err != nil {
+		return err
+	}
+	if err := s.start([]string{"FETCHER_ALLOW_PRIVATE_NETWORKS=1"}); err != nil {
+		return err
+	}
+	document := func(title string, others int) *told {
+		// The newest entry comes first, and our program works on the oldest one first.
+		out := "<rss><channel><link>https://site.example/</link><item><guid>old</guid><title>" + title + "</title><description>" + strings.Repeat("some words ", 600) + "</description></item>"
+		for number := range others {
+			out += fmt.Sprintf("<item><guid>%d</guid><link>https://site.example/%s/</link><description>%s</description></item>", number, strings.Repeat("a", 1500), strings.Repeat("&lt;a href=&quot;b&quot;&gt;", 6000))
+		}
+		return &told{body: out + "</channel></rss>"}
+	}
+	for _, change := range []struct {
+		title, query string
+		others       int
+	}{{"first", "", 0}, {"second", "", 8}, {"third", "?force=true", 8}} {
+		feeds.told.Store(document(change.title, change.others))
+		answer, err := s.ask("PUT", refresh(8320, change.query))
+		if err != nil || answer.status != http.StatusNoContent {
+			return fmt.Errorf("%s answers with %d to a refresh with long entries: %w", s.name, answer.status, err)
+		}
+		var found string
+		if err := s.store.QueryRow(`SELECT concat_ws(' ', title, length(content), reading_time, document_vectors @@ 'word | words', (SELECT count(*) > 0 FROM entries WHERE feed_id = 8320 AND content = '' AND url LIKE '%/aaa%')) FROM entries WHERE feed_id = 8320 AND title = $1`, change.title).Scan(&found); err != nil {
+			return err
+		}
+		if expected := fmt.Sprintf("%s 6600 5 t %.1s", change.title, strconv.FormatBool(change.others > 0)); found != expected {
+			return fmt.Errorf("%s has %q of an entry after the refresh %q, and not %q", s.name, found, change.title, expected)
+		}
 	}
 	return s.stop()
 }
