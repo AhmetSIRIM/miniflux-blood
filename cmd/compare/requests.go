@@ -44,6 +44,7 @@ var limits = map[string]limit{
 	redirected:  {parts: []string{"Content-Length"}},
 	numberZone:  {parts: []string{"body"}},
 	ownZone:     {parts: []string{"body"}},
+	checkBody:   {ours: map[string]string{"status": "413", "body": "Content Too Large\n", "X-Content-Type-Options": "[nosniff]"}},
 	partsRead:   {parts: []string{"Connection"}},
 	textsRead: {parts: []string{"body"}, line: func(expected, actual string) bool {
 		return strings.HasPrefix(expected, `level=WARN msg="Bad Request" error="invalid escape sequence `) && strings.HasPrefix(actual, `level=WARN msg="Bad Request" error="invalid escape sequence `)
@@ -62,6 +63,8 @@ var limits = map[string]limit{
 type limit struct {
 	parts []string
 	line  func(expected, actual string) bool
+	// ours has parts that may only differ if they are this in our answer. A status among them has to differ.
+	ours map[string]string
 }
 
 var escapedByte = regexp.MustCompile(`\\x[89a-f][0-9a-f]`)
@@ -77,8 +80,14 @@ func unexplained(reason string, lines []string) []string {
 		return nil
 	}
 	var out []string
+	if status := limit.ours["status"]; status != "" && !slices.ContainsFunc(lines, func(line string) bool { return strings.HasPrefix(line, "status: ") }) {
+		out = append(out, "status: both programs have the same, and ours should be "+status)
+	}
 	for _, line := range lines {
 		name, _, _ := strings.Cut(line, ": ")
+		if part, isKnown := limit.ours[name]; isKnown && strings.HasSuffix(line, ", ours "+strconv.Quote(part)) {
+			continue
+		}
 		expected, actual, isLog := strings.Cut(strings.TrimPrefix(line, inLogOfMiniflux), inOurLog)
 		if isLog && (limit.line == nil || !limit.line(expected, actual)) || !isLog && !slices.Contains(limit.parts, name) {
 			out = append(out, line)
