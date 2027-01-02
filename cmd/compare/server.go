@@ -307,6 +307,9 @@ func (s *side) variables(extra []string) []string {
 }
 
 func (s *side) start(extra []string) error {
+	if s.log != nil {
+		s.log.Close()
+	}
 	var err error
 	// The program writes into a file by itself, so that no line waits in this command.
 	if s.log, err = os.CreateTemp("", "compare-"+s.name); err != nil {
