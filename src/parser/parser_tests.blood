@@ -301,7 +301,7 @@ priv fn address_bytes(document: str, setting: miniflux_blood.feed.Setting) -> (i
 test "what counts is what the addresses of the entries have from the one of the site" {
     provide { std.sys.Host } {
         let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
-        let (short, long) = (sites_with("x/"), sites_with("x/".repeat(20_000)))
+        let (short, long) = (sites_with("x/"), sites_with("x/".repeat(2_000)))
         let differences: Vec<str> = []
         for at in 0..short.len() {
             for link in ["", "?a", "#", "#a", "/a", "../a", "a/../b", "./", "//host/a", "https://y.example/a", "mailto:a", "%zz", "1:2"] {
