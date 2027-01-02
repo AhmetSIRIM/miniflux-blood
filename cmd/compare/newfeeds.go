@@ -19,6 +19,13 @@ import (
 	"time"
 )
 
+// contentFeed has entries that the rules for content change: lines, a video, and a comic of a site with a rule of its own.
+const contentFeed = `<rss><channel><title>Content</title><link>https://site.example/</link>` +
+	`<item><title>Lines</title><link>https://site.example/lines</link><description>first&#10;second &lt;b&gt;bold&lt;/b&gt; &lt;img src="a.png" data-src="b.png"&gt;</description></item>` +
+	`<item><title>Video</title><link>https://www.youtube.com/watch?v=0123456789a</link><description>about it</description></item>` +
+	`<item><title>Comic</title><link>https://xkcd.com/1/</link><description>&lt;img src="https://xkcd.com/a.png" title="what it says"&gt;</description></item>` +
+	`</channel></rss>`
+
 // feedServer has the feeds that both programs fetch when they are asked to add one. It is also their proxy for every other
 // server, so that no request leaves this computer, and answers then that there is nothing.
 type feedServer struct {
@@ -286,6 +293,10 @@ func (f *feedServer) settings() []setting {
 		{name: "new feeds over a proxy of the application", variables: environment("HTTP_CLIENT_PROXY=" + f.plain.URL), prepared: again, exchanges: []exchange{
 			one("asked for", `{"feed_url":"http://feeds.example/1","fetch_via_proxy":true}`, needsProxy), one("not asked for", address(f.at("/short-feed")), ""),
 		}},
+		{name: "new feeds with videos", variables: environment("YOUTUBE_EMBED_URL_OVERRIDE=https://player.example/v/", "INVIDIOUS_INSTANCE=invidious.example"), prepared: again, exchanges: []exchange{
+			one("own player", `{"feed_url":`+inJSON(f.at("/new/text/"+url.PathEscape(contentFeed)+"?1"))+`,"rewrite_rules":"add_youtube_video"}`, ""),
+			one("own server of Invidious", `{"feed_url":`+inJSON(f.at("/new/text/"+url.PathEscape(contentFeed)+"?2"))+`,"rewrite_rules":"add_youtube_video_using_invidious_player"}`, ""),
+		}},
 		{name: "new feeds over many proxies", variables: environment("HTTP_CLIENT_PROXIES=" + f.plain.URL + "," + f.plain.URL + "/2"), prepared: again, exchanges: []exchange{
 			one("first", address("http://feeds.example/1"), needsProxy), one("second", address("http://feeds.example/2"), needsProxy),
 		}},
@@ -365,7 +376,10 @@ func (f *feedServer) newFeeds() []exchange {
 		add(name, with(path, `,"`+name+`":true`))
 		add(name+" off", with(path+"=off", `,"`+name+`":false`))
 	}
-	add("rules that change nothing yet", with("/new/echo?rules", `,"scraper_rules":"article p","rewrite_rules":"nl2br"`))
+	add("rules that change nothing yet", with("/new/echo?rules", `,"scraper_rules":"article p"`))
+	for _, rules := range []string{"", "nl2br", `remove("b"), add_dynamic_image`, `replace("first"|"<script>x</script>1st")|`, "add_youtube_video_using_invidious_player", "add_youtube_video", "no_such_rule, nl2br", `remove("b"`} {
+		add("rules for content: "+rules, with("/new/text/"+url.PathEscape(contentFeed)+"?"+url.QueryEscape(rules), `,"rewrite_rules":`+inJSON(rules)))
+	}
 	add("rules for entries", with("/new/full?rules", `,"blocklist_rules":"(?i)year","urlrewrite_rules":"rewrite(\"^(.*)/other$\"|\"$1/rewritten\")","block_filter_entry_rules":"EntryTag=^ads$","keep_filter_entry_rules":""`))
 	add("rules that keep entries", with("/new/full?keep", `,"keeplist_rules":"With","keep_filter_entry_rules":"EntryTitle=^With\nEntryURL=untitled"`))
 	add("a rule that keeps nothing", with("/new/full?nothing", `,"keep_filter_entry_rules":"EntryTitle=^Nobody$"`))

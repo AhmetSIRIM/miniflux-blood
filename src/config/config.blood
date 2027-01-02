@@ -32,6 +32,7 @@ pub struct Config {
     pub max_body: u64 = 15_728_640,
     pub runs_migrations: bool = false,
     pub timeout_seconds: u64 = 300,
+    pub videos: VideoSettings = VideoSettings {},
 }
 
 /// The settings for videos in the content of entries.
@@ -77,6 +78,7 @@ pub fn Config.from_environment() -> Config needs { std.sys.Env, std.sys.Fs } fai
     let proxies = miniflux_blood.fetch.Proxies.from_environment()
     config.fetching.proxies.takes_http = proxies.takes_http
     config.fetching.proxies.takes_https = proxies.takes_https
+    config.videos = VideoSettings.from_environment()?
     config
 }
 

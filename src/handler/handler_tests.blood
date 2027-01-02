@@ -32,7 +32,7 @@ priv fn created(feed_url: str, settings: miniflux_blood.storage.FeedSettings, fr
 {
     let turns = Turns.new(1, 1, 0)
     defer turns.release()
-    match try create_feed(user(), feed_url, settings, fetching, free, turns) { .Ok(id) => "$id", .Err(.Refused { reason }) => "refused: $reason", .Err(.Broken { reason }) => "broken: $reason", .Err(.Busy) => "busy" }
+    match try create_feed(user(), feed_url, settings, fetching, miniflux_blood.config.VideoSettings { invidious_host: "videos.example" }, free, turns) { .Ok(id) => "$id", .Err(.Refused { reason }) => "refused: $reason", .Err(.Broken { reason }) => "broken: $reason", .Err(.Busy) => "busy" }
 }
 
 priv fn answer_with(status: u16, body: str) needs { http.ClientStubCtrl } { http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, body: std.bytes.of_str(body) })) }
@@ -57,7 +57,9 @@ test "a feed is stored with its entries, the oldest one first, and nothing in th
             sql.RecorderCtrl.push_commit_ok()
         }
         let free = std.sync.Semaphore.new(1)
-        assert created("https://feeds.example/rss", miniflux_blood.storage.FeedSettings { category_id: 4, crawler: true }, free) == "7"
+        // The rules for content come before it is cleaned.
+        let rewrite_rules = "replace(\"good\"|\"<script>bad</script>better\")"
+        assert created("https://feeds.example/rss", miniflux_blood.storage.FeedSettings { category_id: 4, crawler: true, rewrite_rules }, free) == "7"
         assert free.try_acquire(1)
         let stored: Vec<str> = []
         for call in sql.RecorderCtrl.calls() {
@@ -69,7 +71,7 @@ test "a feed is stored with its entries, the oldest one first, and nothing in th
                 }
             }
         }
-        assert stored == ["https://site.example/old", "", "{}", "https://site.example/new", "<p>good</p>", "{a}"]
+        assert stored == ["https://site.example/old", "", "{}", "https://site.example/new", "<p>better</p>", "{a}"]
     }
 }
 
@@ -222,7 +224,7 @@ test "a feed is not read while the user has another turn" {
         know(false)
         let turns = Turns.new(2, 1, 0)
         defer turns.release()
-        let outcome = turns.with_turn(user().id) { try create_feed(user(), "https://feeds.example/rss", miniflux_blood.storage.FeedSettings { category_id: 4 }, miniflux_blood.fetch.Settings {}, std.sync.Semaphore.new(1), turns) }
+        let outcome = turns.with_turn(user().id) { try create_feed(user(), "https://feeds.example/rss", miniflux_blood.storage.FeedSettings { category_id: 4 }, miniflux_blood.fetch.Settings {}, miniflux_blood.config.VideoSettings {}, std.sync.Semaphore.new(1), turns) }
         assert outcome is .Some(.Err(.Busy))
         for call in sql.RecorderCtrl.calls() { assert !"$call".contains("INSERT") }
     }

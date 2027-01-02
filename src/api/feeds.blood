@@ -108,7 +108,7 @@ priv fn new_feed(request: miniflux_blood.server.Request, body: [u8], site: minif
         .Some(.None) => (),
         .None => return miniflux_blood.server.overloaded(request),
     }
-    match try miniflux_blood.handler.create_feed(user, feed_url, settings_in(wanted, category_id), site.config.fetching, free, turns) {
+    match try miniflux_blood.handler.create_feed(user, feed_url, settings_in(wanted, category_id), site.config.fetching, site.config.videos, free, turns) {
         .Ok(feed_id) => miniflux_blood.server.json(request, 201, miniflux_blood.json_output.encode(CreatedFeed { feed_id })),
         .Err(.Refused { reason }) => miniflux_blood.server.outside_error(request, reason),
         .Err(.Broken { reason }) => miniflux_blood.server.server_error(request, reason),
