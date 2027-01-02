@@ -203,3 +203,20 @@ test "a refresh whose last step fails is the first failure" {
         assert changes(2)[1] == sql.int(1)
     }
 }
+
+test "a refresh that ends between two parts makes the next one get the whole document" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        sql.RecorderCtrl.push_rows(known_feed("https://feeds.example/rss", KNOWN.to_vec(), []))
+        sql.RecorderCtrl.push_rows(rows(.None))
+        sql.RecorderCtrl.push_exec(1)
+        // All entries get the author, so they only fit into two parts. The last one cannot be stored.
+        let count: u64 = 70
+        for _ in 0..count - 1 { sql.RecorderCtrl.push_begin(1) }
+        sql.RecorderCtrl.push_begin_err(.Usage)
+        answer_about(200, [("ETag", KNOWN[0].1)], "<rss><channel><webMaster>${"x".repeat(1_000_000)}</webMaster>${"<item/>".repeat(count)}</channel></rss>")?
+        assert refreshed(true, std.sync.Semaphore.new(1)).starts_with("broken: ")
+        let calls = ["$call" for call in sql.RecorderCtrl.calls()]
+        let forgotten = calls.find_index(|call| call.contains("etag_header=''"))
+        assert forgotten is .Some(_) && forgotten < calls.find_index(|call| call.contains("document_vectors"))
+    }
+}

@@ -19,8 +19,8 @@ priv struct Mistake {
 /// feed.
 ///
 /// Like `create_feed`, this keeps no connection to the database while it waits for the other server or works on the entries.
-/// What it has learned about the document is only stored after all entries, so a refresh that ends in between is made up for
-/// by the next one.
+/// What it has learned about the document is only stored after all entries, and what is known about the one from before is
+/// forgotten if they come in parts. So a refresh that ends in between is made up for by the next one.
 pub fn refresh_feed(user: miniflux_blood.storage.User, feed_id: i64, is_forced: bool, config: miniflux_blood.config.Config, free: std.sync.Semaphore, turns: Turns)
     needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs } fails { Error }
 {
@@ -94,7 +94,7 @@ priv fn refresh(
         let updates_known = is_forced || (!settings.crawler && !settings.ignore_entry_updates)
         let patience = turns.patience
         while language is .None || !reading.is_done() {
-            // Without a turn, the entries from before stay. The feed is still due, and the next refresh brings the others.
+            // Without a turn, the entries from before stay, and the next refresh brings the others.
             let part = reading.next_in_turn(turns, mut patience) catch { failure => fail reading.mistake_of(failure) }
             if language is .None {
                 language = .Some(part.language.clone())
@@ -106,6 +106,10 @@ priv fn refresh(
                     .Int("cache_control_max_age_in_minutes", max_age / MINUTE_NS), .Int("expires_in_minutes", expires_in / MINUTE_NS), .Int("refresh_delay_in_minutes", delay / MINUTE_NS),
                     .Int("calculated_next_check_interval_in_minutes", wait / MINUTE_NS), .Str("new_next_check_at", miniflux_blood.date.local_millisecond(refreshed.next_check_at)),
                 ])
+                if !reading.is_done() {
+                    let forgotten = free.with_permit(1) { try miniflux_blood.storage.forget_document(refreshed) }
+                    if forgotten is .Err(failure) { fail database_mistake(.Broken { reason: failure.message }) }
+                }
             }
             store_entries(user_id, feed_id, part.entries, updates_known, free) catch { e => fail database_mistake(e) }
         }

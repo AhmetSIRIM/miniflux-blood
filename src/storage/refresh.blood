@@ -57,6 +57,12 @@ pub fn save_refresh(refreshed: Refreshed, cache: CacheHeaders, language: Option<
     let _ = sql.exec(query, arguments) catch { e => fail not_updated(refreshed, e, query) }
 }
 
+/// Forgets which document the entries of the feed come from, so the next refresh gets all of it, also if it has not changed.
+pub fn forget_document(refreshed: Refreshed) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"UPDATE feeds SET etag_header='', last_modified_header='' WHERE id=$1 AND user_id=$2 AND feed_url=$3"
+    let _ = sql.exec(query, [sql.int(refreshed.feed_id), sql.int(refreshed.user_id), sql.text(refreshed.feed_url)]) catch { e => fail not_updated(refreshed, e, query) }
+}
+
 /// Writes why the feed could not be refreshed, and how often that has happened since the last time that it worked.
 pub fn save_failed_refresh(refreshed: Refreshed, message: str, count: i64) needs { sql.Db, sql.pg.Pg } fails { Failure } {
     let query = r"
