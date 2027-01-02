@@ -94,6 +94,9 @@ test "a moment of the clock is written in the time zone of the computer" {
     for (offset, expected) in cases {
         provide { std.sys.Clock.Fixed, StubZone(offset) } { assert local_second(std.time.Timestamp { ns: 1136239445_999999999 }) == expected }
     }
+    provide { std.sys.Clock.Fixed, StubZone(.Some(3600)) } {
+        for (nanos, expected) in [(0u32, "2006-01-02T23:04:05.000+01:00"), (50_999_999, "2006-01-02T23:04:05.050+01:00")] { assert local_millisecond(Moment { seconds: 1136239445, nanos }) == expected }
+    }
     assert Moment.of(std.time.Timestamp { ns: 1136239445_000001000 }).text() == "2006-01-02T22:04:05.000001Z"
     assert Moment.of(std.time.Timestamp { ns: -1 }).text() == "1969-12-31T23:59:59.999999999Z"
 }

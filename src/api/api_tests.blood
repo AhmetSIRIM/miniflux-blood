@@ -37,9 +37,9 @@ priv const LOGIN: (str, str) = ("Authorization", "Basic YWRtaW46cGFzc3dvcmQ=")
 priv fn answer_all(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply
     needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
 {
-    let turns = miniflux_blood.handler.Turns.new(1, 1, 0)
-    defer turns.release()
-    match log_in(request, site, free) { .Ok(user) => answer(request, body, site, user, free, turns, mut keeps_open), .Err(reply) => reply }
+    let work = miniflux_blood.handler.FeedWork.new(1, 1, 0)
+    defer work.release()
+    match log_in(request, site, free) { .Ok(user) => answer(request, body, site, user, free, work, mut keeps_open), .Err(reply) => reply }
 }
 
 priv fn outcome(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {

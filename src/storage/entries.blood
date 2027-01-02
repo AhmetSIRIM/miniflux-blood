@@ -56,14 +56,20 @@ pub fn mark_all_as_read(user_id: i64) needs { sql.Db, sql.pg.Pg, std.Log } fails
     std.Log.debug("Marked all entries as read", [.Int("user_id", user_id), .Int("nb_entries", count)])
 }
 
-/// Stores an entry with its enclosures, or nothing at all. Returns whether it is new: an entry that the feed has already
-/// stays as it is, and one that was removed after some time does not come back.
-pub fn add_entry(user_id: i64, feed_id: i64, entry: miniflux_blood.feed.Entry) -> bool needs { sql.Db, sql.pg.Pg } fails { Failure } {
+/// Stores an entry with its enclosures, or nothing at all. Returns whether it is new. One that the feed has already stays as
+/// it is unless `updates_known`, and one that was removed after some time does not come back.
+pub fn store_entry(user_id: i64, feed_id: i64, entry: miniflux_blood.feed.Entry, updates_known: bool) -> bool needs { sql.Db, sql.pg.Pg } fails { Failure } {
     let has_started = false
     try {
         sql.tx_write<bool> { mut tx =>
             has_started = true
-            provide { sql.InTx(tx.id()) } { if has_entry(feed_id, entry.hash)? { false } else { create_entry(user_id, feed_id, entry)? } }
+            provide { sql.InTx(tx.id()) } {
+                let known = entry_id(feed_id, entry.hash)?
+                if known is .Some(id) {
+                    if updates_known { update_entry(user_id, feed_id, id, entry)? }
+                    false
+                } else { create_entry(user_id, feed_id, entry)? }
+            }
         }?
     } catch {
         Failure { message } => fail Failure { message },
@@ -71,13 +77,65 @@ pub fn add_entry(user_id: i64, feed_id: i64, entry: miniflux_blood.feed.Entry) -
     }
 }
 
-priv fn has_entry(feed_id: i64, hash: str) -> bool needs { sql.Db, sql.pg.Pg } fails { Failure } {
-    let query = "SELECT true FROM entries WHERE feed_id=$$1 AND hash=$$2 LIMIT 1"
-    let found = sql.scalar_opt<bool>(query, [sql.int(feed_id), sql.text(hash)]) catch { e => fail Failure { message: "store: unable to check if entry exists: ${miniflux_blood.database.reason(e, query)}" } }
-    found is .Some(_)
+priv fn entry_id(feed_id: i64, hash: str) -> Option<i64> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "SELECT id FROM entries WHERE feed_id=$$1 AND hash=$$2 LIMIT 1"
+    sql.scalar_opt<i64>(query, [sql.int(feed_id), sql.text(hash)]) catch { e => fail Failure { message: "store: unable to fetch entry ID: ${miniflux_blood.database.reason(e, query)}" } }
 }
 
-/// Returns false if the entry was removed after some time.
+/// Changes what the feed says about an entry. The user keeps the status and everything else that is not from the feed.
+priv fn update_entry(user_id: i64, feed_id: i64, id: i64, entry: miniflux_blood.feed.Entry) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"
+		UPDATE
+			entries
+		SET
+			title=$1,
+			url=$2,
+			comments_url=$3,
+			content=$4,
+			author=$5,
+			reading_time=$6,
+			document_vectors = setweight(to_tsvector($7), 'A') || setweight(to_tsvector($8), 'B'),
+			tags=$12,
+			language=$13
+		WHERE
+			user_id=$9 AND feed_id=$10 AND hash=$11 AND
+			(
+				title IS DISTINCT FROM $1 OR
+				url IS DISTINCT FROM $2 OR
+				comments_url IS DISTINCT FROM $3 OR
+				content IS DISTINCT FROM $4 OR
+				author IS DISTINCT FROM $5 OR
+				reading_time IS DISTINCT FROM $6 OR
+				tags IS DISTINCT FROM $12 OR
+				language IS DISTINCT FROM $13
+			)
+	"
+    let arguments = [
+        sql.text(entry.title), sql.text(entry.url), sql.text(entry.comments_url), sql.text(entry.content), sql.text(entry.author),
+        sql.int(entry.reading_time), sql.text(searchable(entry.title, SEARCHABLE_TITLE)), sql.text(searchable(entry.content, SEARCHABLE_CONTENT)),
+        sql.int(user_id), sql.int(feed_id), sql.text(entry.hash), sql.text(pg.encode_text_array([.Some(tag.clone()) for tag in entry.tags])),
+        sql.text(entry.language),
+    ]
+    let _ = sql.exec(query, arguments) catch {
+        e => fail Failure { message: "store: unable to update entry ${miniflux_blood.log.quoted(miniflux_blood.url.redacted(entry.url))}: ${miniflux_blood.database.reason(e, query)}" },
+    }
+    for enclosure in entry.enclosures { create_enclosure(user_id, id, enclosure)? }
+    remove_old_enclosures(user_id, id, entry.enclosures)?
+}
+
+/// Removes the files that the entry does not have any more.
+priv fn remove_old_enclosures(user_id: i64, entry_id: i64, enclosures: [miniflux_blood.feed.Enclosure]) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"
+		DELETE FROM
+			enclosures
+		WHERE
+			user_id=$1 AND entry_id=$2 AND url <> ALL($3)
+	"
+    let urls = pg.encode_text_array([.Some(miniflux_blood.text.trim(enclosure.url)) for enclosure in enclosures])
+    let _ = sql.exec(query, [sql.int(user_id), sql.int(entry_id), sql.text(urls)]) catch { e => fail Failure { message: "store: unable to delete old enclosures: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
+/// Returns false if the entry was removed after some time, or if somebody else has just created it.
 priv fn create_entry(user_id: i64, feed_id: i64, entry: miniflux_blood.feed.Entry) -> bool needs { sql.Db, sql.pg.Pg } fails { Failure } {
     let query = r"
 		INSERT INTO entries
@@ -115,6 +173,7 @@ priv fn create_entry(user_id: i64, feed_id: i64, entry: miniflux_blood.feed.Entr
 		WHERE NOT EXISTS (
 			SELECT 1 FROM entry_tombstones WHERE feed_id=$9 AND hash=$2
 		)
+		ON CONFLICT (feed_id, hash) DO NOTHING
 		RETURNING
 			id
 	"

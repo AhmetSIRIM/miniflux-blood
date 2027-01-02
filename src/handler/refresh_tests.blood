@@ -1,0 +1,205 @@
+namespace miniflux_blood.handler
+
+/// A feed as the database has it. Each of these texts is the value of the column with the name.
+priv fn known_feed(feed_url: str, values: Vec<(str, str)>, flags: Vec<str>) -> sql.Rows {
+    let (columns, items): (Vec<str>, Vec<sql.Val>) = ([], [])
+    for name in [
+        "feed_url", "site_url", "title", "description", "language", "etag_header", "last_modified_header", "parsing_error_msg", "scraper_rules", "rewrite_rules", "url_rewrite_rules", "blocklist_rules", "keeplist_rules",
+        "block_filter_entry_rules", "keep_filter_entry_rules", "user_agent", "cookie", "username", "password", "category_title", "external_id", "apprise_service_urls", "webhook_url", "ntfy_topic", "proxy_url", "gotify_token",
+    ] {
+        let value = if name == "feed_url" { feed_url.clone() } else { "" }
+        for (column, given) in values { if column == name { value = given.clone() } }
+        columns.push(name.clone())
+        items.push(sql.text(value))
+    }
+    for name in [
+        "crawler", "ignore_http_cache", "allow_self_signed_certificates", "fetch_via_proxy", "disabled", "no_media_player", "hide_globally", "category_hidden", "disable_http2", "ntfy_enabled", "pushover_enabled", "ignore_entry_updates", "gotify_enabled",
+    ] { columns.push(name.clone()); items.push(sql.bool(flags.contains(name))) }
+    for (name, value) in [("user_id", 3i64), ("id", 7), ("parsing_error_count", 4), ("category_id", 11), ("icon_id", 12), ("ntfy_priority", 5), ("pushover_priority", -2)] { columns.push(name.clone()); items.push(sql.int(value)) }
+    for (name, value) in [("checked_at", "2024-07-01 21:30:00.5"), ("next_check_at", "2024-07-02 00:00:00"), ("timezone", "UTC")] { columns.push(name.clone()); items.push(sql.text(value)) }
+    sql.Rows { columns, items: [sql.Record { vals: items }] }
+}
+
+priv fn refreshed(is_forced: bool, free: view std.sync.Semaphore, language: str = "en_US", polling: miniflux_blood.config.PollingSettings = miniflux_blood.config.PollingSettings {}) -> str
+    needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs }
+{
+    let owner = user()
+    owner.language = language.clone()
+    let turns = Turns.new(1, 1, 0)
+    defer turns.release()
+    match try refresh_feed(owner, 7, is_forced, miniflux_blood.config.Config { listen_addresses: [], polling }, free, turns) { .Ok(_) => "done", .Err(.Refused { reason }) => "refused: $reason", .Err(.Broken { reason }) => "broken: $reason", .Err(.Busy) => "busy" }
+}
+
+/// What the last query has changed in the feed: the arguments up to those that say which feed it is.
+priv fn changes(count: u64) -> Vec<sql.Val> needs { sql.RecorderCtrl } {
+    let calls = sql.RecorderCtrl.calls()
+    for at in 0..calls.len() {
+        if calls[calls.len() - 1 - at] is .Exec { sql: query, params } && query.contains("feeds") { return params[0..count].to_vec() }
+    }
+    []
+}
+
+priv fn sent(name: str) -> str needs { http.ClientStubCtrl } {
+    let requests = http.ClientStubCtrl.requests()
+    requests[requests.len() - 1].headers.get(name) ?? ""
+}
+
+priv fn answer_about(status: u16, headers: Vec<(str, str)>, body: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let sent = http.ClientHeaders.new()
+    for (name, value) in headers { sent.set(name, value)? }
+    http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, headers: sent, body: std.bytes.of_str(body) }))
+}
+
+priv const KNOWN: [(str, str); 2] = [("etag_header", "\"1\""), ("last_modified_header", "Wed, 21 Oct 2015 07:28:00 GMT")]
+
+test "a feed that has not changed only gets the new date of its document" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for (status, etag, date, expected) in [(304u16, "", "", KNOWN[1].1), (304, "\"2\"", "Thu, 22 Oct 2015 07:28:00 GMT", "Thu, 22 Oct 2015 07:28:00 GMT"), (200, "\"1\"", "", KNOWN[1].1)] {
+            sql.RecorderCtrl.reset()
+            sql.RecorderCtrl.push_rows(known_feed("https://feeds.example/rss", KNOWN.to_vec(), []))
+            sql.RecorderCtrl.push_rows(rows(.None))
+            sql.RecorderCtrl.push_exec(1)
+            let headers: Vec<(str, str)> = []
+            if etag != "" { headers.push(("ETag", etag.clone())) }
+            if date != "" { headers.push(("Last-Modified", date.clone())) }
+            answer_about(status, headers, "no feed")?
+            let free = std.sync.Semaphore.new(1)
+            assert refreshed(false, free) == "done" && free.try_acquire(1)
+            assert sent("If-None-Match") == "\"1\"" && sent("If-Modified-Since") == KNOWN[1].1
+            assert changes(3) == [sql.text("\"1\""), sql.text(expected), sql.Val.Null]
+        }
+    }
+}
+
+/// Refreshes a feed with the document `FEED`, of whose two entries the database has the first. Returns how many it has changed,
+/// and what the feed got.
+priv fn refreshed_with_known_entry(is_forced: bool, flags: Vec<str>) -> (u64, Vec<sql.Val>) needs { http.Client, http.ClientStubCtrl, sql.Db, sql.RecorderCtrl, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs } fails { http.InvalidHeader } {
+    sql.RecorderCtrl.reset()
+    sql.RecorderCtrl.push_rows(known_feed("https://feeds.example/rss", KNOWN.to_vec(), flags))
+    sql.RecorderCtrl.push_rows(rows(.None))
+    let updates = is_forced || flags.len() == 0 || flags[0] == "ignore_http_cache"
+    sql.RecorderCtrl.push_begin(1)
+    sql.RecorderCtrl.push_rows(rows(.Some(sql.int(8))))
+    if updates { sql.RecorderCtrl.push_exec(1); sql.RecorderCtrl.push_exec(0) }
+    sql.RecorderCtrl.push_commit_ok()
+    sql.RecorderCtrl.push_begin(1)
+    sql.RecorderCtrl.push_rows(rows(.None))
+    sql.RecorderCtrl.push_rows(rows(.Some(sql.int(9))))
+    sql.RecorderCtrl.push_rows(rows(.None))
+    sql.RecorderCtrl.push_commit_ok()
+    sql.RecorderCtrl.push_exec(1)
+    answer_about(200, [("ETag", "\"2\"")], FEED)?
+    assert refreshed(is_forced, std.sync.Semaphore.new(1)) == "done"
+    let count: u64 = 0
+    for call in sql.RecorderCtrl.calls() { if "$call".contains("UPDATE") && "$call".contains("document_vectors") { count += 1 } }
+    (count, changes(3))
+}
+
+test "what is new is stored, and known entries change unless the feed or the crawler says no" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for (is_forced, flag, changed, is_conditional) in [(false, "", 1u64, true), (false, "crawler", 0, true), (false, "ignore_entry_updates", 0, true), (true, "crawler", 1, false), (true, "ignore_entry_updates", 1, false), (false, "ignore_http_cache", 1, false)] {
+            let (count, stored) = refreshed_with_known_entry(is_forced, if flag == "" { [] } else { [flag.clone()] })?
+            assert count == changed && stored == [sql.text("\"2\""), sql.text(""), sql.text("")]
+            assert (sent("If-None-Match") != "") == is_conditional
+        }
+    }
+}
+
+/// Refreshes a feed that fails, and returns the outcome, the message in the feed and its count. The database answers this many
+/// queries before the last one.
+priv fn failure(language: str = "en_US", queries: u64 = 2) -> (str, Vec<sql.Val>) needs { http.Client, sql.Db, sql.RecorderCtrl, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs } {
+    sql.RecorderCtrl.reset()
+    sql.RecorderCtrl.push_rows(known_feed("https://ada:hidden1@feeds.example/rss?token=hidden2", [("username", "eve"), ("password", "hidden3"), ("cookie", "hidden4")], []))
+    if queries > 1 { sql.RecorderCtrl.push_rows(rows(if queries > 2 { .Some(sql.bool(true)) } else { .None })) }
+    sql.RecorderCtrl.push_exec(1)
+    let outcome = refreshed(false, std.sync.Semaphore.new(1), language)
+    (outcome, changes(2))
+}
+
+test "the feed says in the language of its user why it cannot be refreshed, and how often that has happened" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Sim, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for (status, body, language, queries, outcome, message) in [
+            (404u16, "", "en_US", 1u64, "fetcher: resource not found (404 status code)", "The requested resource is not found. Please, verify the URL."),
+            (404, "", "de_DE", 1, "fetcher: resource not found (404 status code)", "Die gewünschte Quelle wurde nicht gefunden. Bitte stellen Sie sicher, dass die URL korrekt ist."),
+            (404, "", "", 1, "fetcher: resource not found (404 status code)", "error.http_resource_not_found"),
+            (418, "", "en_US", 1, "fetcher: unexpected status code (418 status code)", "The website is not available at the moment due to an unexpected HTTP status code: 418. The problem is not on Miniflux side. Please, try again later."),
+            (200, "", "en_US", 2, "fetcher: empty response body", "The HTTP response body is empty."),
+            (200, "no feed", "en_US", 2, "parser: unable to detect feed format", "Unable to detect feed format: parser: unable to detect feed format."),
+            (200, FEED, "en_US", 3, "fetcher: duplicated feed", "This feed already exists."),
+        ] {
+            answer_about(status, [], body)?
+            let (found, stored) = failure(language, queries)
+            assert found == "refused: $outcome" && stored == [sql.text(message), sql.int(5)]
+        }
+        answer_about(200, [], "<rss><channel>")?
+        let (found, stored) = failure()
+        assert found.starts_with("refused: rss: unable to parse feed: ") && "${stored[0]}".contains("Unable to parse this feed: rss: unable to parse feed: ")
+    }
+}
+
+test "no failure of a refresh shows a secret of the feed" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Sim, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let failures: Vec<(http.RequestError, str)> = [
+            (.Dns { host: "feeds.example", detail: "no such host" }, "Miniflux is not able to reach this website due to a network error: Get "), (.Timeout { phase: .Total }, "This website is too slow and the request timed out: Get "),
+            (.Tls { kind: .Expired, detail: "expired" }, "TLS error: "), (.InvalidUrl { detail: "bad url: https://feeds.example/rss?token=hidden2" }, "Miniflux is not able to reach"),
+        ]
+        for (kind, expected) in move failures {
+            http.ClientStubCtrl.set_default_reply(.Some(.Err { kind }))
+            let (outcome, stored) = failure("en_US", 1)
+            assert outcome.starts_with("refused: fetcher: Get ") && stored.len() == 2 && stored[0] is .Text(message) && message.starts_with(expected) && message.contains("xxxxx")
+            assert !outcome.contains("hidden") && !"$stored".contains("hidden")
+        }
+        answer_about(200, [], "<rss version=\"2.0\"><channel><title>T</title><item><title>a</title><link>https://ada:hidden@site.example/?token=hidden</link></item></channel></rss>")?
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_rows(known_feed("https://ada:hidden1@feeds.example/rss?token=hidden2", [], []))
+        sql.RecorderCtrl.push_rows(rows(.None))
+        sql.RecorderCtrl.push_begin(1)
+        sql.RecorderCtrl.push_rows(rows(.None))
+        sql.RecorderCtrl.push_rows_err(.Usage)
+        sql.RecorderCtrl.push_rollback_ok()
+        sql.RecorderCtrl.push_exec(1)
+        let outcome = refreshed(false, std.sync.Semaphore.new(1))
+        assert outcome.starts_with("broken: store: unable to create entry ") && !outcome.contains("hidden")
+        assert changes(1).len() == 1 && "${changes(1)}".contains("Database error: store: unable to create entry") && !"${changes(1)}".contains("hidden")
+        assert !"${std.sim.Log.records()}".contains("hidden")
+    }
+}
+
+test "the next refresh waits as long as the server or the feed asks, also after a failure" {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, sql.Recorder(.Postgres), StubPg, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for (status, name, value, expected) in [
+            (429u16, "Retry-After", "7200", "1970-01-01T02:00:00+00:00:00"), (429, "Retry-After", "60", "1970-01-01T01:00:00+00:00:00"), (503, "Retry-After", "7200", "1970-01-01T01:00:00+00:00:00"),
+            (429, "Retry-After", "Fri, 02 Jan 1970 00:00:00 GMT", "1970-01-02T00:00:00+00:00:00"), (429, "Retry-After", "999999", "1970-01-02T00:00:00+00:00:00"),
+        ] {
+            sql.RecorderCtrl.reset()
+            sql.RecorderCtrl.push_rows(known_feed("https://feeds.example/rss", [], []))
+            sql.RecorderCtrl.push_exec(1)
+            answer_about(status, [(name.clone(), value.clone())], "")?
+            assert refreshed(false, std.sync.Semaphore.new(1)).starts_with("refused: ")
+            let stored = changes(4)
+            assert stored[2] == sql.text("1970-01-01T00:00:00+00:00:00") && stored[3] == sql.text(expected)
+        }
+    }
+}
+
+test "nobody waits for a connection while the server of a known feed answers" {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, sql.Recorder(.Postgres), StubPg, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        sql.RecorderCtrl.push_rows(known_feed("https://feeds.example/rss", [], []))
+        sql.RecorderCtrl.push_exec(1)
+        assert outcome_out_of_reach(std.sync.Semaphore.new(1)).contains("1 free")
+    }
+}
+
+priv fn outcome_out_of_reach(free: view std.sync.Semaphore) -> str needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs } { provide { SaboteurClient(free) } { refreshed(false, free) } }
+
+test "a refresh whose last step fails is the first failure" {
+    provide { std.sys.Host, sql.Recorder(.Postgres), StubPg, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        sql.RecorderCtrl.push_rows(known_feed("https://feeds.example/rss", KNOWN.to_vec(), []))
+        sql.RecorderCtrl.push_rows(rows(.None))
+        sql.RecorderCtrl.push_exec_err(.Usage)
+        sql.RecorderCtrl.push_exec(1)
+        answer_about(304, [], "")?
+        assert refreshed(false, std.sync.Semaphore.new(1)).starts_with("broken: store: unable to update feed #7 (https://feeds.example/rss): ")
+        assert changes(2)[1] == sql.int(1)
+    }
+}

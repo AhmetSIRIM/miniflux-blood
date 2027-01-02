@@ -1,0 +1,19 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// The words of Miniflux in the languages of its users.
+namespace miniflux_blood.locale
+
+/// Returns the message with the value in it. Like Miniflux, this returns the name if the language or the message is not
+/// known, and leaves the value out if the message has no place for it.
+pub fn message(language: str, name: str, value: str = "") -> str {
+    for (known_language, known_name, text) in MESSAGES { if known_language == language && known_name == name { return with_value(text, value) } }
+    name.clone()
+}
+
+priv fn with_value(text: str, value: str) -> str {
+    let .Some((before, after)) = miniflux_blood.text.cut(text, "%") else { return text.clone() }
+    let shown = if after.starts_with("q") { miniflux_blood.log.quoted(value) } else { value.clone() }
+    "$before$shown${after[1..after.len()]}"
+}

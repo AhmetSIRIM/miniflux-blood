@@ -1,0 +1,85 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.fetch
+
+/// Opens a document whose server answers with these headers, and looks at the answer.
+priv fn seen<R>(status: u16, headers: Vec<(str, str)>, look: (Answer) -> R) -> R needs { std.sys.Clock } fails { http.InvalidHeader, Error } {
+    let sent = http.ClientHeaders.new()
+    for (name, value) in headers { if value != "" { sent.set(name, value)? } }
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status, headers: sent })) } {
+        let answer = open("https://feeds.example/rss")?
+        let found = look(answer)
+        answer.close()
+        found
+    }
+}
+
+test "the content is another one if the server says so, and the ETag counts more than the date" {
+    provide { std.sys.Host } {
+        let dates = ["", "Wed, 21 Oct 2015 07:28:00 GMT", "Thu, 22 Oct 2015 07:28:00 GMT"]
+        for (status, etag, at, expires, expected) in [
+            (304u16, "abc123", 1u64, "", false), (200, "abc123", 1, "", false), (200, "abc123", 2, "", false), (200, "xyz789", 1, "", true), (200, "xyz789", 2, "", true),
+            (200, "", 1, "", false), (200, "", 2, "", true), (200, "", 0, "", true), (304, "", 0, "", false), (200, "abc123", 1, "0", true),
+        ] {
+            assert seen(status, [("ETag", etag.clone()), ("Last-Modified", dates[at].clone()), ("Expires", expires.clone())], |answer: Answer| answer.is_modified("abc123", dates[1]))? == expected
+        }
+    }
+}
+
+test "the server can ask for a pause in seconds or with a date" {
+    provide { std.sys.Clock.Fixed } {
+        let start = miniflux_blood.date.Moment.of(std.sys.Clock.wall()).seconds
+        assert start == 0
+        for (value, expected) in [
+            ("", 0i64), ("42", 42), ("-42", -42), ("Thu, 01 Jan 1970 00:00:42 GMT", 42), ("Thu, 01 Jan 1970 00:00:42 PST", 42), ("1 minute", 0), ("42.5", 0), ("Thursday, 01-Jan-70 00:00:42 GMT", 0), ("99999999999999999999", 0),
+        ] { assert seen(429, [("Retry-After", value.clone())], |answer: Answer| { provide { std.sys.Clock.Fixed } { answer.retry_delay() } })? == expected * SECOND_NS }
+    }
+}
+
+test "the time that a document stays new is in two headers" {
+    provide { std.sys.Clock.Fixed } {
+        for (value, expected) in [("", 0i64), ("max-age=600", 600), ("max-age=invalid", 0), ("no-cache, max-age=300", 300), ("max-age=x,max-age=5", 5), ("s-maxage=7", 0), ("Max-Age=7", 0), ("max-age=\"7\"", 0)] {
+            assert seen(200, [("Cache-Control", value.clone())], |answer: Answer| answer.max_age())? == expected * SECOND_NS
+        }
+        for (value, expected) in [("", 0i64), ("0", 0), ("invalid-date", 0), ("Thu, 01 Jan 1970 00:09:59 GMT", 10), ("Thu, 01 Jan 1970 00:10:00 GMT", 11), ("Wed, 31 Dec 1969 23:59:30 GMT", 1), ("Wed, 31 Dec 1969 23:50:00 GMT", -9)] {
+            assert seen(200, [("Expires", value.clone())], |answer: Answer| { provide { std.sys.Clock.Fixed } { answer.expires_in() } })? == expected * MINUTE_NS
+        }
+    }
+}
+
+test "an answer without content is known before the content comes, but one that says that nothing has changed is none" {
+    provide { std.sys.Host } {
+        for (status, length, is_empty) in [(200u16, "0", true), (200, "", false), (204, "", true), (304, "0", false), (304, "", false)] {
+            assert (seen(status, [("Content-Length", length.clone())], |answer: Answer| answer.mistake())? is .Some(.Empty)) == is_empty
+        }
+    }
+}
+
+test "a server hears what it has said about the document the last time, also after a redirect" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "https://other.example/new")?
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url("https://feeds.example/old"), reply: .Ok { status: 302, headers } })
+        for (etag, last_modified) in [("\"1\"", "Wed, 21 Oct 2015 07:28:00 GMT"), ("", "")] {
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 304 }))
+            let before = http.ClientStubCtrl.request_count()
+            open("https://feeds.example/old", Options { etag: etag.clone(), last_modified: last_modified.clone() })?.close()
+            assert http.ClientStubCtrl.request_count() == before + 2
+            for request in http.ClientStubCtrl.requests()[before..before + 2] { assert (request.headers.get("If-None-Match") ?? "") == etag && (request.headers.get("If-Modified-Since") ?? "") == last_modified }
+        }
+    }
+}
+
+test "a wrong certificate and a slow server are told from other failures" {
+    provide { std.sys.Host } {
+        let failures: Vec<(http.RequestError, Cause)> = [
+            (.Tls { kind: .BadCert, detail: "x" }, .Certificate), (.Tls { kind: .UnknownCa, detail: "x" }, .Certificate), (.Tls { kind: .HostnameMismatch, detail: "x" }, .Certificate), (.Tls { kind: .Expired, detail: "x" }, .Certificate),
+            (.Tls { kind: .Handshake, detail: "x" }, .Other), (.Timeout { phase: .Total }, .Late), (.BodyRead { detail: "ended" }, .Silent), (.Connect { detail: "refused" }, .Other), (.Dns { host: "x.example", detail: "x" }, .Other),
+        ]
+        for (kind, expected) in move failures {
+            provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Err { kind })) } { assert (try fetch("https://x.example/")) is .Err(.NoAnswer { cause, .. }) && cause == expected }
+        }
+    }
+}

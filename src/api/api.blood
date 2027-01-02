@@ -13,14 +13,14 @@ priv const VERSION: str = "2.3.7"
 priv enum Page {
     AllUsers, NewUser, OneUser, ChangedUser, RemovedUser, AllMarkedAsRead, CurrentUser, IntegrationsStatus, Version, ApiKeys, NewApiKey, RemovedApiKey,
     AllCategories, NewCategory, ChangedCategory, RemovedCategory, CategoryMarkedAsRead,
-    AllFeeds, NewFeed, FeedCounters, FeedsOfCategory, OneFeed, ChangedFeed, RemovedFeed, FeedMarkedAsRead, IconOfFeed, Icon,
+    AllFeeds, NewFeed, FeedCounters, FeedsOfCategory, OneFeed, ChangedFeed, RemovedFeed, RefreshedFeed, FeedMarkedAsRead, IconOfFeed, Icon,
     /// One that Miniflux has. Without it here, another pattern would fit its path.
     Missing,
 }
 
 /// The pages with their methods. "{id}" stands for any text but none, so a path with a word in its place comes before it.
 /// A page for GET also answers HEAD.
-priv const PAGES: [(str, str, Page); 28] = [
+priv const PAGES: [(str, str, Page); 29] = [
     ("GET", "/v1/users", .AllUsers),
     ("POST", "/v1/users", .NewUser),
     ("GET", "/v1/users/{id}", .OneUser),
@@ -46,6 +46,7 @@ priv const PAGES: [(str, str, Page); 28] = [
     ("PUT", "/v1/feeds/refresh", .Missing),
     ("PUT", "/v1/feeds/{id}", .ChangedFeed),
     ("DELETE", "/v1/feeds/{id}", .RemovedFeed),
+    ("PUT", "/v1/feeds/{id}/refresh", .RefreshedFeed),
     ("PUT", "/v1/feeds/{id}/mark-all-as-read", .FeedMarkedAsRead),
     ("GET", "/v1/feeds/{id}/icon", .IconOfFeed),
     ("GET", "/v1/icons/{id}", .Icon),
@@ -105,7 +106,7 @@ priv const SHORT_BODY: u64 = 4096
 /// What takes long in the answer to a request with a body of this length, or none.
 pub fn long_work(request: miniflux_blood.server.Request, body_length: u64) -> Option<miniflux_blood.server.LongWork> {
     match page_of(request.method, miniflux_blood.server.route_of(request.escaped_path)) {
-        .Some(.NewFeed) => .Some(.Feed),
+        .Some(.NewFeed | .RefreshedFeed) => .Some(.Feed),
         _ => if reads_body(request) && body_length > SHORT_BODY { .Some(.Check) } else { .None },
     }
 }
@@ -136,9 +137,9 @@ pub fn log_in(request: miniflux_blood.server.Request, site: miniflux_blood.serve
 /// Answers a request of this user with this body. It waits for a connection as `log_in` does. A page that reads the body
 /// changes `keeps_open`, which says whether the next request can come over the same connection.
 pub fn answer(
-    request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user: miniflux_blood.storage.User, free: std.sync.Semaphore, turns: miniflux_blood.handler.Turns, mut keeps_open: bool,
+    request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user: miniflux_blood.storage.User, free: std.sync.Semaphore, work: miniflux_blood.handler.FeedWork, mut keeps_open: bool,
 ) -> miniflux_blood.server.Reply needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } {
-    with_common_headers(request, page_for(request, body, site, user, free, turns, mut keeps_open))
+    with_common_headers(request, page_for(request, body, site, user, free, work, mut keeps_open))
 }
 
 pub fn overloaded(request: miniflux_blood.server.Request) -> miniflux_blood.server.Reply needs { std.Log } { with_common_headers(request, miniflux_blood.server.overloaded(request)) }
@@ -158,7 +159,7 @@ priv fn with_access_headers(move reply: miniflux_blood.server.Reply) -> miniflux
 
 priv fn ask_for_password(mut reply: miniflux_blood.server.Reply) { reply.set("WWW-Authenticate", "Basic realm=\"Restricted\"") }
 
-priv fn page_for(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user: miniflux_blood.storage.User, free: std.sync.Semaphore, turns: miniflux_blood.handler.Turns, mut keeps_open: bool) -> miniflux_blood.server.Reply
+priv fn page_for(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user: miniflux_blood.storage.User, free: std.sync.Semaphore, work: miniflux_blood.handler.FeedWork, mut keeps_open: bool) -> miniflux_blood.server.Reply
     needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
 {
     let path = miniflux_blood.server.route_of(request.escaped_path)
@@ -186,9 +187,10 @@ priv fn page_for(request: miniflux_blood.server.Request, body: [u8], site: minif
         .AllFeeds => all_feeds(request, user.id, free),
         .FeedCounters => feed_counters(request, user.id, free),
         .FeedsOfCategory => feeds_of_category(request, user.id, free),
-        .NewFeed => new_feed(request, body, site, user, free, turns, mut keeps_open),
+        .NewFeed => new_feed(request, body, site, user, free, work, mut keeps_open),
         .ChangedFeed => changed_feed(request, body, site, user.id, free, mut keeps_open),
         .OneFeed => one_feed(request, user.id, free),
+        .RefreshedFeed => refreshed_feed(request, site, user, free, work),
         .RemovedFeed => free.with_permit(1) { removed_feed(request, user.id) },
         .FeedMarkedAsRead => free.with_permit(1) { feed_marked_as_read(request, user.id) },
         .IconOfFeed => icon_of_feed(request, user.id, free),

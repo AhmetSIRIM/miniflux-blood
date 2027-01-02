@@ -18,6 +18,9 @@ pub struct Options {
     pub proxy_url: str = "",
     /// Whether to use the proxy of the application, if it has one.
     pub uses_proxy: bool = false,
+    /// What the last answer said about itself. With these, the server can answer that nothing has changed since.
+    pub etag: str = "",
+    pub last_modified: str = "",
 }
 
 /// What holds for the requests of all feeds.
@@ -73,9 +76,20 @@ pub enum Error {
     Empty,
     TooLarge { max_bytes: u64 },
     /// There is no answer: the address is malformed, or the server is out of reach.
-    NoAnswer { address: str, reason: str },
+    NoAnswer { address: str, reason: str, cause: Cause },
     /// What the server sent is broken, or did not come in time.
     Unreadable { reason: str },
+}
+
+/// What Miniflux tells apart when there is no answer.
+@derive(Copy, Eq, Show)
+pub enum Cause {
+    /// The certificate of the server is wrong.
+    Certificate,
+    Late,
+    /// The server has ended the connection before the answer was there.
+    Silent,
+    Other,
 }
 
 /// Says what went wrong in the words of Miniflux.
@@ -95,7 +109,7 @@ pub fn Error.describe(e: Error) -> str {
         .Challenge => "fetcher: blocked by Cloudflare challenge (403 status code)",
         .Empty => "fetcher: empty response body",
         .TooLarge { max_bytes } => "fetcher: response body too large: $max_bytes bytes",
-        .NoAnswer { address, reason } => "fetcher: Get ${miniflux_blood.log.quoted(address)}: $reason",
+        .NoAnswer { address, reason, .. } => "fetcher: Get ${miniflux_blood.log.quoted(address)}: $reason",
         .Unreadable { reason } => "fetcher: unable to read response body: $reason",
     }
 }
@@ -112,6 +126,14 @@ priv const MAX_REQUESTS: u64 = 10
 priv const ACCEPT: str = "application/xml,application/atom+xml,application/rss+xml,application/rdf+xml,application/feed+json,text/html,*/*;q=0.9"
 
 pub fn fetch(address: str, options: Options = Options {}, settings: Settings = Settings {}) -> Document needs { http.Client, std.sys.Clock } fails { Error } {
+    let answer = open(address, options, settings)?
+    if answer.mistake() is .Some(mistake) { answer.close(); fail mistake }
+    let (final_address, etag, last_modified) = (answer.address.clone(), answer.etag(), answer.last_modified())
+    Document { address: final_address, content: answer.read(settings.max_bytes)?, etag, last_modified }
+}
+
+/// Asks for a document and follows all redirects. The content comes later.
+pub fn open(address: str, options: Options = Options {}, settings: Settings = Settings {}) -> Answer needs { http.Client, std.sys.Clock } fails { Error } {
     let end_ns = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(settings.timeout_ms, 1_000_000))
     let first = miniflux_blood.url.Url.parse(address) catch { miniflux_blood.url.Malformed { .. } => fail no_answer(address, "invalid address") }
     // Go does the same when it makes a request, but not when it follows a redirect.
@@ -125,30 +147,15 @@ pub fn fetch(address: str, options: Options = Options {}, settings: Settings = S
         if url.host == "" { fail no_answer(text, "http: no Host in request URL") }
         if needs_proxy(url, options, settings.proxies) { fail no_answer(text, NO_PROXY) }
         let now = std.sys.Clock.now()
-        if now >= end_ns { fail no_answer(text, LATE_HEADERS) }
+        if now >= end_ns { fail no_answer(text, LATE_HEADERS, .Late) }
         let request = request_for(url, options, settings, has_secrets, referrer, (end_ns - now) / 1_000_000 + 1)?
         let response = match try http.Client.open(request) {
             .Ok(response) => response,
-            .Err(e) => fail no_answer(text, if is_late(e) { LATE_HEADERS } else { description(e) }),
+            .Err(e) => fail if is_late(e) { no_answer(text, LATE_HEADERS, .Late) } else { no_answer(text, description(e), cause_of(e)) },
         }
         let (status, headers, body) = http.OpenedResponse.into_parts(move response)
         target = if http.is_redirect(status) { first_value(headers, "Location") } else { "" }
-        if target == "" {
-            if status >= 400 {
-                http.Client.close_body_quiet(move body)
-                fail if status == 403 && is_challenge(headers) { Error.Challenge } else { Error.Status { status } }
-            }
-            let packed = read_all(move body, settings.max_bytes)?
-            if packed.len() == 0 { fail Error.Empty }
-            let content = unpacked(move packed, first_value(headers, "Content-Encoding"), settings.max_bytes)?
-            if content.len() == 0 { fail Error.Empty }
-            let is_cacheable = first_value(headers, "Expires") != "0"
-            return Document {
-                address: text, content,
-                etag: if is_cacheable { first_bytes(headers, "ETag") } else { [] },
-                last_modified: if is_cacheable { first_bytes(headers, "Last-Modified") } else { [] },
-            }
-        }
+        if target == "" { return Answer { address: text, status, headers, body } }
         // A redirect from HTTPS to HTTP is followed, as in Miniflux. What a redirect has as its content does not matter, so it is not read.
         http.Client.close_body_quiet(move body)
         let link = miniflux_blood.url.Url.parse(target) catch { miniflux_blood.url.Malformed { .. } => fail no_answer(text, "failed to parse the Location header") }
@@ -163,7 +170,7 @@ pub fn fetch(address: str, options: Options = Options {}, settings: Settings = S
     fail no_answer(target, "stopped after $MAX_REQUESTS redirects")
 }
 
-priv fn no_answer(address: str, reason: str) -> Error { .NoAnswer { address: miniflux_blood.url.redacted(address), reason: reason.clone() } }
+priv fn no_answer(address: str, reason: str, cause: Cause = .Other) -> Error { .NoAnswer { address: miniflux_blood.url.redacted(address), reason: reason.clone(), cause } }
 
 priv const LATE_HEADERS: str = "context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
 priv const LATE_BODY: str = "context deadline exceeded (Client.Timeout or context cancellation while reading body)"
@@ -208,11 +215,6 @@ priv fn standard_name(url: miniflux_blood.url.Url) -> Option<str> {
     try std.url.domain_to_ascii(miniflux_blood.text.from_bytes(name))
 }
 
-/// Whether the answer only wants to find out if a person asks.
-priv fn is_challenge(headers: http.ClientHeaders) -> bool {
-    std.text.eq_ignore_ascii_case(first_value(headers, "cf-mitigated"), "challenge") && miniflux_blood.text.lower(first_value(headers, "Content-Type")).starts_with("text/html")
-}
-
 priv fn request_for(url: miniflux_blood.url.Url, options: Options, settings: Settings, has_secrets: bool, referrer: str, remaining: u64) -> http.ClientRequest fails { Error } {
     let address = url.request_text() catch { miniflux_blood.url.Malformed { .. } => fail no_answer(url.text(), "invalid address") }
     let request = http.ClientRequest.get(address)
@@ -223,6 +225,8 @@ priv fn request_for(url: miniflux_blood.url.Url, options: Options, settings: Set
         headers.push(("Authorization", basic(std.bytes.of_str("${options.username}:${options.password}"))))
     } else if url.credentials() is .Some(credentials) { headers.push(("Authorization", basic(credentials))) }
     if has_secrets && options.cookie != "" { headers.push(("Cookie", options.cookie.clone())) }
+    if options.etag != "" { headers.push(("If-None-Match", options.etag.clone())) }
+    if options.last_modified != "" { headers.push(("If-Modified-Since", options.last_modified.clone())) }
     for (name, value) in headers {
         // A line break at the end is refused and not taken away.
         if std.bytes.of_str(value).any(|byte| byte == '\n' || byte == '\r') { fail no_answer(url.text(), bad_header(name)) }
@@ -307,6 +311,14 @@ priv fn unpacked(move data: Vec<u8>, encoding: str, max_bytes: u64) -> Vec<u8> f
 }
 
 priv fn is_late(e: http.ClientError) -> bool { e is .Request { kind: .Timeout { .. }, .. } }
+
+priv fn cause_of(e: http.ClientError) -> Cause {
+    match e {
+        .Request { kind: .Tls { kind: .BadCert | .UnknownCa | .HostnameMismatch | .Expired, .. }, .. } => .Certificate,
+        .Request { kind: .BodyRead { .. }, .. } => .Silent,
+        _ => .Other,
+    }
+}
 
 /// Says what went wrong without the address, which can have a secret in its query, and without what a header says.
 priv fn description(e: http.ClientError) -> str {

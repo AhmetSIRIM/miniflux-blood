@@ -1,0 +1,22 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.handler
+
+test "all feeds have the same interval unless a feed asks for a longer one" {
+    let polling = miniflux_blood.config.PollingSettings {}
+    for (delay, expected) in [(0i64, 60 * MINUTE_NS), (60 * MINUTE_NS + 30, 60 * MINUTE_NS + 30), (60 * MINUTE_NS - 30, 60 * MINUTE_NS), (1440 * MINUTE_NS + 30, 1440 * MINUTE_NS), (-5, 60 * MINUTE_NS)] {
+        assert interval(polling, 0, delay) == expected && interval(polling, 10_080, delay) == expected
+    }
+    assert interval(miniflux_blood.config.PollingSettings { min_interval: 1 }, 0, 0) == MINUTE_NS
+    assert interval(miniflux_blood.config.PollingSettings { min_interval: 30, max_interval: 20 }, 0, 0) == 20 * MINUTE_NS
+}
+
+test "a feed with many entries is refreshed more often if the settings say so" {
+    let (narrow, wide) = (miniflux_blood.config.PollingSettings { follows_entries: true, min_entry_interval: 1, max_entry_interval: 5 }, miniflux_blood.config.PollingSettings { follows_entries: true, min_entry_interval: 100, max_entry_interval: 500 })
+    for (polling, weekly_entries, delay, expected) in [
+        (narrow, 1i64, 0i64, 5i64), (narrow, 0, 0, 5), (wide, 10_080, 0, 100), (miniflux_blood.config.PollingSettings { follows_entries: true, factor: 2 }, 7, 0, 720),
+        (wide, 10_080, 50, 100), (wide, 10_080, 200, 200), (wide, 10_080, 600, 500), (miniflux_blood.config.PollingSettings { follows_entries: true }, 42, 0, 240), (wide, std.i64.MAX, 0, 100),
+    ] { assert interval(polling, weekly_entries, delay * MINUTE_NS) == expected * MINUTE_NS }
+}

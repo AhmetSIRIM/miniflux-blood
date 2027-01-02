@@ -10,6 +10,8 @@ priv struct Reading {
     user_id: i64,
     /// Without its content after that was read.
     document: miniflux_blood.fetch.Document,
+    /// The addresses of a feed that is known already, which count more than those that the document has.
+    known: Option<Addresses>,
     settings: miniflux_blood.processor.Settings,
     /// What the work on the entries can still take.
     limits: miniflux_blood.processor.Limits,
@@ -20,13 +22,15 @@ priv struct Reading {
     source: Option<miniflux_blood.parser.Source> = .None,
 }
 
+priv struct Addresses { feed_url: str, site_url: str }
+
 /// How many bytes the entries of a part can have before they are changed. The entries of most feeds have less in all.
 priv const MAX_PART_BYTES: u64 = 64 * 1024 * 1024
 
-pub fn Reading.new(move document: miniflux_blood.fetch.Document, user_id: i64, move settings: miniflux_blood.processor.Settings) -> Reading needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+pub fn Reading.new(move document: miniflux_blood.fetch.Document, user_id: i64, move settings: miniflux_blood.processor.Settings, move known: Option<Addresses>) -> Reading needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let zones = miniflux_blood.date.Zones.load() catch { _ => fail Error.Broken { reason: "cannot read the time zones of the system" } }
     let setting = miniflux_blood.feed.Setting { address: document.address.clone(), now: miniflux_blood.date.Moment.of(std.sys.Clock.wall()), zones }
-    Reading { user_id, document, limits: miniflux_blood.processor.Limits.new(settings), settings, setting }
+    Reading { user_id, document, known, limits: miniflux_blood.processor.Limits.new(settings), settings, setting }
 }
 
 /// Returns the feed with the last entries that were not there yet.
@@ -37,7 +41,11 @@ pub fn Reading.next(mut r: Reading) -> miniflux_blood.feed.Feed needs { std.Log,
     r.source = .Some(move source)
     // What the feed says about its own address does not count.
     feed.feed_url = r.document.address.clone()
-    provide { WarningsToLog(r.user_id, miniflux_blood.url.redacted(r.document.address)) } { miniflux_blood.processor.process_part(mut feed, r.settings, mut r.limits) }
+    if r.known is .Some(known) {
+        feed.feed_url = known.feed_url.clone()
+        feed.site_url = known.site_url.clone()
+    }
+    provide { WarningsToLog(r.user_id, miniflux_blood.url.redacted(feed.feed_url)) } { miniflux_blood.processor.process_part(mut feed, r.settings, mut r.limits) }
     feed
 }
 

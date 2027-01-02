@@ -35,8 +35,8 @@ priv fn done() -> Vec<str> needs { sql.RecorderCtrl } {
     let out: Vec<str> = []
     for call in sql.RecorderCtrl.calls() {
         match call {
-            .TxQuery { sql, params, .. } | .TxReturning { sql, params, .. } => {
-                let table = if sql.contains("INTO enclosures") { "enclosures" } else if sql.contains("INTO entries") { "entries" } else { "known" }
+            .TxQuery { sql, params, .. } | .TxReturning { sql, params, .. } | .TxExec { sql, params, .. } => {
+                let table = if sql.contains("INTO enclosures") { "enclosures" } else if sql.contains("INTO entries") { "entries" } else if sql.contains("UPDATE") { "changed" } else if sql.contains("DELETE") { "old files" } else { "known" }
                 out.push("$table ${params.len()}")
             },
             .Commit { .. } => out.push("commit"),
@@ -51,14 +51,14 @@ test "an entry is stored with its files, or not at all" {
     provide { sql.Recorder(.Postgres), StubPg } {
         for (known, created, files, is_new, expected) in [
             (rows(.None), rows(.Some(sql.int(9))), entry_with(["https://example.org/a.mp3", " ", " b "]), true, "known 2, entries 14, enclosures 6, enclosures 6, commit"),
-            (rows(.Some(sql.bool(true))), rows(.None), entry_with(["a"]), false, "known 2, commit"),
+            (rows(.Some(sql.int(9))), rows(.None), entry_with(["a"]), false, "known 2, commit"),
             (rows(.None), rows(.None), entry_with(["a"]), false, "known 2, entries 14, commit"),
         ] {
             sql.RecorderCtrl.reset()
             sql.RecorderCtrl.push_begin(1)
             for answer in [known.clone(), created.clone(), rows(.None), rows(.None)] { sql.RecorderCtrl.push_rows(answer) }
             sql.RecorderCtrl.push_commit_ok()
-            assert add_entry(3, 4, files)? == is_new
+            assert store_entry(3, 4, files, false)? == is_new
             assert std.text.join(done(), ", ") == expected
         }
     }
@@ -66,16 +66,32 @@ test "an entry is stored with its files, or not at all" {
 
 test "a failure leaves nothing of an entry behind" {
     provide { sql.Recorder(.Postgres), StubPg } {
-        for (answers, expected) in [(0u64, "store: unable to check if entry exists: "), (1, "store: unable to create entry \"https://example.org/1\" (feed #4): "), (2, "store: unable to create enclosure: ")] {
+        for (answers, expected) in [(0u64, "store: unable to fetch entry ID: "), (1, "store: unable to create entry \"https://example.org/1\" (feed #4): "), (2, "store: unable to create enclosure: ")] {
             sql.RecorderCtrl.reset()
             sql.RecorderCtrl.push_begin(1)
             for answer in [rows(.None), rows(.Some(sql.int(9)))][0..answers] { sql.RecorderCtrl.push_rows(answer) }
             sql.RecorderCtrl.push_rows_err(.Connection)
             sql.RecorderCtrl.push_rollback_ok()
-            let found = match try add_entry(3, 4, entry_with(["a"])) { .Ok(_) => "stored", .Err(failure) => failure.message }
+            let found = match try store_entry(3, 4, entry_with(["a"]), false) { .Ok(_) => "stored", .Err(failure) => failure.message }
             assert found.starts_with(expected)
             let calls = done()
             assert calls[calls.len() - 1] == "rollback"
+        }
+    }
+}
+
+test "an entry that is known gets what the feed says now, and loses the files that it has no more" {
+    provide { sql.Recorder(.Postgres), StubPg } {
+        for (files, expected) in [([" https://example.org/a.mp3 "], "known 2, changed 13, enclosures 6, old files 3, commit"), ([" "], "known 2, changed 13, old files 3, commit")] {
+            sql.RecorderCtrl.reset()
+            sql.RecorderCtrl.push_begin(1)
+            sql.RecorderCtrl.push_rows(rows(.Some(sql.int(9))))
+            sql.RecorderCtrl.push_exec(0)
+            if files != [" "] { sql.RecorderCtrl.push_rows(rows(.None)) }
+            sql.RecorderCtrl.push_exec(1)
+            sql.RecorderCtrl.push_commit_ok()
+            assert !store_entry(3, 4, entry_with(files), true)?
+            assert std.text.join(done(), ", ") == expected
         }
     }
 }

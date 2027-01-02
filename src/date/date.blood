@@ -118,6 +118,19 @@ priv fn with_long_offset(value: str) -> str {
 /// Reads a day such as "2025-01-31", and returns its start in UTC.
 pub fn day(text: str) -> Option<Moment> { parse_layout("2006-01-02", text)?.moment(text) }
 
+/// Reads the date of a header such as Expires, in the only form that Miniflux knows there. Names of time zones other than
+/// "GMT" count like it.
+pub fn in_header(text: str) -> Option<Moment> {
+    let fields = parse_layout("Mon, 02 Jan 2006 15:04:05 MST", text)?
+    fields.zone = ""
+    fields.moment(text)
+}
+
+/// Returns how many nanoseconds the time comes after the other one, or the most that fit if they are far apart.
+pub fn Moment.since(m: Moment, other: Moment) -> i64 {
+    std.i64.saturating_add(std.i64.saturating_mul(m.seconds - other.seconds, 1_000_000_000), m.nanos.to_i64() - other.nanos.to_i64())
+}
+
 pub fn Moment.is_before(m: Moment, other: Moment) -> bool { m.seconds < other.seconds || (m.seconds == other.seconds && m.nanos < other.nanos) }
 
 /// Returns the time that is this many nanoseconds later.
@@ -134,7 +147,9 @@ priv const CYCLE_DAYS: i64 = 146_097
 pub fn Moment.text(m: Moment) -> str { m.text_at(0) }
 
 /// The same with a time that is this many seconds ahead of UTC.
-priv fn Moment.text_at(m: Moment, offset: i64) -> str {
+priv fn Moment.text_at(m: Moment, offset: i64) -> str { m.text_with(offset, if m.nanos > 0 { ".${without_zeros(padded(m.nanos.to_i64(), 9))}" } else { "" }) }
+
+priv fn Moment.text_with(m: Moment, offset: i64, fraction: str) -> str {
     let days = (m.seconds + offset).div_floor(86400)
     let second = (m.seconds + offset).rem_floor(86400)
     let cycle = days.div_floor(CYCLE_DAYS)
@@ -143,7 +158,7 @@ priv fn Moment.text_at(m: Moment, offset: i64) -> str {
     let out = if year < 0 { "-" } else { "" }
     out.push("${padded(year.abs(), 4)}-${padded(date.month.to_i64(), 2)}-${padded(date.day.to_i64(), 2)}T")
     out.push("${padded(second / 3600, 2)}:${padded(second / 60 % 60, 2)}:${padded(second % 60, 2)}")
-    if m.nanos > 0 { out.push(".${without_zeros(padded(m.nanos.to_i64(), 9))}") }
+    out.push(fraction)
     // Go leaves out the seconds that the time zones of old times have.
     let minutes = offset / 60
     out.push(if minutes == 0 { "Z" } else { "${if offset < 0 { "-" } else { "+" }}${padded(minutes.abs() / 60, 2)}:${padded(minutes.abs() % 60, 2)}" })
@@ -156,6 +171,12 @@ pub fn Moment.of(t: std.time.Timestamp) -> Moment { Moment { seconds: t.ns.div_f
 /// cannot tell the time zone.
 pub fn local_second(t: std.time.Timestamp) -> str needs { std.sys.Clock } {
     Moment { seconds: Moment.of(t).seconds }.text_at(std.sys.Clock.zone_offset(t) ?? 0)
+}
+
+/// The same with the milliseconds, as a line of the log has a time.
+pub fn local_millisecond(m: Moment) -> str needs { std.sys.Clock } {
+    let at = std.time.Timestamp { ns: m.seconds.wrapping_mul(1_000_000_000) }
+    m.text_with(std.sys.Clock.zone_offset(at) ?? 0, ".${padded(m.nanos.to_i64() / 1_000_000, 3)}")
 }
 
 /// Reads the file of a time zone, or returns none if the system does not know it.

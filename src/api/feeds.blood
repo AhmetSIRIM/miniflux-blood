@@ -86,7 +86,7 @@ priv fn changeable_in_feed() -> Vec<miniflux_blood.json_input.Field> {
 @derive(Copy, std.Json)
 priv struct CreatedFeed { priv feed_id: i64 }
 
-priv fn new_feed(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user: miniflux_blood.storage.User, free: std.sync.Semaphore, turns: miniflux_blood.handler.Turns, mut keeps_open: bool) -> miniflux_blood.server.Reply
+priv fn new_feed(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user: miniflux_blood.storage.User, free: std.sync.Semaphore, work: miniflux_blood.handler.FeedWork, mut keeps_open: bool) -> miniflux_blood.server.Reply
     needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs }
 {
     let wanted = match fields_of(request, body, site, "FeedCreationRequest", settings_of_feed(false), mut keeps_open) { .Ok(fields) => fields, .Err(reply) => return reply }
@@ -102,13 +102,13 @@ priv fn new_feed(request: miniflux_blood.server.Request, body: [u8], site: minif
     }
     let feed_url = wanted.text("feed_url") ?? ""
     if mistake_before_settings(user.id, feed_url, category_id, free) is .Some(mistake) { return miniflux_blood.server.bad_request(request, mistake) }
-    let mistake = turns.with_turn(user.id) { miniflux_blood.validator.mistake_in_new_feed(wanted) }
+    let mistake = work.turns.with_turn(user.id) { miniflux_blood.validator.mistake_in_new_feed(wanted) }
     match mistake {
         .Some(.Some(mistake)) => return miniflux_blood.server.bad_request(request, mistake),
         .Some(.None) => (),
         .None => return miniflux_blood.server.overloaded(request),
     }
-    match try miniflux_blood.handler.create_feed(user, feed_url, settings_in(wanted, category_id), site.config.fetching, site.config.videos, free, turns) {
+    match try miniflux_blood.handler.create_feed(user, feed_url, settings_in(wanted, category_id), site.config.fetching, site.config.videos, free, work.turns) {
         .Ok(feed_id) => miniflux_blood.server.json(request, 201, miniflux_blood.json_output.encode(CreatedFeed { feed_id })),
         .Err(.Refused { reason }) => miniflux_blood.server.outside_error(request, reason),
         .Err(.Broken { reason }) => miniflux_blood.server.server_error(request, reason),
@@ -223,6 +223,22 @@ priv fn miniflux_blood.storage.Feed.change(mut feed: miniflux_blood.storage.Feed
     feed.category.id = changes.whole("category_id") ?? feed.category.id
     feed.values.parsing_error_count = 0
     feed.values.parsing_error_message = ""
+}
+
+/// Refreshes a feed while the client waits. Another refresh of the same feed has to end first.
+priv fn refreshed_feed(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, user: miniflux_blood.storage.User, free: std.sync.Semaphore, work: miniflux_blood.handler.FeedWork) -> miniflux_blood.server.Reply
+    needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs }
+{
+    let id = id_in(request)
+    let missing = free.with_permit(1) { missing_feed(request, user.id) }
+    if missing is .Some(reply) { return reply }
+    let outcome = work.feeds.with_turn(id) { try miniflux_blood.handler.refresh_feed(user, id, has_flag(request, "force"), site.config, free, work.turns) }
+    match outcome {
+        .Some(.Ok(_)) => miniflux_blood.server.empty(204),
+        .Some(.Err(.Refused { reason })) => miniflux_blood.server.outside_error(request, reason),
+        .Some(.Err(.Broken { reason })) => miniflux_blood.server.server_error(request, reason),
+        .Some(.Err(.Busy)) | .None => miniflux_blood.server.overloaded(request),
+    }
 }
 
 /// Answers if the user has no feed with the number in the path.

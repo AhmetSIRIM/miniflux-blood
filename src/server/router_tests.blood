@@ -24,9 +24,9 @@ priv fn site(variables: Vec<(str, str)>) -> Site {
 
 /// Answers a request without a body, at once.
 priv fn answer(move asked: Request, site: Site, came_at: u64, free: std.sync.Semaphore) -> Reply needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
-    let turns = miniflux_blood.handler.Turns.new(1, 1, 0)
-    defer turns.release()
-    match enter_page(move asked, [], site, came_at, free) { .Answered(reply) => reply, .In(visit) => answer_visit(move visit, [], site, free, turns) }
+    let work = miniflux_blood.handler.FeedWork.new(1, 1, 0)
+    defer work.release()
+    match enter_page(move asked, [], site, came_at, free) { .Answered(reply) => reply, .In(visit) => answer_visit(move visit, [], site, free, work) }
 }
 
 /// Returns the status, and the address of a redirect.

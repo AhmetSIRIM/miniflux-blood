@@ -1,0 +1,21 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.handler
+
+priv const SECOND_NS: i64 = 1_000_000_000
+priv const MINUTE_NS: i64 = 60_000_000_000
+priv const WEEK_NS: i64 = 604_800_000_000_000
+
+/// How many nanoseconds to wait for the next refresh of a feed that would have this many entries in a week. The feed or its
+/// server can ask for a longer wait, up to the limit of the settings.
+priv fn interval(polling: miniflux_blood.config.PollingSettings, weekly_entries: i64, delay: i64) -> i64 {
+    let longest = minutes(if polling.follows_entries { polling.max_entry_interval } else { polling.max_interval })
+    let usual = if !polling.follows_entries { minutes(polling.min_interval) } else if weekly_entries <= 0 { longest } else {
+        std.num.max(std.num.min(WEEK_NS / std.i64.saturating_mul(weekly_entries, polling.factor), longest), minutes(polling.min_entry_interval))
+    }
+    std.num.min(std.num.max(usual, delay), longest)
+}
+
+priv fn minutes(count: i64) -> i64 { std.i64.saturating_mul(count, MINUTE_NS) }

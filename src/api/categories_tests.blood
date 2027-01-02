@@ -73,7 +73,7 @@ test "only a clear yes asks for the counts" {
     ] {
         let asked = request("GET", "/v1/categories", [])
         asked.query = query.clone()
-        assert wants_counts(asked) == expected
+        assert has_flag(asked, "counts") == expected
     }
 }
 

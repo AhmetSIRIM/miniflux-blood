@@ -33,6 +33,21 @@ pub struct Config {
     pub runs_migrations: bool = false,
     pub timeout_seconds: u64 = 300,
     pub videos: VideoSettings = VideoSettings {},
+    pub polling: PollingSettings = PollingSettings {},
+}
+
+/// When and how the feeds are refreshed. The intervals are in minutes.
+@derive(Copy)
+pub struct PollingSettings {
+    /// Whether a feed with more entries is refreshed more often. Otherwise all have the same interval.
+    pub follows_entries: bool = false,
+    pub min_interval: i64 = 60,
+    pub max_interval: i64 = 1440,
+    /// The same for intervals that follow the entries.
+    pub min_entry_interval: i64 = 5,
+    pub max_entry_interval: i64 = 1440,
+    /// How many refreshes there are for each entry.
+    pub factor: i64 = 1,
 }
 
 /// The settings for videos in the content of entries.
@@ -140,6 +155,14 @@ priv fn read(mut config: Config, mut rest: Rest, name: str, value: str) needs { 
         "MAINTENANCE_MODE" => config.is_in_maintenance = is_on(name, value, config.is_in_maintenance)?,
         "OAUTH2_PROVIDER" => rest.oauth2_provider = choice(name, value, ["oidc", "google"])?,
         "OAUTH2_OIDC_DISCOVERY_ENDPOINT" => rest.oidc_endpoint = text(value, rest.oidc_endpoint),
+        // The answers of this program do not depend on these yet.
+        "BATCH_SIZE" | "POLLING_FREQUENCY" => { let _ = at_least_one(name, value)? },
+        "POLLING_SCHEDULER" => config.polling.follows_entries = choice(name, value, ["round_robin", "entry_frequency"])? == "entry_frequency",
+        "SCHEDULER_ENTRY_FREQUENCY_FACTOR" => config.polling.factor = at_least(name, value, 1)?,
+        "SCHEDULER_ENTRY_FREQUENCY_MAX_INTERVAL" => config.polling.max_entry_interval = at_least(name, value, 1)?,
+        "SCHEDULER_ENTRY_FREQUENCY_MIN_INTERVAL" => config.polling.min_entry_interval = at_least(name, value, 1)?,
+        "SCHEDULER_ROUND_ROBIN_MAX_INTERVAL" => config.polling.max_interval = at_least(name, value, 1)?,
+        "SCHEDULER_ROUND_ROBIN_MIN_INTERVAL" => config.polling.min_interval = at_least(name, value, 1)?,
         "PORT" => {
             let port = number(name, value)?
             if port < 1 || port > 65535 { fail invalid(name, "value must be between 1 and 65535") }
@@ -223,10 +246,12 @@ priv fn number(name: str, value: str) -> i64 fails { Failure } {
     std.num.parse_i64(value) catch { _ => fail invalid(name, "value must be an integer") }
 }
 
-priv fn at_least_one(name: str, value: str) -> u64 fails { Failure } {
+priv fn at_least_one(name: str, value: str) -> u64 fails { Failure } { at_least(name, value, 1)?.to_u64() }
+
+priv fn at_least(name: str, value: str, least: i64) -> i64 fails { Failure } {
     let number = number(name, value)?
-    if number < 1 { fail invalid(name, "value must be greater or equal than 1") }
-    number.to_u64()
+    if number < least { fail invalid(name, "value must be greater or equal than $least") }
+    number
 }
 
 priv fn choice(name: str, value: str, choices: Vec<str>) -> str fails { Failure } {

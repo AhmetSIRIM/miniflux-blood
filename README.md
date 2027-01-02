@@ -64,6 +64,10 @@ speed is not measured.
 | `HTTP_SERVER_MAX_BODY_SIZE` | The largest body of a request in MiB. A longer one is refused. The pages so far take at most 1 MiB, also if this is larger. | 15 |
 | `HTTP_CLIENT_TIMEOUT` | How many seconds another server has to send a feed. | 20 |
 | `HTTP_CLIENT_MAX_BODY_SIZE` | The largest feed in MiB. | 15 |
+| `POLLING_SCHEDULER` | When a feed is due again after a refresh: `round_robin` has the same interval for all, and `entry_frequency` a shorter one for feeds with more entries. | `round_robin` |
+| `SCHEDULER_ROUND_ROBIN_MIN_INTERVAL`, `SCHEDULER_ROUND_ROBIN_MAX_INTERVAL` | The interval in minutes, and the longest one that a feed or its server can ask for. | 60, 1440 |
+| `SCHEDULER_ENTRY_FREQUENCY_MIN_INTERVAL`, `SCHEDULER_ENTRY_FREQUENCY_MAX_INTERVAL` | The shortest and the longest interval in minutes for `entry_frequency`. | 5, 1440 |
+| `SCHEDULER_ENTRY_FREQUENCY_FACTOR` | How often a feed is due for each of its entries in a week. | 1 |
 | `HTTP_CLIENT_USER_AGENT` | How the program names itself to other servers. | its own name |
 | `FETCHER_ALLOW_PRIVATE_NETWORKS` | `1` allows feeds on servers in private networks. Every user can add one then. | `0` |
 | `DISABLE_API` | `1` turns the API off. | `0` |

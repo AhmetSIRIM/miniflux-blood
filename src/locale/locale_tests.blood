@@ -1,0 +1,25 @@
+namespace miniflux_blood.locale
+
+test "a message has its value in the language of the user" {
+    assert message("en_US", "error.http_unexpected_status_code", "418") == "The website is not available at the moment due to an unexpected HTTP status code: 418. The problem is not on Miniflux side. Please, try again later."
+    assert message("fr_FR", "error.database_error", "50% \"x\"") == "Erreur de la base de données : 50% \"x\"."
+    assert message("en_US", "error.tls_error", "a \"b\"") == "TLS error: \"a \\\"b\\\"\". You could disable TLS verification in the feed settings if you would like."
+    assert message("en_US", "error.duplicated_feed", "left out") == "This feed already exists."
+}
+
+test "what is not known has the name of the message" {
+    assert message("xx_XX", "error.database_error", "x") == "error.database_error" && message("en_US", "error.other", "x") == "error.other"
+}
+
+test "every message is there in every language, and has one place for a value at most" {
+    let names: Vec<str> = [name.clone() for (language, name, _) in MESSAGES if language == "en_US"]
+    let languages: Vec<str> = []
+    for (language, _, _) in MESSAGES { if !languages.contains(language) { languages.push(language.clone()) } }
+    assert MESSAGES.len == names.len() * languages.len()
+    for language in languages {
+        for name in names {
+            let text = message(language, name, "<value>")
+            assert text != name && !text.contains("%") && text.contains("<value>") == message("en_US", name, "<value>").contains("<value>")
+        }
+    }
+}
