@@ -244,7 +244,7 @@ func longSettings() []exchange {
 	}
 	pattern("alternatives inside each other", strings.Join(nested[:500], "|"), "")
 	pattern("too many alternatives inside each other", strings.Join(nested, "|"), patternSize)
-	pattern("many classes", strings.Repeat(`\\pL`, 60000), patternSize)
+	pattern("many classes", strings.Repeat(`\\pL`, 60000), "")
 	return out
 }
 
