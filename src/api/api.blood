@@ -13,14 +13,14 @@ priv const VERSION: str = "2.3.7"
 priv enum Page {
     AllUsers, NewUser, OneUser, ChangedUser, RemovedUser, AllMarkedAsRead, CurrentUser, IntegrationsStatus, Version, ApiKeys, NewApiKey, RemovedApiKey,
     AllCategories, NewCategory, ChangedCategory, RemovedCategory, CategoryMarkedAsRead,
-    AllFeeds, FeedCounters, FeedsOfCategory, OneFeed, RemovedFeed, FeedMarkedAsRead, IconOfFeed, Icon,
+    AllFeeds, FeedCounters, FeedsOfCategory, OneFeed, ChangedFeed, RemovedFeed, FeedMarkedAsRead, IconOfFeed, Icon,
     /// One that Miniflux has. Without it here, another pattern would fit its path.
     Missing,
 }
 
 /// The pages with their methods. "{id}" stands for any text but none, so a path with a word in its place comes before it.
 /// A page for GET also answers HEAD.
-priv const PAGES: [(str, str, Page); 26] = [
+priv const PAGES: [(str, str, Page); 27] = [
     ("GET", "/v1/users", .AllUsers),
     ("POST", "/v1/users", .NewUser),
     ("GET", "/v1/users/{id}", .OneUser),
@@ -43,6 +43,7 @@ priv const PAGES: [(str, str, Page); 26] = [
     ("GET", "/v1/feeds/counters", .FeedCounters),
     ("GET", "/v1/feeds/{id}", .OneFeed),
     ("PUT", "/v1/feeds/refresh", .Missing),
+    ("PUT", "/v1/feeds/{id}", .ChangedFeed),
     ("DELETE", "/v1/feeds/{id}", .RemovedFeed),
     ("PUT", "/v1/feeds/{id}/mark-all-as-read", .FeedMarkedAsRead),
     ("GET", "/v1/feeds/{id}/icon", .IconOfFeed),
@@ -78,7 +79,7 @@ pub fn early_answer(request: miniflux_blood.server.Request, site: miniflux_blood
 
 /// Whether the page reads the body of the request.
 pub fn reads_body(request: miniflux_blood.server.Request) -> bool {
-    page_of(request.method, miniflux_blood.server.route_of(request.escaped_path)) is .Some(.NewUser | .ChangedUser | .NewApiKey | .NewCategory | .ChangedCategory)
+    page_of(request.method, miniflux_blood.server.route_of(request.escaped_path)) is .Some(.NewUser | .ChangedUser | .NewApiKey | .NewCategory | .ChangedCategory | .ChangedFeed)
 }
 
 priv fn page_of(asked: str, path: str) -> Option<Page> {
@@ -165,6 +166,7 @@ priv fn page_for(request: miniflux_blood.server.Request, body: [u8], site: minif
         .AllFeeds => all_feeds(request, user.id, free),
         .FeedCounters => feed_counters(request, user.id, free),
         .FeedsOfCategory => feeds_of_category(request, user.id, free),
+        .ChangedFeed => changed_feed(request, body, site, user.id, free, mut keeps_open),
         .OneFeed => one_feed(request, user.id, free),
         .RemovedFeed => free.with_permit(1) { removed_feed(request, user.id) },
         .FeedMarkedAsRead => free.with_permit(1) { feed_marked_as_read(request, user.id) },

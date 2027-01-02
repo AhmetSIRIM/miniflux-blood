@@ -207,7 +207,7 @@ test "nobody waits for a connection while a password is hashed" {
 test "another method for a page is answered with those that it has" {
     for (path, allowed) in [("/v1/users", "GET, HEAD, POST"), ("/v1/users/1", "DELETE, GET, HEAD, PUT"), ("/v1/users/1/mark-all-as-read", "PUT"), ("/v1/api-keys/1", "DELETE"),
         ("/v1/categories", "GET, HEAD, POST"), ("/v1/categories/1", "DELETE, PUT"), ("/v1/categories/1/mark-all-as-read", "PUT"),
-        ("/v1/categories/1/feeds", "GET, HEAD"), ("/v1/feeds", "GET, HEAD"), ("/v1/feeds/1", "DELETE, GET, HEAD"), ("/v1/feeds/counters", "DELETE, GET, HEAD"), ("/v1/feeds/1/mark-all-as-read", "PUT"),
+        ("/v1/categories/1/feeds", "GET, HEAD"), ("/v1/feeds", "GET, HEAD"), ("/v1/feeds/1", "DELETE, GET, HEAD, PUT"), ("/v1/feeds/counters", "DELETE, GET, HEAD, PUT"), ("/v1/feeds/1/mark-all-as-read", "PUT"),
         ("/v1/feeds/1/icon", "GET, HEAD"), ("/v1/icons/1", "GET, HEAD")] {
         provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
             let reply = outcome_of("PATCH", path, "", true, [])
@@ -220,7 +220,7 @@ test "another method for a page is answered with those that it has" {
 test "only pages that read a body refuse one that is too long" {
     for (method, path, refuses) in [("POST", "/v1/users", true), ("PUT", "/v1/users/1", true), ("POST", "/v1/api-keys", true), ("GET", "/v1/users", false), ("PUT", "/v1/users/1/mark-all-as-read", false),
         ("POST", "/v1/categories", true), ("PUT", "/v1/categories/1", true), ("GET", "/v1/categories", false), ("DELETE", "/v1/categories/1", false), ("PUT", "/v1/categories/1/mark-all-as-read", false),
-        ("GET", "/v1/feeds/1", false), ("DELETE", "/v1/feeds/1", false), ("PUT", "/v1/feeds/1/mark-all-as-read", false), ("PUT", "/v1/feeds/refresh", false)] {
+        ("PUT", "/v1/feeds/1", true), ("PUT", "/v1/feeds/counters", true), ("GET", "/v1/feeds/1", false), ("DELETE", "/v1/feeds/1", false), ("PUT", "/v1/feeds/1/mark-all-as-read", false), ("PUT", "/v1/feeds/refresh", false)] {
         provide { std.Log.Null } {
             let asked = request(method, path, [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
             asked.body_length = 1_048_577

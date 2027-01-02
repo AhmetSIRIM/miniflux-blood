@@ -1,0 +1,327 @@
+// SPDX-FileCopyrightText: Copyright (c) 2011 Andy Balholm
+// SPDX-License-Identifier: BSD-2-Clause
+// Changed: translated from Go to Blood.
+
+/// Says which CSS selectors the package cascadia of Miniflux accepts, and what it says about the others.
+namespace miniflux_blood.selector
+
+/// How many selectors can be inside of each other.
+priv const MAX_DEPTH: u64 = 1000
+
+priv struct Mistake { message: str }
+
+/// The places in a selector. Like in cascadia, a byte outside of ASCII counts as a letter, whatever it is.
+priv struct Reader { text: Vec<u8>, at: u64 = 0, depth: u64 = 0 }
+
+/// Returns the mistake in a selector, or in several with commas between them. Returns none if there is no mistake.
+pub fn mistake_in(text: [u8]) -> Option<str> {
+    let reader = Reader { text: text.to_vec() }
+    try {
+        reader.read_group()?
+        if reader.at < text.len { fail Mistake { message: "parsing ${quoted(text)}: ${text.len - reader.at} bytes left over" } }
+        .None
+    } catch { Mistake { message } => .Some(message) }
+}
+
+/// Returns the mistake in a regular expression, which need not be UTF-8. Go says what kind of mistake it is, and sometimes
+/// shows only the part with it.
+pub fn mistake_in_pattern(pattern: [u8]) -> Option<str> {
+    let text = miniflux_blood.text.from_bytes(pattern)
+    if std.bytes.is_valid_utf8(pattern) && miniflux_blood.pattern.is_valid(text) { .None } else { .Some("error parsing regexp: invalid pattern: `$text`") }
+}
+
+/// Returns bytes in quotes as Go has them in a message.
+priv fn quoted(text: [u8]) -> str {
+    let out = "\""
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < text.len {
+        at += std.bytes.utf8_step(text, at) catch {
+            std.Malformed { .. } => {
+                out.push(inside_of_quotes(text[from..at]))
+                out.push("\\x${std.enc.hex_str(text[at..at + 1])}")
+                from = at + 1
+                1
+            },
+        }
+    }
+    out.push(inside_of_quotes(text[from..at]))
+    out.push("\"")
+    out
+}
+
+priv fn inside_of_quotes(text: [u8]) -> str {
+    let quoted = miniflux_blood.log.quoted(miniflux_blood.text.from_bytes(text))
+    quoted[1..quoted.len() - 1].clone()
+}
+
+priv fn Reader.here(r: Reader) -> Option<u8> { if r.at < r.text.len() { .Some(r.text[r.at]) } else { .None } }
+
+/// Goes past the byte if it is the next one.
+priv fn Reader.takes(mut r: Reader, byte: u8) -> bool {
+    let is_here = r.here() == .Some(byte)
+    if is_here { r.at += 1 }
+    is_here
+}
+
+/// Goes past blanks and comments, and returns whether there were some.
+priv fn Reader.skip_blanks(mut r: Reader) -> bool {
+    let start = r.at
+    while r.here() is .Some(byte) {
+        if is_blank(byte) { r.at += 1; continue }
+        if byte != '/' || r.at + 1 >= r.text.len() || r.text[r.at + 1] != '*' { break }
+        let end = std.bytes.find(r.text, r.at + 2, r.text.len(), "*/")
+        if end == r.text.len() { break }
+        r.at = end + 2
+    }
+    r.at > start
+}
+
+priv fn is_blank(byte: u8) -> bool { byte == ' ' || byte == '\t' || is_end_of_line(byte) }
+
+priv fn is_end_of_line(byte: u8) -> bool { byte == '\r' || byte == '\n' || byte == '\u{c}' }
+
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn is_hex_digit(byte: u8) -> bool { is_digit(byte) || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F') }
+
+priv fn starts_name(byte: u8) -> bool { (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || byte == '_' || byte > 127 }
+
+priv fn is_in_name(byte: u8) -> bool { starts_name(byte) || byte == '-' || is_digit(byte) }
+
+/// Reads what a backslash stands for.
+priv fn Reader.read_escape(mut r: Reader) -> Vec<u8> fails { Mistake } {
+    let start = r.at + 1
+    if start >= r.text.len() { fail Mistake { message: "invalid escape sequence" } }
+    let first = r.text[start]
+    if is_end_of_line(first) { fail Mistake { message: "escaped line ending outside string" } }
+    r.at = start + 1
+    if !is_hex_digit(first) { return [first] }
+    while r.at < start + 6 && r.here() is .Some(byte) && is_hex_digit(byte) { r.at += 1 }
+    let code = std.num.parse_u64_radix(miniflux_blood.text.from_bytes(r.text[start..r.at]), 16) ?? 0
+    // One blank after the digits belongs to them.
+    if r.takes('\r') { let _ = r.takes('\n') } else if r.here() is .Some(byte) && is_blank(byte) { r.at += 1 }
+    std.bytes.of_str(char_of(code.to_u32()))
+}
+
+priv fn char_of(code: u32) -> str {
+    let out = ""
+    out.push_char(std.text.Char.check(code) ?? '\u{fffd}')
+    out
+}
+
+priv fn Reader.read_identifier(mut r: Reader) -> Vec<u8> fails { Mistake } {
+    let name: Vec<u8> = []
+    while r.takes('-') { name.push('-') }
+    // Go takes a single byte in a message for the number of a character.
+    let .Some(first) = r.here() else { fail Mistake { message: "expected identifier, found EOF instead" } }
+    if !starts_name(first) && first != '\\' { fail Mistake { message: "expected identifier, found ${char_of(first.to_u32())} instead" } }
+    name.append_move(r.read_name()?)
+    name
+}
+
+priv fn Reader.read_name(mut r: Reader) -> Vec<u8> fails { Mistake } {
+    let name: Vec<u8> = []
+    while r.here() is .Some(byte) {
+        if is_in_name(byte) { name.push(byte); r.at += 1 } else if byte == '\\' { name.append_move(r.read_escape()?) } else { break }
+    }
+    if name.len() == 0 { fail Mistake { message: "expected name, found EOF instead" } }
+    name
+}
+
+/// Goes past a text in quotes.
+priv fn Reader.skip_string(mut r: Reader) fails { Mistake } {
+    if r.at + 2 > r.text.len() { fail Mistake { message: "expected string, found EOF instead" } }
+    let quote = r.text[r.at]
+    r.at += 1
+    while r.here() is .Some(byte) {
+        if byte == quote { r.at += 1; return }
+        if is_end_of_line(byte) { fail Mistake { message: "unexpected end of line in string" } }
+        if byte != '\\' { r.at += 1; continue }
+        // A backslash at the end of a line joins it with the next one.
+        if r.at + 1 < r.text.len() && is_end_of_line(r.text[r.at + 1]) {
+            r.at += 1
+            if r.takes('\r') { let _ = r.takes('\n') } else { r.at += 1 }
+        } else { let _ = r.read_escape()? }
+    }
+    fail Mistake { message: "EOF in string" }
+}
+
+/// Goes past a regular expression, which ends before the first bracket that it does not open.
+priv fn Reader.skip_pattern(mut r: Reader) fails { Mistake } {
+    if r.at + 2 > r.text.len() { fail Mistake { message: "expected regular expression, found EOF instead" } }
+    let start = r.at
+    let open: u64 = 0
+    loop {
+        let .Some(byte) = r.here() else { fail Mistake { message: "EOF in regular expression" } }
+        if byte == '(' || byte == '[' { open += 1 }
+        if byte == ')' || byte == ']' {
+            if open == 0 { break }
+            open -= 1
+        }
+        r.at += 1
+    }
+    if mistake_in_pattern(r.text[start..r.at]) is .Some(mistake) { fail Mistake { message: mistake } }
+}
+
+/// Goes past a text in quotes or a name.
+priv fn Reader.skip_value(mut r: Reader) fails { Mistake } {
+    if r.here() == .Some('"') || r.here() == .Some('\'') { r.skip_string()? } else { let _ = r.read_identifier()? }
+}
+
+priv fn Reader.skip_attribute(mut r: Reader) fails { Mistake } {
+    let cut_off = "unexpected EOF in attribute selector"
+    r.at += 1
+    let _ = r.skip_blanks()
+    let _ = r.read_identifier()?
+    let _ = r.skip_blanks()
+    if r.takes(']') { return }
+    if r.at + 2 >= r.text.len() { fail Mistake { message: cut_off } }
+    let operator = r.text[r.at..r.at + 2].to_vec()
+    if operator[0] == '=' { operator.truncate(1) } else if operator[1] != '=' { fail Mistake { message: "expected equality operator, found \"${miniflux_blood.text.from_bytes(operator)}\" instead" } }
+    r.at += operator.len()
+    let _ = r.skip_blanks()
+    if r.at >= r.text.len() { fail Mistake { message: cut_off } }
+    if operator[0] == '#' { r.skip_pattern()? } else { r.skip_value()? }
+    let _ = r.skip_blanks()
+    // This letter says that upper and lower case are the same.
+    if !r.takes('i') { let _ = r.takes('I') }
+    let _ = r.skip_blanks()
+    let .Some(end) = r.here() else { fail Mistake { message: cut_off } }
+    if end != ']' { fail Mistake { message: "expected ']', found '${char_of(end.to_u32())}' instead" } }
+    r.at += 1
+    if operator.len() == 2 && !"!~|^$$*#".contains(char_of(operator[0].to_u32())) { fail Mistake { message: "attribute operator ${quoted(operator)} is not supported" } }
+}
+
+priv fn Reader.open(mut r: Reader) fails { Mistake } {
+    if !r.takes('(') { fail Mistake { message: "expected '(' but didn't find it" } }
+    let _ = r.skip_blanks()
+}
+
+priv fn Reader.close(mut r: Reader) fails { Mistake } {
+    let _ = r.skip_blanks()
+    if !r.takes(')') { fail Mistake { message: "expected ')' but didn't find it" } }
+}
+
+/// Goes past a word with a colon or two before it.
+priv fn Reader.skip_pseudo_class(mut r: Reader) fails { Mistake } {
+    r.at += 1
+    if r.at >= r.text.len() { fail Mistake { message: "got empty pseudoclass (or pseudoelement)" } }
+    let has_two_colons = r.takes(':')
+    let name = miniflux_blood.text.from_bytes(r.read_identifier()?).ascii_lower_str()
+    if ELEMENTS.to_vec().contains(name) { fail Mistake { message: "pseudo-element $name found, but pseudo-elements support is disabled" } }
+    if has_two_colons { fail Mistake { message: "unknown pseudoelement :$name" } }
+    match name {
+        "not" | "has" | "haschild" => {
+            r.open()?
+            r.read_group()?
+            r.close()?
+        },
+        "contains" | "containsown" | "lang" => {
+            r.open()?
+            if r.at == r.text.len() { fail Mistake { message: "unmatched '('" } }
+            if name == "lang" { let _ = r.read_identifier()? } else { r.skip_value()? }
+            let _ = r.skip_blanks()
+            if r.at == r.text.len() { fail Mistake { message: "unexpected EOF in pseudo selector" } }
+            r.close()?
+        },
+        "matches" | "matchesown" => {
+            r.open()?
+            r.skip_pattern()?
+            r.close()?
+        },
+        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+            r.open()?
+            r.skip_steps()?
+            r.close()?
+        },
+        _ => if !PLAIN_CLASSES.to_vec().contains(name) { fail Mistake { message: "unknown pseudoclass or pseudoelement :$name" } },
+    }
+}
+
+/// The parts of an element that CSS has names for.
+priv const ELEMENTS: [str; 11] = ["after", "backdrop", "before", "cue", "first-letter", "first-line", "grammar-error", "marker", "placeholder", "selection", "spelling-error"]
+
+/// The classes that have nothing in brackets.
+priv const PLAIN_CLASSES: [str; 18] = [
+    "first-child", "last-child", "first-of-type", "last-of-type", "only-child", "only-of-type", "input", "empty", "root", "link", "enabled", "disabled",
+    "checked", "visited", "hover", "active", "focus", "target",
+]
+
+priv fn Reader.skip_number(mut r: Reader) fails { Mistake } {
+    let start = r.at
+    while r.here() is .Some(byte) && is_digit(byte) { r.at += 1 }
+    if r.at == start { fail Mistake { message: "expected integer, but didn't find it" } }
+    let digits = miniflux_blood.text.from_bytes(r.text[start..r.at])
+    if miniflux_blood.text.integer(digits) is .None { fail Mistake { message: "strconv.Atoi: parsing \"$digits\": value out of range" } }
+}
+
+/// Goes past "odd", "even", or something like "2n+1".
+priv fn Reader.skip_steps(mut r: Reader) fails { Mistake } {
+    let cut_off = "unexpected EOF while attempting to parse expression of form an+b"
+    if r.here() is .Some('o' | 'O' | 'e' | 'E') {
+        let word = miniflux_blood.text.from_bytes(r.read_name()?).ascii_lower_str()
+        if word != "odd" && word != "even" { fail Mistake { message: "expected 'odd' or 'even', but found '$word' instead" } }
+        return
+    }
+    if !r.takes('-') { let _ = r.takes('+') }
+    let .Some(first) = r.here() else { fail Mistake { message: cut_off } }
+    if is_digit(first) {
+        r.skip_number()?
+        if r.at == r.text.len() { fail Mistake { message: cut_off } }
+        if !r.takes('n') && !r.takes('N') { return }
+    } else if !r.takes('n') && !r.takes('N') { fail Mistake { message: "unexpected character while attempting to parse expression of form an+b" } }
+    let _ = r.skip_blanks()
+    if r.at == r.text.len() { fail Mistake { message: cut_off } }
+    if r.takes('+') || r.takes('-') {
+        let _ = r.skip_blanks()
+        r.skip_number()?
+    }
+}
+
+/// Goes past the conditions for one element, such as "a.name".
+priv fn Reader.skip_element(mut r: Reader) fails { Mistake } {
+    match r.here() {
+        .None => fail Mistake { message: "expected selector, found EOF instead" },
+        .Some('*') => {
+            r.at += 1
+            // Nothing else is known about name spaces, and this form only counts if more follows.
+            if r.at + 2 < r.text.len() && r.text[r.at] == '|' && r.text[r.at + 1] == '*' { r.at += 2 }
+        },
+        .Some('#' | '.' | '[' | ':') => (),
+        _ => { let _ = r.read_identifier()? },
+    }
+    while r.here() is .Some(byte) {
+        match byte {
+            '#' => { r.at += 1; let _ = r.read_name()? },
+            '.' => { r.at += 1; let _ = r.read_identifier()? },
+            '[' => r.skip_attribute()?,
+            ':' => r.skip_pseudo_class()?,
+            _ => break,
+        }
+    }
+}
+
+/// Goes past elements that are next to each other or inside of each other.
+priv fn Reader.skip_selector(mut r: Reader) fails { Mistake } {
+    let _ = r.skip_blanks()
+    r.skip_element()?
+    loop {
+        let is_apart = r.skip_blanks()
+        match r.here() {
+            .None | .Some(',' | ')') => return,
+            .Some('+' | '>' | '~') => { r.at += 1; let _ = r.skip_blanks() },
+            _ => if !is_apart { return },
+        }
+        r.skip_element()?
+    }
+}
+
+/// Goes past selectors with commas between them.
+priv fn Reader.read_group(mut r: Reader) fails { Mistake } {
+    if r.depth > MAX_DEPTH { fail Mistake { message: "selector nesting too deep (max $MAX_DEPTH)" } }
+    r.depth += 1
+    r.skip_selector()?
+    while r.takes(',') { r.skip_selector()? }
+    r.depth -= 1
+}

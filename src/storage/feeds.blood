@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Changed: translated from Go to Blood.
 
-/// Reads and removes the feeds. The queries are those of Miniflux, and each of them only finds what belongs to the user.
+/// Reads and writes the feeds. The queries are those of Miniflux, and each of them only finds what belongs to the user.
 namespace miniflux_blood.storage
 
 /// The columns of a feed in the order that the API shows them.
@@ -241,6 +241,87 @@ pub fn has_feed(user_id: i64, id: i64) -> bool needs { sql.Db, sql.pg.Pg } fails
     let found = sql.scalar_opt<bool>(query, [sql.int(user_id), sql.int(id)]) catch { e => fail Failure { message: "store: unable to check if feed exists: ${miniflux_blood.database.reason(e, query)}" } }
     found is .Some(_)
 }
+
+/// Whether another feed of the user has the address. Like Miniflux, this takes a failure for a no; the database refuses the
+/// same one.
+pub fn has_another_feed(user_id: i64, id: i64, feed_url: str) -> bool needs { sql.Db } {
+    let found = try sql.scalar_opt<bool>("SELECT true FROM feeds WHERE id <> $$1 AND user_id=$$2 AND feed_url=$$3 LIMIT 1", [sql.int(id), sql.int(user_id), sql.text(feed_url)])
+    found is .Ok(.Some(_))
+}
+
+/// Writes all that a feed has in its own table. Like Miniflux, this does not notice if the feed is gone meanwhile.
+pub fn update_feed(feed: Feed) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let values: view FeedValues = feed.values
+    let arguments = [
+        sql.text(values.feed_url), sql.text(values.site_url), sql.text(values.title), sql.int(feed.category.id),
+        sql.text(values.etag_header), sql.text(values.last_modified_header), sql.text(values.checked_at.for_database()),
+        sql.text(values.parsing_error_message), sql.int(values.parsing_error_count), sql.text(values.scraper_rules),
+        sql.text(values.rewrite_rules), sql.text(values.blocklist_rules), sql.text(values.keeplist_rules),
+        sql.text(values.block_filter_entry_rules), sql.text(values.keep_filter_entry_rules), sql.bool(values.crawler),
+        sql.text(values.user_agent), sql.text(values.cookie), sql.text(values.username), sql.text(values.password),
+        sql.bool(values.disabled), sql.text(values.next_check_at.for_database()), sql.bool(values.ignore_http_cache),
+        sql.bool(values.allow_self_signed_certificates), sql.bool(values.fetch_via_proxy), sql.bool(values.hide_globally),
+        sql.text(values.urlrewrite_rules), sql.bool(values.no_media_player), sql.text(values.apprise_service_urls),
+        sql.text(values.webhook_url), sql.bool(values.disable_http2), sql.text(values.description),
+        sql.bool(values.ntfy_enabled), sql.int(values.ntfy_priority), sql.text(values.ntfy_topic),
+        sql.bool(values.pushover_enabled), sql.int(values.pushover_priority), sql.text(values.proxy_url),
+        sql.bool(values.ignore_entry_updates), sql.text(values.language), sql.bool(values.gotify_enabled),
+        sql.text(values.gotify_token), sql.int(values.id), sql.int(values.user_id),
+    ]
+    let _ = sql.exec(UPDATE, arguments) catch {
+        e => fail Failure { message: "store: unable to update feed #${values.id} (${values.feed_url}): ${miniflux_blood.database.reason(e, UPDATE)}" },
+    }
+}
+
+priv const UPDATE: str = r"
+		UPDATE
+			feeds
+		SET
+			feed_url=$1,
+			site_url=$2,
+			title=$3,
+			category_id=$4,
+			etag_header=$5,
+			last_modified_header=$6,
+			checked_at=$7,
+			parsing_error_msg=$8,
+			parsing_error_count=$9,
+			scraper_rules=$10,
+			rewrite_rules=$11,
+			blocklist_rules=$12,
+			keeplist_rules=$13,
+			block_filter_entry_rules=$14,
+			keep_filter_entry_rules=$15,
+			crawler=$16,
+			user_agent=$17,
+			cookie=$18,
+			username=$19,
+			password=$20,
+			disabled=$21,
+			next_check_at=$22,
+			ignore_http_cache=$23,
+			allow_self_signed_certificates=$24,
+			fetch_via_proxy=$25,
+			hide_globally=$26,
+			url_rewrite_rules=$27,
+			no_media_player=$28,
+			apprise_service_urls=$29,
+			webhook_url=$30,
+			disable_http2=$31,
+			description=$32,
+			ntfy_enabled=$33,
+			ntfy_priority=$34,
+			ntfy_topic=$35,
+			pushover_enabled=$36,
+			pushover_priority=$37,
+			proxy_url=$38,
+			ignore_entry_updates=$39,
+			language=$40,
+			gotify_enabled=$41,
+			gotify_token=$42
+		WHERE
+			id=$43 AND user_id=$44
+	"
 
 /// Removes a feed. The database removes its entries.
 pub fn remove_feed(user_id: i64, id: i64) needs { sql.Db, sql.pg.Pg } fails { Failure } {

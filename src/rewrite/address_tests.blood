@@ -34,11 +34,11 @@ test "addresses that are too long stay as they are" {
 }
 
 test "which rules for addresses are valid" {
-    for rule in ["", "   ", "rewrite(\"^https://example.com/(.+)\"|\"https://rewritten.com/$1\")", "rewrite(\"^https://example.com/(.+)\"|\"x\")"] { assert is_address_rule(rule) }
+    for rule in ["", "   ", r#"rewrite("a"|"b")"#, r#"rewrite("^https:(.*)$"|"http:$1")"#, "rewrite(\"^https://example.com/(.+)\"|\"https://rewritten.com/$1\")", "rewrite(\"^https://example.com/(.+)\"|\"x\")"] { assert is_address_rule(rule) }
     for rule in [
         "not_a_function(\"find\"|\"replace\")", "^https://example.com/(.+)$", "not-a-rewrite-rule", "rewrite(\"invalid format\")",
         " rewrite(\"a\"|\"b\")", "rewrite(\"a\"|\"b\") ", "rewrite(\"^https://example.com/[invalid\"|\"https://rewritten.com/$1\")",
         "rewrite(\"\"|\"b\")", "rewrite(\"a\"|\"\")",
-        "rewrite(\"a\"x\"b\")",
+        "rewrite(\"a\"x\"b\")", "rewrite", r#"rewrite("a")"#, r#"rewrite("("|"b")"#, r#"rewrite("a","b")"#,
     ] { assert !is_address_rule(rule) }
 }

@@ -234,6 +234,15 @@ priv fn offset_in(zone: Option<time.TimeZone>, seconds: i64) -> i64 needs { std.
 /// Whether RFC 3339 has a form for the time.
 pub fn ZonedMoment.is_writable(at: ZonedMoment) -> bool { at.moment.seconds + at.offset < 253_402_300_800 }
 
+/// Writes the time as PostgreSQL reads it, which has no year 0 and knows offsets with seconds.
+pub fn ZonedMoment.for_database(at: ZonedMoment) -> str {
+    let shown = Moment { seconds: at.moment.seconds + at.offset, nanos: at.moment.nanos }.text()
+    let size = at.offset.abs()
+    let offset = "${if at.offset < 0 { "-" } else { "+" }}${padded(size / 3600, 2)}:${padded(size / 60 % 60, 2)}:${padded(size % 60, 2)}"
+    let clock = shown[0..shown.len() - 1]
+    if clock.starts_with("0000-") { "0001${clock[4..clock.len()]}$offset BC" } else { "$clock$offset" }
+}
+
 impl std.Json for ZonedMoment {
     fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.moment.text_at(x.offset), mut out, mut at) }
     fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }

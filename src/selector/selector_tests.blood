@@ -1,0 +1,33 @@
+namespace miniflux_blood.selector
+
+test "selectors that cascadia can read" {
+    for text in [
+        "p", "*", "div.a > p:first-child, #id", "a[href^='/x' i]", "a[b#=(x)]", ":nth-child(2n+1)", ":nth-last-of-type( -n + 3 )", ":has(a)", ":contains(\"x\")", "p:not(.a:not(.b))", "a /* b */ c", "a\\é", "\\31 b", "é", " p ", "a>b~c+d",
+    ] { assert mistake_in(text) is .None }
+}
+
+test "the mistake in a selector has the words of cascadia" {
+    for (text, mistake) in [
+        ("", "expected selector, found EOF instead"), ("<", "expected identifier, found < instead"), ("p,", "expected selector, found EOF instead"), ("p)", "parsing \"p)\": 1 bytes left over"),
+        (":has(> a)", "expected identifier, found > instead"), ("p::before", "pseudo-element before found, but pseudo-elements support is disabled"),
+        ("p:unknown", "unknown pseudoclass or pseudoelement :unknown"), ("p:not(a", "expected ')' but didn't find it"), (".1", "expected identifier, found 1 instead"),
+    ] { assert mistake_in(text) == .Some(mistake.clone()) }
+}
+
+priv fn inside(count: u64) -> str { "${":not(".repeat(count)}a${")".repeat(count)}" }
+
+test "selectors in selectors take little of the stack" {
+    assert mistake_in(inside(1000)) is .None
+    assert mistake_in(inside(1001)) == .Some("selector nesting too deep (max 1000)")
+    assert mistake_in(":not(".repeat(200_000)) is .Some(_)
+}
+
+test "the mistake in a regular expression shows all of it" {
+    assert mistake_in_pattern("a(b|c)*") is .None
+    assert mistake_in_pattern("(") == .Some("error parsing regexp: invalid pattern: `(`")
+    let shown: str = "error parsing regexp: invalid pattern: "
+    assert mistake_in_pattern(b"a\xff") == .Some("$shown`a\u{fffd}`")
+    assert mistake_in_pattern(b"[\xff]") == .Some("$shown`[\u{fffd}]`")
+    assert mistake_in_pattern(b"(?P<\xff>a)") == .Some("$shown`(?P<\u{fffd}>a)`")
+    assert mistake_in("p:matches((?=a))") == .Some("error parsing regexp: invalid pattern: `(?=a)`")
+}

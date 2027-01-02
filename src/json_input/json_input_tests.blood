@@ -4,6 +4,7 @@ priv fn sample(body: [u8]) -> Fields fails { Refused } {
     read(body, "Sample", [
         Field { name: "name", kind: .Text, has_null: true }, Field { name: "kind", kind: .Text }, Field { name: "count", kind: .Whole, has_null: true },
         Field { name: "speed", kind: .Fraction, has_null: true }, Field { name: "is_on", kind: .Flag, has_null: true },
+        Field { name: "id", kind: .LongWhole },
     ])?
 }
 
@@ -40,6 +41,8 @@ test "the message for a value that does not fit" {
         (r#"{"count": "1"}"#, "json: cannot unmarshal string into Go struct field Sample.count of type int"),
         (r#"{"count": 1.0}"#, "json: cannot unmarshal number 1.0 into Go struct field Sample.count of type int"),
         (r#"{"count": 9223372036854775808}"#, "json: cannot unmarshal number 9223372036854775808 into Go struct field Sample.count of type int"),
+        (r#"{"id": 1.5}"#, "json: cannot unmarshal number 1.5 into Go struct field Sample.id of type int64"),
+        (r#"{"id": true}"#, "json: cannot unmarshal bool into Go struct field Sample.id of type int64"),
         (r#"{"speed": 1e999}"#, "json: cannot unmarshal number 1e999 into Go struct field Sample.speed of type float64"),
         (r#"{"is_on": {}}"#, "json: cannot unmarshal object into Go struct field Sample.is_on of type bool"),
         (r#"{"name": true}"#, "json: cannot unmarshal bool into Go struct field Sample.name of type string"),
