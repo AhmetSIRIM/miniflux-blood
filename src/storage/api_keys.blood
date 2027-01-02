@@ -1,0 +1,37 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Reads and writes the keys for the API. The queries are those of Miniflux byte for byte.
+namespace miniflux_blood.storage
+
+@derive(sql.Row, std.Json)
+pub struct ApiKey { pub id: i64, pub user_id: i64, pub description: str, pub last_used_at: Option<str>, pub created_at: str }
+
+/// Gives the times the form that they have in JSON.
+priv fn ApiKey.settle(mut key: ApiKey) fails { Failure } {
+    if key.last_used_at is .Some(at) { key.last_used_at = .Some(time_of(at)?) }
+    key.created_at = time_of(key.created_at)?
+}
+
+pub fn api_keys(user_id: i64) -> Vec<ApiKey> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"
+		SELECT
+			id, user_id, description, last_used_at, created_at
+		FROM
+			api_keys
+		WHERE
+			user_id=$1
+		ORDER BY description ASC
+	"
+    let keys = sql.query_as<ApiKey>(query, [sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to fetch API Keys: ${miniflux_blood.database.reason(e, query)}" } }
+    for at in 0..keys.len() { keys[at].settle()? }
+    keys
+}
+
+/// Returns whether the user had such a key.
+pub fn remove_api_key(user_id: i64, id: i64) -> bool needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "DELETE FROM api_keys WHERE id = $$1 AND user_id = $$2"
+    let count = sql.exec(query, [sql.int(id), sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to delete this API Key: ${miniflux_blood.database.reason(e, query)}" } }
+    count > 0
+}

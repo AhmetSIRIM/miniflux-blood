@@ -34,7 +34,7 @@ priv fn request(method: str, path: str, headers: Vec<(str, str)>) -> miniflux_bl
 priv const LOGIN: (str, str) = ("Authorization", "Basic YWRtaW46cGFzc3dvcmQ=")
 
 priv fn outcome(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
-    early_answer(request, site) ?? answer(request, site, std.sync.Semaphore.new(1))
+    provide { std.sys.Fs.Empty } { early_answer(request, site) ?? answer(request, site, std.sync.Semaphore.new(1)) }
 }
 
 test "a browser may ask from every website" {
@@ -118,5 +118,49 @@ test "the version has the fields of Miniflux in their order" {
         let (before, _) = miniflux_blood.text.cut(text, "\"$name\":\"") ?? ("", "")
         assert before.len() > at
         at = before.len()
+    }
+}
+
+/// A user as the database gives it.
+priv fn row_of_user(id: i64, is_admin: bool) -> sql.Rows {
+    let (columns, items): (Vec<str>, Vec<sql.Val>) = ([], [])
+    for name in [
+        "username", "theme", "language", "timezone", "entry_direction", "gesture_nav", "stylesheet", "custom_js", "external_font_hosts", "google_id", "openid_connect_id", "display_mode", "entry_order", "default_home_page",
+        "categories_sorting_order", "block_filter_entry_rules", "keep_filter_entry_rules",
+    ] { columns.push(name.clone()); items.push(sql.text(if name == "timezone" { "UTC" } else { "text" })) }
+    for name in ["keyboard_shortcuts", "show_reading_time", "entry_swipe", "mark_read_on_view", "mark_read_on_media_player_completion", "always_open_external_links", "open_external_links_in_new_tab"] { columns.push(name.clone()); items.push(sql.bool(true)) }
+    for name in ["entries_per_page", "default_reading_speed", "cjk_reading_speed"] { columns.push(name.clone()); items.push(sql.int(100)) }
+    for (name, value) in [("id", sql.int(id)), ("is_admin", sql.bool(is_admin)), ("media_playback_rate", sql.text("1")), ("last_login_at", sql.null())] { columns.push(name.clone()); items.push(value.clone()) }
+    sql.Rows { columns, items: [sql.Record { vals: items }] }
+}
+
+/// A key needs one to find the user, and two to write down when it was used.
+priv const QUERIES_OF_LOGIN: u64 = 3
+
+/// The answer to somebody with a key. The database then gives these rows.
+priv fn outcome_of(method: str, path: str, is_admin: bool, move rows: Vec<sql.Rows>) -> miniflux_blood.server.Reply needs { sql.Db, sql.RecorderCtrl, sql.pg.Pg, std.Log } {
+    sql.RecorderCtrl.push_rows(row_of_user(1, is_admin))
+    for _ in 0..2 { sql.RecorderCtrl.push_exec(1) }
+    for found in move rows { sql.RecorderCtrl.push_rows(found) }
+    let asked = request(method, path, [("X-Auth-Token", "key")])
+    provide { std.sys.Fs.Empty } { early_answer(asked, site([])) ?? answer(asked, site([]), std.sync.Semaphore.new(1)) }
+}
+
+test "a user without rights learns nothing about the others" {
+    for (method, path) in [("GET", "/v1/users"), ("GET", "/v1/users/2"), ("GET", "/v1/users/ada"), ("DELETE", "/v1/users/2"), ("DELETE", "/v1/users/1"), ("PUT", "/v1/users/2/mark-all-as-read")] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null } {
+            assert outcome_of(method, path, false, []).status == 403
+            assert sql.RecorderCtrl.call_count() == QUERIES_OF_LOGIN
+        }
+    }
+}
+
+test "another method for a page is answered with those that it has" {
+    for (path, allowed) in [("/v1/users", "GET, HEAD"), ("/v1/users/1", "DELETE, GET, HEAD"), ("/v1/users/1/mark-all-as-read", "PUT"), ("/v1/api-keys/1", "DELETE")] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null } {
+            let reply = outcome_of("PATCH", path, true, [])
+            assert reply.status == 405
+            assert reply.headers.contains(("Allow", allowed.clone()))
+        }
     }
 }

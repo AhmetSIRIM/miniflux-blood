@@ -8,6 +8,25 @@ namespace miniflux_blood.api
 /// The version of Miniflux whose API this is. Clients decide with it what they can ask for.
 priv const VERSION: str = "2.3.7"
 
+/// What a request can ask for.
+@derive(Copy)
+priv enum Page {
+    AllUsers, OneUser, RemovedUser, AllMarkedAsRead, CurrentUser, IntegrationsStatus, Version, ApiKeys, RemovedApiKey,
+}
+
+/// The pages with their methods. "{id}" stands for any text but none. A page for GET also answers HEAD.
+priv const PAGES: [(str, str, Page); 9] = [
+    ("GET", "/v1/users", .AllUsers),
+    ("GET", "/v1/users/{id}", .OneUser),
+    ("DELETE", "/v1/users/{id}", .RemovedUser),
+    ("PUT", "/v1/users/{id}/mark-all-as-read", .AllMarkedAsRead),
+    ("GET", "/v1/me", .CurrentUser),
+    ("GET", "/v1/integrations/status", .IntegrationsStatus),
+    ("GET", "/v1/version", .Version),
+    ("GET", "/v1/api-keys", .ApiKeys),
+    ("DELETE", "/v1/api-keys/{id}", .RemovedApiKey),
+]
+
 /// Answers a request for a path below "/v1/" if that needs no database: what browsers ask first, and a login that cannot
 /// work.
 pub fn early_answer(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site) -> Option<miniflux_blood.server.Reply> needs { std.Log } {
@@ -22,18 +41,32 @@ pub fn early_answer(request: miniflux_blood.server.Request, site: miniflux_blood
     .Some(with_access_headers(reply))
 }
 
+priv fn fits(path: str, pattern: str) -> bool {
+    let given = path.split("/")
+    let wanted = pattern.split("/")
+    if given.len() != wanted.len() { return false }
+    for at in 0..wanted.len() { if if wanted[at] == "{id}" { given[at] == "" } else { given[at] != wanted[at] } { return false } }
+    true
+}
+
 /// Whether a request that `early_answer` left has a password to check, and not a key.
 pub fn has_password(request: miniflux_blood.server.Request) -> bool { request.value("X-Auth-Token").len() == 0 }
 
 /// Answers a request that `early_answer` left. It waits for one of the connections to the database that `free` counts.
-pub fn answer(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, free: std.sync.Semaphore) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
-    let reply = match attempt_of(request, !site.config.disables_local_auth) {
-        .Key(token) => free.with_permit(1) { page_for(request, site, log_in_with_key(request, token)) },
+pub fn answer(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, free: std.sync.Semaphore) -> miniflux_blood.server.Reply
+    needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Fs }
+{
+    let login: Result<miniflux_blood.storage.User, miniflux_blood.server.Reply> = match attempt_of(request, !site.config.disables_local_auth) {
+        .Key(token) => free.with_permit(1) { log_in_with_key(request, token) },
         .Password(username, password) => {
             note_missing_key(request)
-            if is_right(username, password, free) { free.with_permit(1) { page_for(request, site, log_in_with_name(request, username)) } } else { refused(request, WRONG_PASSWORD, username) }
+            if is_right(username, password, free) { free.with_permit(1) { log_in_with_name(request, username) } } else { .Err(refused(request, WRONG_PASSWORD, username)) }
         },
-        .Hopeless(mistake) => refusal(request, mistake),
+        .Hopeless(mistake) => .Err(refusal(request, mistake)),
+    }
+    let reply = match move login {
+        .Ok(user) => page_for(request, site, user, free),
+        .Err(refusal) => refusal,
     }
     // Miniflux sends it with every answer after this way to log in, also when that worked.
     if has_password(request) { ask_for_password(mut reply) }
@@ -49,27 +82,42 @@ priv fn with_access_headers(move reply: miniflux_blood.server.Reply) -> miniflux
 
 priv fn ask_for_password(mut reply: miniflux_blood.server.Reply) { reply.set("WWW-Authenticate", "Basic realm=\"Restricted\"") }
 
-priv fn page_for(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, move login: Result<i64, miniflux_blood.server.Reply>) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
-    match move login { .Ok(user_id) => page(request, site, user_id), .Err(refusal) => refusal }
+priv fn page_for(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, user: miniflux_blood.storage.User, free: std.sync.Semaphore) -> miniflux_blood.server.Reply
+    needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Fs }
+{
+    let path = miniflux_blood.server.route_of(request.escaped_path)
+    let allowed: Vec<str> = []
+    for (method, pattern, page) in PAGES {
+        if !fits(path, pattern) { continue }
+        if request.method == method || (request.method == "HEAD" && method == "GET") {
+            return match page {
+                .Version => version(request, site),
+                .CurrentUser => free.with_permit(1) { current_user(request, user.id) },
+                .AllUsers => free.with_permit(1) { all_users(request, user) },
+                .OneUser => free.with_permit(1) { one_user(request, user) },
+                .RemovedUser => free.with_permit(1) { removed_user(request, user) },
+                .AllMarkedAsRead => free.with_permit(1) { all_marked_as_read(request, user.id) },
+                .IntegrationsStatus => free.with_permit(1) { integrations_status(request, user.id) },
+                .ApiKeys => free.with_permit(1) { api_keys(request, user.id) },
+                .RemovedApiKey => free.with_permit(1) { removed_api_key(request, user.id) },
+            }
+        }
+        allowed.push(method.clone())
+        if method == "GET" { allowed.push("HEAD") }
+    }
+    if allowed.len() == 0 { return miniflux_blood.server.plain(404, "404 page not found") }
+    allowed.sort()
+    let reply = miniflux_blood.server.plain(405, "Method Not Allowed")
+    reply.set("Allow", std.text.join(allowed, ", "))
+    reply
 }
 
-priv fn page(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
-    let name = miniflux_blood.server.route_of(request.escaped_path)
-    if name != "/v1/me" && name != "/v1/version" { return miniflux_blood.server.plain(404, "404 page not found") }
-    if request.method != "GET" && request.method != "HEAD" {
-        let reply = miniflux_blood.server.plain(405, "Method Not Allowed")
-        reply.set("Allow", "GET, HEAD")
-        return reply
-    }
-    if name == "/v1/version" { version(request, site) } else { current_user(request, user_id) }
-}
+/// Returns what stands for "{id}" in the path.
+priv fn part_of(request: miniflux_blood.server.Request) -> str { miniflux_blood.text.from_bytes(miniflux_blood.url.plain_path(request.escaped_path.split("/")[3]) ?? []) }
 
-priv fn current_user(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
-    match try miniflux_blood.storage.user_by_id(user_id) {
-        .Ok(.Some(user)) => miniflux_blood.server.json(request, 200, miniflux_blood.json_output.encode(user)),
-        .Ok(.None) => miniflux_blood.server.not_found(request),
-        .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
-    }
+/// The same as the number of a row, or 0 if it cannot be one.
+priv fn id_in(request: miniflux_blood.server.Request) -> i64 {
+    std.num.max(miniflux_blood.text.integer(part_of(request)) ?? 0, 0)
 }
 
 @derive(std.Json)

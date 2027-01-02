@@ -1,0 +1,11 @@
+namespace miniflux_blood.date
+
+test "a time is shown as it is in the time zone" {
+    provide { std.sys.Host } {
+        for (text, zone, expected) in [
+            ("2024-07-01 21:30:00.25+00:00:00", "Asia/Kathmandu", "2024-07-02T03:15:00.25+05:45"), ("2024-07-01 21:30:00+02:00:00", "America/New_York", "2024-07-01T15:30:00-04:00"),
+            ("2024-12-31 23:30:00-01:00:00", "UTC", "2025-01-01T00:30:00Z"), ("0099-07-01 23:26:52+01:56:52", "Asia/Kathmandu", "0099-07-02T03:11:16+05:41"),
+        ] { assert (in_zone(text, zone) ?? "") == expected }
+        assert in_zone("2024-07-01 21:30:00+00:00:00", "Nowhere/City") is .None
+    }
+}

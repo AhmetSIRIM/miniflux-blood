@@ -19,6 +19,14 @@ pub fn cut(text: str, mark: str) -> Option<(str, str)> {
     .Some((pair.before, pair.after))
 }
 
+/// Reads a whole number as Go does it, which allows a plus sign in front.
+pub fn integer(text: str) -> Option<i64> {
+    let digits = if text.starts_with("+") || text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }
+    for at in 0..digits.len() { if digits.byte(at) < '0' || digits.byte(at) > '9' { return .None } }
+    let number: Option<i64> = try std.num.parse_i64(if text.starts_with("-") { text.clone() } else { digits })
+    number
+}
+
 /// Whether the bytes are a single character that is a space.
 pub fn is_space(character: [u8]) -> bool {
     let decoded = std.bytes.decode_utf8_at(character, 0) catch { std.Malformed { .. } => return false }

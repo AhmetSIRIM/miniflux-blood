@@ -35,3 +35,8 @@ test "the groups of characters are those of Go" {
     assert sum_of(is_printable) == (968_374, 159_613)
     assert sum_of(is_letter_or_number) == (21_752, 147_596)
 }
+
+test "a whole number has to fit" {
+    for (text, number) in [("0", 0i64), ("+7", 7), ("-07", -7), ("9223372036854775807", 9_223_372_036_854_775_807)] { assert integer(text) == .Some(number) }
+    for text in ["", "-", "1 ", "1_0", "0x1", "9223372036854775808", "1.0", "٣"] { assert integer(text) is .None }
+}

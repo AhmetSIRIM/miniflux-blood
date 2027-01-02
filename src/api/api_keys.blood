@@ -1,0 +1,23 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// The keys with which a user logs in to the API.
+namespace miniflux_blood.api
+
+priv fn api_keys(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    match try miniflux_blood.storage.api_keys(user_id) {
+        .Ok(keys) => miniflux_blood.server.json(request, 200, miniflux_blood.json_output.encode(keys)),
+        .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+    }
+}
+
+priv fn removed_api_key(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    let id = id_in(request)
+    if id == 0 { return miniflux_blood.server.bad_request(request, "invalid API key ID") }
+    match try miniflux_blood.storage.remove_api_key(user_id, id) {
+        .Ok(true) => miniflux_blood.server.empty(204),
+        .Ok(false) => miniflux_blood.server.not_found(request),
+        .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+    }
+}

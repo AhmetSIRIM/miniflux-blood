@@ -29,7 +29,7 @@ priv const FEW_FILES: u64 = 4096
 
 /// Serves the site on all its addresses until SIGTERM or SIGINT.
 pub fn serve(pool: sql.pg.Pool, config: miniflux_blood.config.Config)
-    needs { crypto.Crypto, miniflux_blood.log.Output, std.Log, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
+    needs { crypto.Crypto, miniflux_blood.log.Output, std.Log, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
     fails { Failure }
 {
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { _ => fail Failure { message: "the system does not let this program wait for signals" } }
@@ -75,7 +75,7 @@ priv fn run_all(
     servers: std.sync.Channel<http.BoundServer>, handles: [http.ServerHandle], signals: std.sys.SignalWatcher, pool: sql.pg.Pool, site: Site, stop: Stop,
     lines: std.sync.Channel<str>, waiting: std.sync.Mutex<miniflux_blood.log.Waiting>,
 )
-    needs { crypto.Crypto, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
+    needs { crypto.Crypto, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
 {
     let free = std.sync.Semaphore.new(pool.stats().max_size)
     provide { miniflux_blood.log.QueuedLines(site.config.log_level, lines, waiting) } {
@@ -155,13 +155,13 @@ priv fn settings(timeout_seconds: u64) -> http.ServerConfig {
 
 /// Runs one of the servers. The program does not go on without it, and the others would never tell.
 priv fn run_or_exit(servers: std.sync.Channel<http.BoundServer>, address: str, pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site, stop: Stop, waiting: std.sync.Mutex<miniflux_blood.log.Waiting>)
-    needs { crypto.Crypto, std.Log, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
+    needs { crypto.Crypto, std.Log, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
 {
     try { run(servers, address, pool, free, site, stop, waiting)? } catch { Failure { message } => { std.Log.error(message); end(waiting, 1) } }
 }
 
 priv fn run(servers: std.sync.Channel<http.BoundServer>, address: str, pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site, stop: Stop, waiting: std.sync.Mutex<miniflux_blood.log.Waiting>)
-    needs { crypto.Crypto, std.Log, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
+    needs { crypto.Crypto, std.Log, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
     fails { Failure }
 {
     // Miniflux has no limit for the requests that it works on, but each of them waits for a connection to the database or
@@ -304,7 +304,7 @@ priv layer Front(site: Site): http.Exchange needs { std.Log, std.sys.Clock } {
 }
 
 priv layer Work(pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site): http.WorkerHandler
-    needs { crypto.Crypto, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
+    needs { crypto.Crypto, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
 {
     fn handle(meta: http.RequestMeta, mut request: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let asked = Request.of(request)

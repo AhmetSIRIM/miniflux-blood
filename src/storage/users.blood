@@ -47,8 +47,16 @@ pub struct User {
 /// The hash of a password that nobody has. Comparing with it takes as long as with the one of a user.
 priv const DUMMY_HASH: str = "$$2a$$10$$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
 
-pub fn user_by_id(id: i64) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
-    fetch_user(r"
+pub fn user_by_id(id: i64) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } { fetch_user(BY_ID, sql.int(id))? }
+
+/// Returns the user with the time of the last login in the time zone.
+pub fn user_in_zone(id: i64, zone: str) -> Option<User> needs { sql.Db, sql.pg.Pg, std.sys.Fs } fails { Failure } {
+    let .Some(user) = raw_user(BY_ID, sql.int(id))? else { return .None }
+    user.settle_in(zone)?
+    .Some(user)
+}
+
+priv const BY_ID: str = r"
 		SELECT
 			id,
 			username,
@@ -85,8 +93,7 @@ pub fn user_by_id(id: i64) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { F
 			users
 		WHERE
 			id = $1
-	", sql.int(id))?
-}
+	"
 
 pub fn user_by_name(username: str) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
     fetch_user(r"
@@ -172,29 +179,54 @@ pub fn user_by_api_key(token: [u8]) -> Option<User> needs { sql.Db, sql.pg.Pg } 
 	", sql.bytes(std.crypto.sha256(token)))?
 }
 
+priv fn raw_user(query: str, move wanted: sql.Val) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    sql.query_opt<User>(query, [wanted]) catch { e => fail Failure { message: "store: unable to fetch user: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
 priv fn fetch_user(query: str, move wanted: sql.Val) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
-    let found = sql.query_opt<User>(query, [wanted]) catch { e => fail Failure { message: "store: unable to fetch user: ${miniflux_blood.database.reason(e, query)}" } }
-    let .Some(user) = found else { return .None }
+    let .Some(user) = raw_user(query, move wanted)? else { return .None }
+    user.settle()?
+    .Some(user)
+}
+
+/// Gives the values the form that they have in JSON.
+priv fn User.settle(mut user: User) fails { Failure } {
     let rate = std.num.parse_f64(user.media_playback_rate) catch { _ => fail Failure { message: "store: unable to fetch user: the playback rate is no number" } }
     let .Some(number) = miniflux_blood.json_output.number(rate) else { fail Failure { message: "json: unsupported value: ${user.media_playback_rate}" } }
     user.media_playback_rate = number
     if user.last_login_at is .Some(at) { user.last_login_at = .Some(time_of(at)?) }
-    .Some(user)
+}
+
+/// The same with the time of the last login in the time zone. One that the system does not know changes nothing.
+priv fn User.settle_in(mut user: User, zone: str) needs { std.sys.Fs } fails { Failure } {
+    let login = user.last_login_at.clone()
+    user.settle()?
+    if login is .Some(at) {
+        // The shortest form of an offset is "+02", and the longest one has minutes and seconds too.
+        let padded = "$at${":00:00"[0..9 - std.num.min(at.len() - offset_at(at), 9)]}"
+        let there = miniflux_blood.date.in_zone(padded, zone)
+        if there is .Some(_) { user.last_login_at = there }
+    }
+}
+
+/// Where the offset of the time zone starts in a time of PostgreSQL.
+priv fn offset_at(text: str) -> u64 {
+    let at: u64 = 19
+    while at < text.len() && text.byte(at) != '+' && text.byte(at) != '-' { at += 1 }
+    at
 }
 
 /// Writes a time of PostgreSQL, such as "2025-01-31 10:20:30.5+02", as Go does it in JSON.
 priv fn time_of(text: str) -> str fails { Failure } {
     let is_usual = text.len() > 19 && text.byte(4) == '-' && text.byte(10) == ' ' && !text.contains("BC")
     if !is_usual { fail Failure { message: "json: the time $text is outside of the years 0 to 9999" } }
-    let rest = text[19..text.len()].clone()
-    let at: u64 = 0
-    while at < rest.len() && rest.byte(at) != '+' && rest.byte(at) != '-' { at += 1 }
-    let zone = rest[at..rest.len()].clone()
+    let at = offset_at(text)
+    let zone = text[at..text.len()].clone()
     // Go leaves out the seconds that the time zones of old times have.
     if zone.len() > 6 { zone = zone[0..6].clone() }
     if zone.len() == 3 { zone.push(":00") }
     if zone == "+00:00" { zone = "Z" }
-    "${text[0..10]}T${text[11..19]}${rest[0..at]}$zone"
+    "${text[0..10]}T${text[11..at]}$zone"
 }
 
 /// Returns the hash of the password of a user, or none if there is no such user.
@@ -227,6 +259,56 @@ pub fn user_exists(username: str) -> bool needs { sql.Db, sql.pg.Pg } fails { Fa
     let query = "SELECT true FROM users WHERE username=LOWER($$1) LIMIT 1"
     let found = sql.scalar_opt<bool>(query, [sql.text(username)]) catch { e => fail Failure { message: "store: unable to find the user: ${miniflux_blood.database.reason(e, query)}" } }
     found is .Some(_)
+}
+
+/// Returns all users, with the times of their last logins in the time zone.
+pub fn users(zone: str) -> Vec<User> needs { sql.Db, sql.pg.Pg, std.sys.Fs } fails { Failure } {
+    let query = r"
+		SELECT
+			id,
+			username,
+			is_admin,
+			theme,
+			language,
+			timezone,
+			entry_direction,
+			entries_per_page,
+			keyboard_shortcuts,
+			show_reading_time,
+			entry_swipe,
+			gesture_nav,
+			last_login_at,
+			stylesheet,
+			custom_js,
+			external_font_hosts,
+			google_id,
+			openid_connect_id,
+			display_mode,
+			entry_order,
+			default_reading_speed,
+			cjk_reading_speed,
+			default_home_page,
+			categories_sorting_order,
+			mark_read_on_view,
+			mark_read_on_media_player_completion,
+			media_playback_rate,
+			block_filter_entry_rules,
+			keep_filter_entry_rules,
+			always_open_external_links,
+			open_external_links_in_new_tab
+		FROM
+			users
+		ORDER BY username ASC
+	"
+    let users = sql.query_as<User>(query, []) catch { e => fail Failure { message: "store: unable to fetch users: ${miniflux_blood.database.reason(e, query)}" } }
+    for at in 0..users.len() { users[at].settle_in(zone)? }
+    users
+}
+
+/// Removes a user. The database removes what belongs to it.
+pub fn remove_user(user_id: i64) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "DELETE FROM users WHERE id=$$1"
+    let _ = sql.exec(query, [sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to remove user #$user_id: ${miniflux_blood.database.reason(e, query)}" } }
 }
 
 @derive(sql.Row)

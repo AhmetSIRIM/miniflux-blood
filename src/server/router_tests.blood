@@ -24,7 +24,7 @@ priv fn site(variables: Vec<(str, str)>) -> Site {
 
 /// Returns the status, and the address of a redirect.
 priv fn outcome(move asked: Request, variables: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
-    provide { sql.Recorder(.Postgres), StubPg(""), std.Log.Null, std.sys.Clock.Fixed } {
+    provide { sql.Recorder(.Postgres), StubPg(""), std.Log.Null, std.sys.Clock.Fixed, std.sys.Fs.Empty } {
         let reply = answer(move asked, site(variables), 0, std.sync.Semaphore.new(1))
         for (name, value) in reply.headers { if name == "Location" { return "${reply.status} $value" } }
         "${reply.status}"
@@ -63,7 +63,7 @@ test "without the API or during maintenance, nobody can log in" {
 }
 
 test "the reason why the database does not answer stays in the log" {
-    provide { sql.Recorder(.Postgres), StubPg("host db.internal, password of ada"), std.Log.Sim, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+    provide { sql.Recorder(.Postgres), StubPg("host db.internal, password of ada"), std.Log.Sim, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.PoolTasks } {
         for path in ["/readiness", "/healthcheck"] {
             sql.RecorderCtrl.push_rows_err(.Usage)
             let reply = answer(request("GET", path, []), site([]), 0, std.sync.Semaphore.new(1))
@@ -78,7 +78,7 @@ test "the reason why the database does not answer stays in the log" {
 }
 
 test "a check of the database ends after the time it has, whatever the requests before it do" {
-    provide { sql.Recorder(.Postgres), StubPg(""), std.Log.Sim, std.sys.Clock.Test, std.tasks.PoolTasks } {
+    provide { sql.Recorder(.Postgres), StubPg(""), std.Log.Sim, std.sys.Clock.Test, std.sys.Fs.Empty, std.tasks.PoolTasks } {
         std.sys.Clock.TestControl.advance(std.time.seconds(5))
         let nobody_is_done = std.sync.Semaphore.new(0)
         for (came_at, path) in [(0u64, "/readiness"), (0u64, "/healthcheck"), (1_000_000u64, "/readyz")] {
@@ -120,7 +120,7 @@ test "a path of BASE_URL outside of ASCII has pages below it" {
 }
 
 test "nobody can say that a client is another one or uses HTTPS" {
-    provide { sql.Recorder(.Postgres), StubPg(""), std.Log.Sim, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+    provide { sql.Recorder(.Postgres), StubPg(""), std.Log.Sim, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.PoolTasks } {
         let reply = answer(request("GET", "/v1/me", [("X-Forwarded-Proto", "https"), ("X-Forwarded-For", "203.0.113.195"), ("X-Real-Ip", "203.0.113.195")]), site([]), 0, std.sync.Semaphore.new(1))
         for (name, _) in reply.headers { assert name != "Strict-Transport-Security" }
         assert std.sim.Log.len() > 0

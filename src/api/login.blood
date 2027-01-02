@@ -56,7 +56,7 @@ priv fn note_missing_key(request: miniflux_blood.server.Request) needs { std.Log
     ])
 }
 
-priv fn log_in_with_key(request: miniflux_blood.server.Request, token: [u8]) -> Result<i64, miniflux_blood.server.Reply> needs { sql.Db, sql.pg.Pg, std.Log } {
+priv fn log_in_with_key(request: miniflux_blood.server.Request, token: [u8]) -> Result<miniflux_blood.storage.User, miniflux_blood.server.Reply> needs { sql.Db, sql.pg.Pg, std.Log } {
     let user = match try miniflux_blood.storage.user_by_api_key(token) {
         .Ok(.Some(user)) => user,
         .Ok(.None) => return .Err(refused(request, "[API] No user found with the provided API key", "")),
@@ -65,7 +65,7 @@ priv fn log_in_with_key(request: miniflux_blood.server.Request, token: [u8]) -> 
     welcome(request, "[API] User authenticated successfully with the API Token Authentication", user.username)
     note_login(user.id)
     if (try miniflux_blood.storage.set_key_used(user.id, token)) is .Err(failure) { std.Log.error(failure.message) }
-    .Ok(user.id)
+    .Ok(user)
 }
 
 /// Checks a password. That takes long, so nobody else has to wait for the connection to the database meanwhile.
@@ -79,7 +79,7 @@ priv fn is_right(username: str, password: [u8], free: std.sync.Semaphore) -> boo
 }
 
 /// Logs a user in whose password was right.
-priv fn log_in_with_name(request: miniflux_blood.server.Request, username: str) -> Result<i64, miniflux_blood.server.Reply> needs { sql.Db, sql.pg.Pg, std.Log } {
+priv fn log_in_with_name(request: miniflux_blood.server.Request, username: str) -> Result<miniflux_blood.storage.User, miniflux_blood.server.Reply> needs { sql.Db, sql.pg.Pg, std.Log } {
     let user = match try miniflux_blood.storage.user_by_name(username) {
         .Ok(.Some(user)) => user,
         .Ok(.None) => return .Err(refused(request, "[API] User not found while using Basic HTTP Authentication", username)),
@@ -87,7 +87,7 @@ priv fn log_in_with_name(request: miniflux_blood.server.Request, username: str) 
     }
     welcome(request, "[API] User authenticated successfully with the Basic HTTP Authentication", username)
     note_login(user.id)
-    .Ok(user.id)
+    .Ok(user)
 }
 
 priv fn note_login(user_id: i64) needs { sql.Db, sql.pg.Pg, std.Log } {

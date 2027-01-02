@@ -76,7 +76,7 @@ priv fn finished(request: Request, site: Site, start: u64, move reply: Reply) ->
 /// of its connections, of which `free` counts those that nobody uses.
 ///
 /// The pool could also wait for one, but nothing can end that.
-pub fn answer(move request: Request, site: Site, came_at: u64, free: std.sync.Semaphore) -> Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.tasks.Tasks } {
+pub fn answer(move request: Request, site: Site, came_at: u64, free: std.sync.Semaphore) -> Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let start = std.sys.Clock.now()
     match begin(mut request, site) {
         .Nothing(reply) => reply,

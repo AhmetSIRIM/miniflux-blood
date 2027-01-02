@@ -1,0 +1,72 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// The users, and what each of them can do with the own account.
+namespace miniflux_blood.api
+
+/// Calls for the user with the id, and answers if there is none.
+priv fn known_user(request: miniflux_blood.server.Request, id: i64) -> Result<miniflux_blood.storage.User, miniflux_blood.server.Reply> needs { sql.Db, sql.pg.Pg, std.Log } {
+    found_user(request, try miniflux_blood.storage.user_by_id(id))
+}
+
+priv fn found_user(request: miniflux_blood.server.Request, move found: Result<Option<miniflux_blood.storage.User>, miniflux_blood.storage.Failure>) -> Result<miniflux_blood.storage.User, miniflux_blood.server.Reply> needs { std.Log } {
+    match move found {
+        .Ok(.Some(user)) => .Ok(user),
+        .Ok(.None) => .Err(miniflux_blood.server.not_found(request)),
+        .Err(failure) => .Err(miniflux_blood.server.server_error(request, failure.message)),
+    }
+}
+
+priv fn user_reply(request: miniflux_blood.server.Request, move found: Result<miniflux_blood.storage.User, miniflux_blood.server.Reply>) -> miniflux_blood.server.Reply {
+    match move found { .Ok(user) => miniflux_blood.server.json(request, 200, miniflux_blood.json_output.encode(user)), .Err(reply) => reply }
+}
+
+/// The answer after a change that has nothing to tell.
+priv fn done(request: miniflux_blood.server.Request, outcome: Result<(), miniflux_blood.storage.Failure>) -> miniflux_blood.server.Reply needs { std.Log } {
+    match outcome { .Ok(_) => miniflux_blood.server.empty(204), .Err(failure) => miniflux_blood.server.server_error(request, failure.message) }
+}
+
+priv fn current_user(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    user_reply(request, known_user(request, user_id))
+}
+
+priv fn all_users(request: miniflux_blood.server.Request, caller: miniflux_blood.storage.User) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Fs } {
+    if !caller.is_admin { return miniflux_blood.server.forbidden(request) }
+    let users = match try miniflux_blood.storage.users(caller.timezone) { .Ok(users) => users, .Err(failure) => return miniflux_blood.server.server_error(request, failure.message) }
+    miniflux_blood.server.json(request, 200, miniflux_blood.json_output.encode(users))
+}
+
+/// Finds a user by its id, or by its name if the path has no number there.
+priv fn one_user(request: miniflux_blood.server.Request, caller: miniflux_blood.storage.User) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Fs } {
+    if !caller.is_admin { return miniflux_blood.server.forbidden(request) }
+    let id = id_in(request)
+    // Miniflux leaves the time of the last login as it is for a user that it finds by name.
+    if id == 0 { return user_reply(request, found_user(request, try miniflux_blood.storage.user_by_name(part_of(request)))) }
+    user_reply(request, found_user(request, try miniflux_blood.storage.user_in_zone(id, caller.timezone)))
+}
+
+priv fn removed_user(request: miniflux_blood.server.Request, caller: miniflux_blood.storage.User) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    if !caller.is_admin { return miniflux_blood.server.forbidden(request) }
+    let id = id_in(request)
+    if id == 0 { return miniflux_blood.server.bad_request(request, "invalid user ID") }
+    if known_user(request, id) is .Err(reply) { return reply }
+    if id == caller.id { return miniflux_blood.server.bad_request(request, "you cannot remove yourself") }
+    done(request, try miniflux_blood.storage.remove_user(id))
+}
+
+priv fn all_marked_as_read(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    let id = id_in(request)
+    if id == 0 { return miniflux_blood.server.bad_request(request, "invalid user ID") }
+    if id != user_id { return miniflux_blood.server.forbidden(request) }
+    if known_user(request, id) is .Err(reply) { return reply }
+    done(request, try miniflux_blood.storage.mark_all_as_read(id))
+}
+
+@derive(Copy, std.Json)
+priv struct IntegrationsStatus { priv has_integrations: bool }
+
+priv fn integrations_status(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
+    if known_user(request, user_id) is .Err(reply) { return reply }
+    miniflux_blood.server.json(request, 200, miniflux_blood.json_output.encode(IntegrationsStatus { has_integrations: miniflux_blood.storage.can_save_entries(user_id) }))
+}
