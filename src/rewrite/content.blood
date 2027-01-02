@@ -1,0 +1,247 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.rewrite
+
+/// What decides how the content of entries changes.
+pub struct ContentSettings {
+    /// The rules of the feed. Without them, those for the site of each entry count.
+    pub rules: str = "",
+    pub youtube_embed_address: str = "https://www.youtube-nocookie.com/embed/",
+    pub invidious_host: str = "yewtu.be",
+}
+
+/// Our own limits on the work for the rules of one feed, and on how much longer they can make its content, in bytes. One unit of
+/// work is about one byte that is looked at.
+priv const MAX_WORK: u64 = 16_000_000_000
+/// How long the rules with a pattern or a selector of a user can take in all for one feed, and the work that one search can
+/// take. Nothing can stop a search that has started, so the time is only looked at after it.
+priv const MAX_SEARCH_NANOS: u64 = 20_000_000_000
+priv const MAX_SEARCH_WORK: u64 = 5_000_000_000
+priv const MAX_NODES: u64 = 60_000_000
+priv const MAX_GROWTH: u64 = miniflux_blood.html.MAX_CONTENT_BYTES
+
+// What takes more work than to look at the bytes once.
+priv const WORK_TO_START: u64 = 1_000
+priv const WORK_TO_PREPARE: u64 = 4_000_000
+priv const WORK_TO_PREPARE_BYTE: u64 = 80_000
+priv const WORK_TO_PARSE: u64 = 20
+priv const WORK_TO_WRITE: u64 = 4
+
+/// The rules would take more than they are allowed to.
+priv struct Stopped { reason: str }
+
+/// What the rules can still do. All entries share it.
+priv struct Workshop {
+    settings: ContentSettings, work: u64 = MAX_WORK, growth: u64 = MAX_GROWTH, search_nanos: u64 = MAX_SEARCH_NANOS,
+    room: miniflux_blood.html.Room = miniflux_blood.html.Room { nodes_left: MAX_NODES },
+    /// How many more bytes the new nodes in the tree of the current content can have.
+    left_for_nodes: u64 = 0,
+    /// Why the newest content could not be read that stays as it is.
+    unread: Option<str> = .None,
+}
+
+/// The first argument of a rule, ready to use for many entries.
+priv enum Tool { Nothing, Replacement(miniflux_blood.pattern.Replacement), Selector(miniflux_blood.selector.Selector) }
+
+/// Changes the content and the titles of entries with the rules of their feed or their site. The result is as harmful as the
+/// content was, so it has to be cleaned. At a limit, the rest of the rules does nothing, with a warning.
+pub fn rewrite_entries(mut entries: Vec<miniflux_blood.feed.Entry>, settings: ContentSettings) needs { std.sys.Clock, std.sys.Stdio } {
+    let shop = Workshop { settings: settings.clone() }
+    let sites = [if settings.rules == "" { site_of(entry.url) } else { "" } for entry in entries]
+    let is_done = Vec.filled(entries.len(), false)
+    for first in 0..entries.len() {
+        if is_done[first] { continue }
+        // One rule after the other does its work for all entries, so that only one pattern is ready at a time.
+        let places = [at for at in first..entries.len() if sites[at] == sites[first]]
+        for at in places { is_done[at] = true }
+        let of_site = rules_of_site(sites[first])
+        let rules = read_rules(if settings.rules == "" { of_site } else { settings.rules })
+        if rules.mistake is .Some(mistake) { std.sys.Stdio.eprintln("a part of the rules for content is ignored: ${std.json.encode(mistake)}") }
+        rules.all.push(Rule { name: "add_pdf_download_link" })
+        for rule in rules.all {
+            try { shop.apply(rule, mut entries, places)? } catch {
+                Stopped { reason } => {
+                    std.sys.Stdio.eprintln("the rules for content stop at ${std.json.encode(rule.name)}: $reason")
+                    return
+                },
+            }
+        }
+    }
+    if shop.unread is .Some(reason) { std.sys.Stdio.eprintln("some rules for content do not change an entry: $reason") }
+}
+
+priv fn site_of(address: str) -> str {
+    let host = match try miniflux_blood.url.Url.parse(address) { .Ok(url) => url.host.clone(), .Err(_) => address.clone() }
+    let site = std.text.strip_prefix(host, "www.") ?? host
+    // All sites without rules are the same.
+    if rules_of_site(site) == "" { "" } else { site.clone() }
+}
+
+priv fn spend(mut w: Workshop, work: u64) fails { Stopped } {
+    if work > w.work { w.work = 0; fail Stopped { reason: "they take too much work" } }
+    w.work -= work
+}
+
+/// Counts a text that takes the place of another one.
+priv fn Workshop.count(mut w: Workshop, before: str, after: str) fails { Stopped } {
+    let room = w.growth + before.len()
+    if after.len() > room { fail too_long() }
+    w.growth = room - after.len()
+}
+
+priv fn too_long() -> Stopped { Stopped { reason: "the content would get more than $MAX_GROWTH bytes longer" } }
+
+priv fn Workshop.apply(mut w: Workshop, rule: Rule, mut entries: Vec<miniflux_blood.feed.Entry>, places: [u64]) needs { std.sys.Clock } fails { Stopped } {
+    spend(mut w, WORK_TO_START)?
+    let .Some((needed, _)) = arguments_of(rule.name) else { return }
+    if rule.arguments.len() < needed { return }
+    let tool: Tool = .Nothing
+    match rule.name {
+        "replace" | "replace_title" => {
+            spend(mut w, WORK_TO_PREPARE + rule.arguments[0].len() * WORK_TO_PREPARE_BYTE)?
+            // Like in Miniflux, a rule with a broken pattern does nothing.
+            if !std.bytes.is_valid_utf8(rule.arguments[0]) { return }
+            let (pattern, replacement) = (miniflux_blood.text.from_bytes(rule.arguments[0]), miniflux_blood.text.from_bytes(rule.arguments[1]))
+            let .Ok(ready) = try miniflux_blood.pattern.Replacement.parse(pattern, replacement) else { return }
+            tool = .Replacement(ready)
+        },
+        "add_youtube_video_from_id" => tool = w.pattern("youtube_id\"?\\s*[:=]\\s*\"([a-zA-Z0-9_-]{11})\"", w.player("${w.settings.youtube_embed_address.replace("$$", "$$$$")}$${1}")),
+        "convert_text_link" | "convert_text_links" => tool = w.pattern(
+            r"(?mi)(\bhttps?:\/\/[-A-Z0-9+&@#\/%?=~_|!:,.;]*[-A-Z0-9+&@#\/%=~_|])", "<a href=\"$${1}\">$${1}</a>",
+        ),
+        "remove" | "base64_decode" => {
+            let text = if rule.arguments.len() > 0 { rule.arguments[0].clone() } else { std.bytes.of_str("body") }
+            spend(mut w, WORK_TO_PREPARE + text.len() * WORK_TO_PREPARE_BYTE)?
+            // A selector with a mistake finds nothing, but the content is written anew.
+            tool = .Selector(miniflux_blood.selector.Selector.parse(text) catch { miniflux_blood.selector.Mistake { .. } => miniflux_blood.selector.Selector.nothing() })
+        },
+        _ => {},
+    }
+    for at in places {
+        let entry = entries[at]
+        spend(mut w, WORK_TO_START)?
+        if rule.name is "replace_title" | "remove_clickbait" {
+            spend(mut w, entry.title.len())?
+            let title = if tool is .Replacement(replacement) { w.replaced(replacement, entry.title, false)? } else { title_of(entry.title) }
+            w.count(entry.title, title)?
+            entries[at].title = title
+            continue
+        }
+        let content: Option<str> = match tool {
+            .Replacement(replacement) => {
+                spend(mut w, entry.content.len())?
+                if rule.name == "add_youtube_video_from_id" {
+                    let players = w.replaced(replacement, entry.content, true)?
+                    if players == "" { .None } else { .Some("$players${entry.content}") }
+                } else { .Some(w.replaced(replacement, entry.content, false)?) }
+            },
+            .Selector(selector) => {
+                let start = std.sys.Clock.now()
+                let content = changed_by_selector(mut w, entry.content, selector, rule.name == "remove")?
+                take_time(mut w, mut start)?
+                content
+            },
+            .Nothing => w.changed(rule.name, entry)?,
+        }
+        if content is .Some(content) {
+            w.count(entry.content, content)?
+            entries[at].content = content.clone()
+        }
+    }
+}
+
+/// Takes the time since the start, which becomes now.
+priv fn take_time(mut w: Workshop, mut start: u64) needs { std.sys.Clock } fails { Stopped } {
+    let now = std.sys.Clock.now()
+    let took = now - start
+    start = now
+    if took > w.search_nanos { w.search_nanos = 0; fail Stopped { reason: "the searches take too long" } }
+    w.search_nanos -= took
+}
+
+priv fn Workshop.replaced(mut w: Workshop, replacement: miniflux_blood.pattern.Replacement, text: str, is_only_new: bool) -> str needs { std.sys.Clock } fails { Stopped } {
+    let result = miniflux_blood.pattern.Replaced.new(text.len() + w.growth, is_only_new)
+    let start = std.sys.Clock.now()
+    while !result.is_done {
+        if replacement.work_to_go_on(text, result) > MAX_SEARCH_WORK { fail Stopped { reason: "one search for its pattern could take too long" } }
+        replacement.go_on(text, mut result, 1) ?? fail too_long()
+        take_time(mut w, mut start)?
+    }
+    result.text
+}
+
+priv fn Workshop.pattern(w: Workshop, pattern: str, replacement: str) -> Tool {
+    match try miniflux_blood.pattern.Replacement.parse(pattern, replacement) { .Ok(ready) => .Replacement(ready), .Err(_) => .Nothing }
+}
+
+/// Returns the content that a rule without arguments makes, or none if it stays as it is.
+priv fn Workshop.changed(mut w: Workshop, name: str, entry: miniflux_blood.feed.Entry) -> Option<str> fails { Stopped } {
+    let content = entry.content
+    spend(mut w, content.len())?
+    match name {
+        "nl2br" => {
+            if std.bytes.count_byte(content, '\n') * ("<br>".len() - 1) > w.growth { fail too_long() }
+            .Some(content.replace("\n", "<br>"))
+        },
+        "add_pdf_download_link" => if entry.url.ends_with(".pdf") { .Some("<a href=${miniflux_blood.log.quoted(entry.url)}>PDF</a><br>$content") } else { .None },
+        "add_castopod_episode" => .Some("<iframe width=\"650\" frameborder=\"0\" src=\"${entry.url}/embed/light\"></iframe><br>$content"),
+        "add_youtube_video" => if youtube_id(entry.url) is .Some(id) { .Some("${w.player("${w.settings.youtube_embed_address}$id")}$content") } else { .None },
+        "add_youtube_video_using_invidious_player" => if youtube_id(entry.url) is .Some(id) {
+            .Some("${w.player("https://${w.settings.invidious_host}/embed/$id")}$content")
+        } else { .None },
+        "add_invidious_video" => if invidious_address(entry.url) is .Some(address) { .Some("${w.player(address)}$content") } else { .None },
+        "add_enclosure_links" => {
+            let links = ""
+            for enclosure in entry.enclosures {
+                if enclosure.url == "" { continue }
+                let address = escaped(enclosure.url)
+                links.push("<li><a href=\"$address\">$address</a></li>")
+            }
+            if links == "" { .None } else { .Some("$content<hr/><ul>$links</ul>") }
+        },
+        _ => changed_tree(mut w, name, content)?,
+    }
+}
+
+priv fn Workshop.player(w: Workshop, address: str) -> str {
+    "<iframe width=\"650\" height=\"350\" frameborder=\"0\" src=\"$address\" allowfullscreen></iframe><br>"
+}
+
+priv fn escaped(text: str) -> str { text.replace("&", "&amp;").replace("'", "&#39;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;") }
+
+/// Returns the number of the video that an address of YouTube shows.
+priv fn youtube_id(address: str) -> Option<str> {
+    let .Ok(url) = try miniflux_blood.url.Url.parse(address) else { return .None }
+    let host = miniflux_blood.text.from_bytes(url.host_name())
+    if host != "youtube.com" && !host.ends_with(".youtube.com") { return .None }
+    let path = miniflux_blood.text.from_bytes(url.plain_path())
+    if path == "/watch" {
+        let id = miniflux_blood.text.from_bytes(miniflux_blood.url.parameter(url.query ?? "", "v"))
+        return if id == "" { .None } else { .Some(id) }
+    }
+    let .Ok(id) = try std.text.strip_prefix(path, "/shorts/") else { return .None }
+    if url.plain_path().len() == "/shorts/".len() + 11 { .Some(id.clone()) } else { .None }
+}
+
+/// Returns the address of the player for a page of Invidious that shows a video.
+priv fn invidious_address(address: str) -> Option<str> {
+    let .Ok(url) = try miniflux_blood.url.Url.parse(address) else { return .None }
+    let query = url.query ?? ""
+    let id = miniflux_blood.text.from_bytes(miniflux_blood.url.parameter(query, "v"))
+    if url.plain_path() != std.bytes.of_str("/watch") || id == "" { return .None }
+    let rest = miniflux_blood.url.query_without(query, "v")
+    .Some("https://${miniflux_blood.text.from_bytes(url.host_name())}/embed/$id${if rest == "" { "" } else { "?$rest" }}")
+}
+
+/// Returns the title with a large letter at the start of each word, and small ones for the rest.
+priv fn title_of(title: str) -> str {
+    let out = ""
+    let is_start = true
+    for char in miniflux_blood.text.lower(title).chars() {
+        out.push_char(if is_start { miniflux_blood.text.title_char(char) } else { char })
+        is_start = std.text.is_whitespace(char)
+    }
+    out
+}

@@ -17,6 +17,22 @@ test "nothing has to be set" {
     assert !config.creates_admin && !config.disables_api && !config.disables_local_auth && !config.is_in_maintenance && !config.runs_migrations && !config.is_https
 }
 
+test "the players of videos have the addresses of Miniflux unless others are set" {
+    provide { std.sys.Env.Test } {
+        let settings = VideoSettings.from_environment()?
+        assert settings.youtube_embed_address == "https://www.youtube-nocookie.com/embed/" && settings.invidious_host == "yewtu.be"
+        std.sys.Env.Test.set("YOUTUBE_EMBED_URL_OVERRIDE", " https://videos.example/e/ ")
+        std.sys.Env.Test.set("INVIDIOUS_INSTANCE", " ")
+        settings = VideoSettings.from_environment()?
+        assert settings.youtube_embed_address == "https://videos.example/e/" && settings.invidious_host == "yewtu.be"
+        std.sys.Env.Test.set_bytes("INVIDIOUS_INSTANCE", b"\xff")?
+        assert (try VideoSettings.from_environment()) is .Err(failure) && failure.message == "the environment variable INVIDIOUS_INSTANCE is no UTF-8 text"
+        std.sys.Env.Test.set("INVIDIOUS_INSTANCE", "")
+        std.sys.Env.Test.set("YOUTUBE_EMBED_URL_OVERRIDE", "https://videos.example/%zz")
+        assert (try VideoSettings.from_environment()) is .Err(failure) && failure.message.starts_with("invalid YOUTUBE_EMBED_URL_OVERRIDE: ")
+    }
+}
+
 test "the path of BASE_URL has no slash at the end" {
     for (address, expected) in [("https://example.com", ""), ("https://example.com/", ""), ("https://example.com/app", "/app"), ("https://example.com/app/", "/app"), ("HTTP://example.com/a/b", "/a/b"), ("https://example.com/%C3%A9", "/\u{e9}"), ("https://example.com/\u{e9}|%61", "/\u{e9}|a")] {
         assert read_all([("BASE_URL", address.clone())])?.base_path == expected

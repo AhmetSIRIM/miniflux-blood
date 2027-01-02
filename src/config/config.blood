@@ -34,6 +34,29 @@ pub struct Config {
     pub timeout_seconds: u64 = 300,
 }
 
+/// The settings for videos in the content of entries.
+pub struct VideoSettings {
+    /// What comes before the number of a YouTube video in the address of its player.
+    pub youtube_embed_address: str = "https://www.youtube-nocookie.com/embed/",
+    /// The host of a server of Invidious, which shows videos of YouTube.
+    pub invidious_host: str = "yewtu.be",
+}
+
+pub fn VideoSettings.from_environment() -> VideoSettings needs { std.sys.Env } fails { Failure } {
+    let defaults = VideoSettings {}
+    let settings = VideoSettings {
+        youtube_embed_address: text(variable("YOUTUBE_EMBED_URL_OVERRIDE")?, defaults.youtube_embed_address),
+        invidious_host: text(variable("INVIDIOUS_INSTANCE")?, defaults.invidious_host),
+    }
+    let _ = miniflux_blood.url.Url.parse(settings.youtube_embed_address) catch { miniflux_blood.url.Malformed { reason } => fail Failure { message: "invalid YOUTUBE_EMBED_URL_OVERRIDE: $reason" } }
+    settings
+}
+
+priv fn variable(name: str) -> str needs { std.sys.Env } fails { Failure } {
+    let value: Option<str> = std.sys.Env.var_strict(name) catch { std.Malformed { .. } => fail Failure { message: "the environment variable $name is no UTF-8 text" } }
+    miniflux_blood.text.trim(value ?? "").clone()
+}
+
 /// The settings that matter only for the checks at the end.
 priv struct Rest {
     priv base_url: str = "http://localhost",

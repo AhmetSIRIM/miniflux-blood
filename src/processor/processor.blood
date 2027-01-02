@@ -10,6 +10,8 @@ pub struct Settings {
     pub rules: miniflux_blood.filter.RuleTexts = miniflux_blood.filter.RuleTexts {},
     /// A rule such as `rewrite("^http:"|"https:")`.
     pub address_rule: str = "",
+    /// What the rules for content need to know.
+    pub content: miniflux_blood.rewrite.ContentSettings = miniflux_blood.rewrite.ContentSettings {},
     pub opens_new_tab: bool = true,
     pub shows_reading_time: bool = true,
     /// In words per minute, and in characters for Chinese, Japanese and Korean.
@@ -18,8 +20,8 @@ pub struct Settings {
 }
 
 /// Takes the entries out that the rules block. For the others, it removes tracking from their addresses and changes them
-/// with the rule for them, removes everything harmful from their content, and estimates their reading time if the feed does
-/// not give it. Content that cannot be cleaned is left out, with a warning.
+/// with the rule for them, changes their content with the rules for it, removes everything harmful from the content, and
+/// estimates their reading time if the feed does not give it. Content that cannot be cleaned is left out, with a warning.
 ///
 /// The order of the entries turns around. Feeds start with the newest one, and Miniflux stores the oldest one first.
 pub fn process(mut feed: miniflux_blood.feed.Feed, settings: Settings = Settings {}, move room: miniflux_blood.html.Room = miniflux_blood.html.Room {})
@@ -29,7 +31,9 @@ pub fn process(mut feed: miniflux_blood.feed.Feed, settings: Settings = Settings
     let site_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(feed.site_url)
     let address_rule = miniflux_blood.rewrite.AddressRule.parse(settings.address_rule)
     let now = miniflux_blood.date.Moment.of(std.sys.Clock.wall())
-    let options = miniflux_blood.html.CleaningOptions { opens_new_tab: settings.opens_new_tab }
+    let options = miniflux_blood.html.CleaningOptions {
+        opens_new_tab: settings.opens_new_tab, invidious_host: settings.content.invidious_host.clone(), youtube_embed_address: settings.content.youtube_embed_address.clone(),
+    }
     let blocked = settings.rules.blocked(feed.entries, now)
     let entries: Vec<miniflux_blood.feed.Entry> = []
     while true {
@@ -40,6 +44,11 @@ pub fn process(mut feed: miniflux_blood.feed.Feed, settings: Settings = Settings
             entry.url = entry_url.without_tracking([feed_url.host_name(), site_url.host_name()])
         }
         entry.url = address_rule.apply(entry.url)
+        entries.push(move entry)
+    }
+    miniflux_blood.rewrite.rewrite_entries(mut entries, settings.content)
+    // The rules can add what is harmful, so nothing may change the content after this.
+    for entry in mut entries {
         entry.content = miniflux_blood.html.sanitize(entry.url, entry.content, mut room, options) catch {
             miniflux_blood.html.Unreadable { reason } => {
                 std.sys.Stdio.eprintln("the content of ${std.json.encode(miniflux_blood.url.redacted(entry.url))} is left out: $reason")
@@ -49,7 +58,6 @@ pub fn process(mut feed: miniflux_blood.feed.Feed, settings: Settings = Settings
         if settings.shows_reading_time && entry.reading_time == 0 {
             entry.reading_time = reading_time(entry.content, settings.reading_speed, settings.cjk_reading_speed)
         }
-        entries.push(move entry)
     }
     feed.entries = entries
 }

@@ -4,8 +4,9 @@
 //
 // Without an argument, or with an option of Miniflux such as -migrate, it does what
 // Miniflux does. With "migrate-to <version>" it stops at an older version of the
-// database. With "entries" it applies rules to entries that are made up, and with "trees" it
-// looks for elements in documents that are made up.
+// database. With "entries" it applies rules to entries that are made up. With "contents" it only
+// changes their content, without cleaning it. With "trees" it looks for elements in
+// documents that are made up.
 package main
 
 import (
@@ -86,8 +87,8 @@ func main() {
 		}
 		return
 	}
-	if len(os.Args) == 2 && os.Args[1] == "entries" {
-		if err := applyRules(os.Stdin, os.Stdout); err != nil {
+	if len(os.Args) == 2 && (os.Args[1] == "entries" || os.Args[1] == "contents") {
+		if err := applyRules(os.Stdin, os.Stdout, os.Args[1] == "contents"); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -101,7 +102,7 @@ func main() {
 		return
 	}
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: miniflux [<address of a feed> | <option of Miniflux> | migrate-to <version> | entries | trees]")
+		fmt.Fprintln(os.Stderr, "usage: miniflux [<address of a feed> | <option of Miniflux> | migrate-to <version> | entries | contents | trees]")
 		os.Exit(2)
 	}
 	result, err := read(os.Args[1])
@@ -212,8 +213,6 @@ var newUser = map[string]driver.Value{
 
 // process does with the entries of a feed what Miniflux does before it stores them, without a database.
 func process(feed *model.Feed, user map[string]driver.Value) {
-	// The name of a rule that does not exist keeps the rules for the content of some sites away.
-	feed.RewriteRules = "none"
 	db := sql.OpenDB(storedUser(user))
 	defer db.Close()
 	processor.ProcessFeedEntries(storage.NewStorage(db), feed, 1, false)
@@ -290,6 +289,7 @@ type entryCase struct {
 	Blocklist       string      `json:"blocklist_rules"`
 	Keeplist        string      `json:"keeplist_rules"`
 	URLRewrite      string      `json:"url_rewrite_rules"`
+	Rewrite         string      `json:"rewrite_rules"`
 	ShowReadingTime bool        `json:"show_reading_time"`
 	ReadingSpeed    int64       `json:"default_reading_speed"`
 	CJKReadingSpeed int64       `json:"cjk_reading_speed"`
@@ -307,6 +307,7 @@ type caseEntry struct {
 	Content     string   `json:"content"`
 	Author      string   `json:"author"`
 	Tags        []string `json:"tags"`
+	Enclosures  []string `json:"enclosures"`
 	Seconds     int64    `json:"seconds"`
 	Nanos       int64    `json:"nanos"`
 	ReadingTime int      `json:"reading_time"`
@@ -318,7 +319,7 @@ type entryResult struct {
 }
 
 // applyRules reads a case in each line, and writes its result as one.
-func applyRules(input io.Reader, output io.Writer) error {
+func applyRules(input io.Reader, output io.Writer, onlyContents bool) error {
 	options, err := config.NewConfigParser().ParseEnvironmentVariables()
 	if err != nil {
 		return err
@@ -340,26 +341,41 @@ func applyRules(input io.Reader, output io.Writer) error {
 			BlocklistRules:        source.Blocklist,
 			KeeplistRules:         source.Keeplist,
 			UrlRewriteRules:       source.URLRewrite,
+			RewriteRules:          source.Rewrite,
 		}
 		for _, item := range source.Entries {
+			var enclosures model.EnclosureList
+			for _, address := range item.Enclosures {
+				enclosures = append(enclosures, &model.Enclosure{URL: address})
+			}
 			feed.Entries = append(feed.Entries, &model.Entry{
 				Title: item.Title, URL: item.URL, CommentsURL: item.CommentsURL, Content: item.Content, Author: item.Author,
-				Tags: item.Tags, Date: time.Unix(item.Seconds, item.Nanos).UTC(), ReadingTime: item.ReadingTime,
+				Tags: item.Tags, Date: time.Unix(item.Seconds, item.Nanos).UTC(), ReadingTime: item.ReadingTime, Enclosures: enclosures,
 			})
 		}
-		process(feed, map[string]driver.Value{
-			"block_filter_entry_rules":       source.UserBlock,
-			"keep_filter_entry_rules":        source.UserKeep,
-			"show_reading_time":              source.ShowReadingTime,
-			"default_reading_speed":          source.ReadingSpeed,
-			"cjk_reading_speed":              source.CJKReadingSpeed,
-			"open_external_links_in_new_tab": source.NewTab,
-		})
+		if onlyContents {
+			for _, item := range feed.Entries {
+				rewrite.ApplyContentRewriteRules(item, feed.RewriteRules)
+			}
+		} else {
+			process(feed, map[string]driver.Value{
+				"block_filter_entry_rules":       source.UserBlock,
+				"keep_filter_entry_rules":        source.UserKeep,
+				"show_reading_time":              source.ShowReadingTime,
+				"default_reading_speed":          source.ReadingSpeed,
+				"cjk_reading_speed":              source.CJKReadingSpeed,
+				"open_external_links_in_new_tab": source.NewTab,
+			})
+		}
 		result := entryResult{IsValidURLRewrite: rewrite.IsValidURLRewriteRules(source.URLRewrite), Entries: []caseEntry{}}
 		for _, item := range feed.Entries {
+			enclosures := []string{}
+			for _, file := range item.Enclosures {
+				enclosures = append(enclosures, file.URL)
+			}
 			result.Entries = append(result.Entries, caseEntry{
 				Title: item.Title, URL: item.URL, CommentsURL: item.CommentsURL, Content: item.Content, Author: item.Author,
-				Tags: append([]string{}, item.Tags...), Seconds: item.Date.Unix(), Nanos: int64(item.Date.Nanosecond()), ReadingTime: item.ReadingTime,
+				Tags: append([]string{}, item.Tags...), Seconds: item.Date.Unix(), Nanos: int64(item.Date.Nanosecond()), ReadingTime: item.ReadingTime, Enclosures: enclosures,
 			})
 		}
 		if err := encoder.Encode(result); err != nil {

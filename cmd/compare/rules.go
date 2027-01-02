@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -39,6 +41,7 @@ type ruleCase struct {
 	Blocklist       string      `json:"blocklist_rules"`
 	Keeplist        string      `json:"keeplist_rules"`
 	URLRewrite      string      `json:"url_rewrite_rules"`
+	Rewrite         string      `json:"rewrite_rules"`
 	ShowReadingTime bool        `json:"show_reading_time"`
 	ReadingSpeed    int         `json:"default_reading_speed"`
 	CJKReadingSpeed int         `json:"cjk_reading_speed"`
@@ -55,9 +58,15 @@ type ruleEntry struct {
 	Content     string   `json:"content"`
 	Author      string   `json:"author"`
 	Tags        []string `json:"tags"`
+	Enclosures  []string `json:"enclosures"`
 	Seconds     int64    `json:"seconds"`
 	Nanos       int64    `json:"nanos"`
 	ReadingTime int      `json:"reading_time"`
+}
+
+type ruleResult struct {
+	IsValidURLRewrite bool        `json:"is_valid_url_rewrite"`
+	Entries           []ruleEntry `json:"entries"`
 }
 
 // compareRules gives patterns, and entries with rules, to the program of src/comparison. The package regexp, which
@@ -70,7 +79,7 @@ func compareRules(ours, theirs string, seed uint64) error {
 		patterns = append(patterns, random.patternCase())
 	}
 	pairs, refused, differences := 0, 0, 0
-	answers, err := answersOf[patternResult](ours, "patterns", patterns)
+	answers, err := answersOf[patternResult](ours, "patterns", patterns, timeForMany)
 	if err != nil {
 		return err
 	}
@@ -98,38 +107,87 @@ func compareRules(ours, theirs string, seed uint64) error {
 	for range cap(cases) {
 		cases = append(cases, random.ruleCase(time.Now().Unix()))
 	}
-	expected, err := answersOf[any](theirs, "entries", cases)
+	differentCases, err := compareCases(ours, theirs, "entries", "sets of rules", cases, timeForMany)
 	if err != nil {
 		return err
 	}
-	actual, err := answersOf[any](ours, "entries", cases)
+	cases = cases[:0]
+	for range 60_000 {
+		cases = append(cases, random.contentCase())
+	}
+	differentContents, err := compareCases(ours, theirs, "contents", "sets of rules for content", cases, timeForMany)
 	if err != nil {
 		return err
 	}
-	given, kept, differentCases := 0, 0, 0
-	for i := range cases {
-		given += len(cases[i].Entries)
-		kept += len(expected[i].(map[string]any)["entries"].([]any))
-		if lines := differencesIn("", expected[i], actual[i]); len(lines) > 0 {
-			differentCases++
-			if differentCases <= 20 {
-				text, _ := json.Marshal(cases[i])
-				fmt.Printf("%s\n  %s\n", text, strings.Join(lines, "\n  "))
-			}
+	// Cleaning hides what it takes away, so a few cases are enough to see that it comes last.
+	differentCleaned, err := compareCases(ours, theirs, "entries", "of these sets with cleaning", cases[:5_000], timeForMany)
+	if err != nil {
+		return err
+	}
+	differentLarge := 0
+	var failures error
+	for _, large := range largeContents() {
+		// Both programs need a small part of this time, unless it grows with the square of the content.
+		different, err := compareCases(ours, theirs, "contents", "large content with "+large.name, []ruleCase{large.ruleCase}, 15*time.Second)
+		if err != nil {
+			failures = errors.Join(failures, fmt.Errorf("large content with %s: %w", large.name, err))
 		}
+		differentLarge += different
 	}
-	fmt.Printf("%d sets of rules for %d entries, %d kept by Miniflux, %d differ\n", len(cases), given, kept, differentCases)
-	if differences+differentTrees+differentCases > 0 {
+	if failures != nil {
+		return failures
+	}
+	if differences+differentTrees+differentCases+differentContents+differentCleaned+differentLarge > 0 {
 		return errors.New("the programs do not agree")
 	}
 	return nil
 }
 
+// compareCases gives sets of rules with entries to both programs, and returns how many have different results.
+func compareCases(ours, theirs, kind, name string, cases []ruleCase, limit time.Duration) (int, error) {
+	expected, err := answersOf[ruleResult](theirs, kind, cases, limit)
+	if err != nil {
+		return 0, err
+	}
+	actual, err := answersOf[ruleResult](ours, kind, cases, limit)
+	if err != nil {
+		return 0, err
+	}
+	given, kept, changed, different := 0, 0, 0, 0
+	for i := range cases {
+		given += len(cases[i].Entries)
+		kept += len(expected[i].Entries)
+		contents := map[string]bool{}
+		for _, entry := range cases[i].Entries {
+			contents[entry.Title+"\n"+onlyUTF8(entry.Content)] = true
+		}
+		for _, entry := range expected[i].Entries {
+			if !contents[entry.Title+"\n"+entry.Content] {
+				changed++
+			}
+		}
+		if !reflect.DeepEqual(expected[i], actual[i]) {
+			different++
+			if different <= 20 {
+				text, _ := json.Marshal(cases[i])
+				goes, _ := json.Marshal(expected[i])
+				comes, _ := json.Marshal(actual[i])
+				fmt.Printf("%.20000s\n  Miniflux %.20000s\n  ours     %.20000s\n", text, goes, comes)
+			}
+		}
+	}
+	fmt.Printf("%d %s for %d entries, %d kept by Miniflux and %d changed, %d differ\n", len(cases), name, given, kept, changed, different)
+	return different, nil
+}
+
+// timeForMany is how much time a program has for cases that are small, but many.
+const timeForMany = 5 * time.Minute
+
 // caseSeed has made the cases.
 var caseSeed uint64
 
 // answersOf gives each case to a program as a line, and reads a line for each result.
-func answersOf[Result, Case any](program, kind string, cases []Case) ([]Result, error) {
+func answersOf[Result, Case any](program, kind string, cases []Case, limit time.Duration) ([]Result, error) {
 	var input bytes.Buffer
 	var output, messages lineCounter
 	encoder := json.NewEncoder(&input)
@@ -139,9 +197,10 @@ func answersOf[Result, Case any](program, kind string, cases []Case) ([]Result, 
 		}
 	}
 	command := exec.Command(program, kind)
+	command.Env = append(os.Environ(), "YOUTUBE_EMBED_URL_OVERRIDE=https://videos.example/$1?a=", "INVIDIOUS_INSTANCE=invidious.example")
 	command.Stdin, command.Stdout, command.Stderr = &input, &output, &messages
 	place := func() string { return fmt.Sprintf("seed %d, case %d of the %s", caseSeed, output.count()+1, kind) }
-	if err := runProgram(command, 5*time.Minute, place); err != nil {
+	if err := runProgram(command, limit, place); err != nil {
 		text := messages.text.String()
 		return nil, fmt.Errorf("%s %s: %w: %s", program, kind, err, text[max(0, len(text)-2000):])
 	}
@@ -465,7 +524,7 @@ func (r ruleRandom) ruleCase(now int64) ruleCase {
 	}
 	for range 1 + r.IntN(4) {
 		entry := ruleEntry{
-			Title: r.sentence(6), CommentsURL: r.pick("", "https://site.example/comments"), Content: r.content(), Author: r.pick("", "Ada", "Ada Lovelace", "ada@site.example"), Tags: []string{},
+			Title: r.sentence(6), CommentsURL: r.pick("", "https://site.example/comments"), Content: r.content(), Author: r.pick("", "Ada", "Ada Lovelace", "ada@site.example"), Tags: []string{}, Enclosures: []string{},
 			URL: "https://site.example/" + r.pick("", "a", "b/t", "news?id=1", "a?utm_source=rss&b=2", "a?ref=feeds.example", "%zz", "é"),
 			// Far enough from every age in a rule, so that the time the programs take does not matter.
 			Seconds: now - int64(r.IntN(200)-20)*3600 - 1800,

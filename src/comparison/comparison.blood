@@ -21,6 +21,7 @@ priv struct EntryCase {
     blocklist_rules: str,
     keeplist_rules: str,
     url_rewrite_rules: str,
+    rewrite_rules: str,
     show_reading_time: bool,
     default_reading_speed: i64,
     cjk_reading_speed: i64,
@@ -39,6 +40,7 @@ priv struct CaseEntry {
     content: str,
     author: str,
     tags: Vec<str>,
+    enclosures: Vec<str>,
     seconds: i64,
     nanos: u32,
     reading_time: i64,
@@ -83,13 +85,14 @@ priv fn end_with(parent: u64) needs { std.sys.Process, std.tasks.Tasks } {
 
 priv fn answer() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Failure } {
     let arguments = std.os.args()
-    if arguments.len() != 1 { fail Failure { message: "usage: comparison patterns|entries|trees" } }
+    if arguments.len() != 1 { fail Failure { message: "usage: comparison patterns|entries|contents|trees" } }
     let bytes = std.sys.Stdio.read_all_bytes(MAX_INPUT) catch { std.sys.IoError { .. } => fail Failure { message: "cannot read the cases" } }
     let input = bytes.to_str() catch { std.Malformed { .. } => fail Failure { message: "the cases are no text" } }
+    let videos = miniflux_blood.config.VideoSettings.from_environment() catch { miniflux_blood.config.Failure { message } => fail Failure { message } }
     for line in std.text.lines(input) {
         let result = match arguments[0] {
             "patterns" => std.json.encode(apply_pattern(std.json.decode<PatternCase>(line) catch { std.json.Bad { .. } => fail Failure { message: "no case: $line" } })),
-            "entries" => std.json.encode(apply_rules(std.json.decode<EntryCase>(line) catch { std.json.Bad { .. } => fail Failure { message: "no case: $line" } })),
+            "entries" | "contents" => std.json.encode(apply_rules(std.json.decode<EntryCase>(line) catch { std.json.Bad { .. } => fail Failure { message: "no case: $line" } }, videos, arguments[0] == "contents")),
             "trees" => std.json.encode(search(std.json.decode<TreeCase>(line) catch { std.json.Bad { .. } => fail Failure { message: "no case: $line" } })),
             other => fail Failure { message: "unknown kind of cases: $other" },
         }
@@ -107,31 +110,35 @@ priv fn apply_pattern(case: PatternCase) -> PatternResult {
     PatternResult { is_valid: false, texts: [] }
 }
 
-priv fn apply_rules(case: EntryCase) -> EntryResult needs { std.sys.Clock, std.sys.Stdio } {
+priv fn apply_rules(case: EntryCase, videos: miniflux_blood.config.VideoSettings, only_contents: bool) -> EntryResult needs { std.sys.Clock, std.sys.Stdio } {
     let feed = miniflux_blood.feed.Feed {
         title: "", feed_url: case.feed_url.clone(), site_url: case.site_url.clone(), description: "", language: "", icon_url: "", ttl_minutes: 0,
         entries: [
             miniflux_blood.feed.Entry {
                 hash: "", title: e.title.clone(), url: e.url.clone(), comments_url: e.comments_url.clone(), language: "",
                 published_at: miniflux_blood.date.Moment { seconds: e.seconds, nanos: e.nanos }, content: e.content.clone(), author: e.author.clone(),
-                reading_time: e.reading_time, enclosures: [], tags: e.tags.clone(),
+                reading_time: e.reading_time, enclosures: [miniflux_blood.feed.Enclosure { url: url.clone(), mime_type: "", size: 0 } for url in e.enclosures], tags: e.tags.clone(),
             } for e in case.entries
         ],
     }
-    miniflux_blood.processor.process(mut feed, miniflux_blood.processor.Settings {
+    let content = miniflux_blood.rewrite.ContentSettings {
+        rules: case.rewrite_rules.clone(), youtube_embed_address: videos.youtube_embed_address.clone(), invidious_host: videos.invidious_host.clone(),
+    }
+    if only_contents { miniflux_blood.rewrite.rewrite_entries(mut feed.entries, content) } else { miniflux_blood.processor.process(mut feed, miniflux_blood.processor.Settings {
         rules: miniflux_blood.filter.RuleTexts {
             user_block: case.user_block_filter_entry_rules.clone(), feed_block: case.block_filter_entry_rules.clone(),
             user_keep: case.user_keep_filter_entry_rules.clone(), feed_keep: case.keep_filter_entry_rules.clone(),
             blocklist: case.blocklist_rules.clone(), keeplist: case.keeplist_rules.clone(),
         },
         address_rule: case.url_rewrite_rules.clone(),
+        content,
         opens_new_tab: case.open_external_links_in_new_tab, shows_reading_time: case.show_reading_time,
         reading_speed: case.default_reading_speed, cjk_reading_speed: case.cjk_reading_speed,
-    })
+    }) }
     let entries = [
         CaseEntry {
             title: e.title.clone(), url: e.url.clone(), comments_url: e.comments_url.clone(), content: e.content.clone(), author: e.author.clone(),
-            tags: e.tags.clone(), seconds: e.published_at.seconds, nanos: e.published_at.nanos, reading_time: e.reading_time,
+            tags: e.tags.clone(), enclosures: [file.url.clone() for file in e.enclosures], seconds: e.published_at.seconds, nanos: e.published_at.nanos, reading_time: e.reading_time,
         } for e in feed.entries
     ]
     EntryResult { is_valid_url_rewrite: miniflux_blood.rewrite.is_address_rule(case.url_rewrite_rules), entries }

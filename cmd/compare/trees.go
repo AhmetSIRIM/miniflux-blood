@@ -27,11 +27,11 @@ func compareTrees(ours, theirs string, random ruleRandom) (int, error) {
 	for range cap(cases) {
 		cases = append(cases, random.treeCase())
 	}
-	expected, err := answersOf[treeResult](theirs, "trees", cases)
+	expected, err := answersOf[treeResult](theirs, "trees", cases, timeForMany)
 	if err != nil {
 		return 0, err
 	}
-	actual, err := answersOf[treeResult](ours, "trees", cases)
+	actual, err := answersOf[treeResult](ours, "trees", cases, timeForMany)
 	if err != nil {
 		return 0, err
 	}

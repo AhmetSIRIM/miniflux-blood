@@ -5,11 +5,6 @@ priv fn document_of(text: str) -> Tree fails { Unreadable } {
     Tree.parse(text, mut room)?
 }
 
-priv fn body_of(tree: Tree) -> u64 {
-    for node in tree.nodes() { if tree.is_named(node, "body") { return node } }
-    0
-}
-
 priv fn rewritten(text: str) -> str fails { Unreadable } { document_of(text)?.inner_html(DOCUMENT, 1_000_000) ?? "too long" }
 
 test "a document gets the elements that it left out" {
@@ -26,7 +21,7 @@ test "comments stay where they are" {
         == "<!-- a --><!--b--><html><!--c--><head></head><body><p><!---->d</p></body><!--e--></html><!--f-->"
     for (text, expected) in [("<!--a--!>b", "a"), ("<!--a--", "a"), ("<!--a--!", "a"), ("<!--->", ""), ("<!--a\r\n\0&amp;-->", "a\n\u{fffd}&"), ("</ a>", " a"), ("<?a?>", "?a?")] {
         let tree = document_of("<p>$text")?
-        assert tree.text(tree.first_child(tree.first_child(body_of(tree)))) == expected
+        assert tree.text(tree.first_child(tree.first_child(tree.body() ?? 0))) == expected
     }
 }
 
@@ -36,7 +31,7 @@ test "only a document without a doctype of today has a table in a paragraph" {
         ("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">", false),
     ] {
         let tree = document_of("$doctype<p><table>")?
-        assert tree.is_named(tree.first_child(tree.first_child(body_of(tree))), "table") == is_inside
+        assert tree.is_named(tree.first_child(tree.first_child(tree.body() ?? 0)), "table") == is_inside
     }
 }
 
@@ -66,24 +61,42 @@ test "text inside of an element is read by the rules for that element" {
     ] {
         let tree = document_of(outside)?
         let room = Room {}
-        let context = tree.first_child(body_of(tree))
+        let context = tree.first_child(tree.body() ?? 0)
         for node in tree.parse_inside(text, context, mut room)? { tree.insert(context, node, 0) }
-        assert tree.inner_html(body_of(tree), 1000) == .Some(expected.clone())
+        assert tree.inner_html(tree.body() ?? 0, 1000) == .Some(expected.clone())
     }
+}
+
+test "a changed tree is written as it is now" {
+    let tree = document_of("<b class=a>x<p>y</b>z</p><i>v")?
+    let body = tree.body() ?? 0
+    let bold = tree.first_child(body)
+    // The second element in bold is a copy of the first one, and has to keep its attribute.
+    tree.set_attribute(bold, "class", "\"")
+    tree.set_attribute(bold, "id", "b")
+    tree.detach(tree.last_child(body))
+    let text = tree.new_text("<")
+    let link = tree.new_element("a", [Attribute { name: "href", value: "c" }], [text])
+    tree.insert(body, link, bold)
+    assert tree.inner_html(body, 1000) == .Some("<a href=\"c\">&lt;</a><b class=\"&#34;\" id=\"b\">x</b><p><b class=\"a\">y</b>z</p>")
+    assert tree.text_in(body) == "<xyz"
+    tree.unwrap(bold)
+    tree.replace(link, [tree.new_text("1"), tree.new_text("2")])
+    assert tree.inner_html(body, 1000) == .Some("12x<p><b class=\"a\">y</b>z</p>")
 }
 
 test "HTML that is too long is not written" {
     let tree = document_of("<p title=\"\">&lt;</p>")?
     let size = "<p title=\"\">&lt;</p>".len()
-    assert tree.inner_html(body_of(tree), size) is .Some(_)
-    assert tree.inner_html(body_of(tree), size - 1) is .None
+    assert tree.inner_html(tree.body() ?? 0, size) is .Some(_)
+    assert tree.inner_html(tree.body() ?? 0, size - 1) is .None
 }
 
 test "attributes that come again and again are not copied each time" {
     let html = ""
     for at in 0..1000u64 { html.push("<body a$at=1><html b$at=1>") }
     let tree = document_of(html)?
-    assert tree.attributes(body_of(tree)).len == 1000
+    assert tree.attributes(tree.body() ?? 0).len == 1000
     let copies: u64 = 0
     for list in tree.attributes { copies += list.len() }
     assert copies <= 10_000

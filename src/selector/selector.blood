@@ -23,6 +23,9 @@ pub struct Selector {
     priv parts: u64,
 }
 
+/// A selector that finds nothing.
+pub fn Selector.nothing() -> Selector { Selector { groups: [[]], depth: 1, parts: 0 } }
+
 /// Conditions for an element, and then for others, each with the sign for how it stands to the one before it.
 priv struct Chain { first: Vec<Condition>, rest: Vec<(Relation, Vec<Condition>)> }
 
