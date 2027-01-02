@@ -1,0 +1,44 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.rewrite
+
+test "a rule changes the address of an entry" {
+    provide { std.sys.Host } {
+        for (rule, address, expected) in [
+            ("", "https://example.com/article/123", "https://example.com/article/123"),
+            ("   ", "https://example.com/article/123", "https://example.com/article/123"),
+            ("rewrite(\"^https://example.com/article/(.+)\"|\"https://example.com/full-article/$1\")", "https://example.com/article/123", "https://example.com/full-article/123"),
+            (r#"rewrite("^https://news\.ycombinator\.com/item\?id=(.+)"|"https://hn.algolia.com/api/v1/items/$1")"#, "https://news.ycombinator.com/item?id=12345", "https://hn.algolia.com/api/v1/items/12345"),
+            ("rewrite(\"^https://different.com/(.+)\"|\"https://rewritten.com/$1\")", "https://example.com/article/123", "https://example.com/article/123"),
+            ("rewrite(\"^https://example.com/[invalid\"|\"https://rewritten.com/$1\")", "https://example.com/article/123", "https://example.com/article/123"),
+            ("rewrite(\"invalid format\")", "https://example.com/article/123", "https://example.com/article/123"),
+            ("rewrite(\"^https://example.com/([^/]+)/article/(.+)\"|\"https://example.com/full/$1/story/$2\")", "https://example.com/tech/article/ai-news", "https://example.com/full/tech/story/ai-news"),
+            ("rewrite(\"^https://example.com/(.+)\"|\"https://proxy.example.com/$1\")", "https://example.com/a?param=value&other=123#section", "https://proxy.example.com/a?param=value&other=123#section"),
+            ("rewrite(\"^https://example.com/(.+)\"|\"x\")", "https://example.com/article/123", "x"),
+            ("rewrite(\"^https://example.com/(.+)\"|\"\")", "https://example.com/article/123", "https://example.com/article/123"),
+            ("not-a-rewrite-rule", "https://example.com/article/123", "https://example.com/article/123"),
+            ("rewrite(\"a\"|\"b\"|\"c\")", "a", "a"),
+        ] { assert AddressRule.parse(rule).apply(address) == expected }
+    }
+}
+
+test "addresses that are too long stay as they are" {
+    provide { std.sys.Host } {
+        let rule = AddressRule.parse("rewrite(\"a\"|\"bb\")")
+        assert rule.apply("a".repeat(32 * 1024)) == "b".repeat(64 * 1024)
+        assert rule.apply("a".repeat(32 * 1024 + 1)) == "a".repeat(32 * 1024 + 1)
+        assert AddressRule.parse("rewrite(\"a+\"|\"b\")").apply("a".repeat(64 * 1024 + 1)) == "a".repeat(64 * 1024 + 1)
+    }
+}
+
+test "which rules for addresses are valid" {
+    for rule in ["", "   ", "rewrite(\"^https://example.com/(.+)\"|\"https://rewritten.com/$1\")", "rewrite(\"^https://example.com/(.+)\"|\"x\")"] { assert is_address_rule(rule) }
+    for rule in [
+        "not_a_function(\"find\"|\"replace\")", "^https://example.com/(.+)$", "not-a-rewrite-rule", "rewrite(\"invalid format\")",
+        " rewrite(\"a\"|\"b\")", "rewrite(\"a\"|\"b\") ", "rewrite(\"^https://example.com/[invalid\"|\"https://rewritten.com/$1\")",
+        "rewrite(\"\"|\"b\")", "rewrite(\"a\"|\"\")",
+        "rewrite(\"a\"x\"b\")",
+    ] { assert !is_address_rule(rule) }
+}
