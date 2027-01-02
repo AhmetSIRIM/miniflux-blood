@@ -384,10 +384,11 @@ func (f *feedServer) nextRefreshes() []exchange {
 // refreshesWithTimeZones has dates with the names that the time zones of the settings have for their times, and with others.
 func (f *feedServer) refreshesWithTimeZones() []exchange {
 	r := &refreshing{server: f}
-	const day = 24*3600 + 30
+	// A time in Expires counts in whole minutes, so it has half a minute more. The pause is rounded, and so has none.
+	const day, pause = 24*3600 + 30, 24 * 3600
 	for _, zone := range []string{"GMT", "UTC", "EST", "EDT", "EWT", "LMT", "EET", "EEST", "+03", "+04", "+3", "-05", "PST", "GMT+3", "GMT-10", "GMT+", "GMT+24", "est", "EXAMPLE"} {
 		r.add("Expires in "+zone, 8301, &told{after: map[string]int{"Expires": day}, zone: zone, body: rss("")})
-		r.add("a pause until a time in "+zone, 8301, &told{status: http.StatusTooManyRequests, after: map[string]int{"Retry-After": day}, zone: zone})
+		r.add("a pause until a time in "+zone, 8301, &told{status: http.StatusTooManyRequests, after: map[string]int{"Retry-After": pause}, zone: zone})
 	}
 	return r.exchanges
 }
