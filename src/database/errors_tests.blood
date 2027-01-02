@@ -1,0 +1,16 @@
+namespace miniflux_blood.database
+
+/// Knows one mistake of the database server, and nothing else.
+priv layer StubPg(code: str): sql.pg.Pg {
+    fn begin_with(_options: pg.TxOptions) -> u64 fails { sql.Error } { fail .Internal }
+    fn notify(_channel: str, _payload: str) fails { sql.Error } { fail .Internal }
+    fn stats() -> pool.Stats { pool.Stats { idle: 0, in_use: 0, max_size: 0, hits: 0, misses: 0, evicted_idle: 0, evicted_lifetime: 0, invalidated: 0, rejected_full: 0 } }
+    fn last_server_error() -> Option<pg.ServerError> { .Some(pg.ServerError { severity: "ERROR", code: code.clone(), message: "out of range" }) }
+    fn clear_stmt_caches() {}
+}
+
+test "a value that the server refuses has its message" {
+    for (code, message) in [("22003", "pq: out of range (22003)"), ("23505", "sql: a column has a value that does not fit")] {
+        provide { StubPg(code) } { assert reason(.Decode, "SELECT 1") == message }
+    }
+}

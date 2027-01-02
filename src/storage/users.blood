@@ -392,13 +392,14 @@ pub fn users(zone: str) -> Vec<User> needs { sql.Db, sql.pg.Pg, std.sys.Fs } fai
 pub fn update_user(user: User, password_hash: Option<str>) needs { sql.Db, sql.pg.Pg } fails { Failure } {
     let arguments: Vec<sql.Val> = [sql.text(user.username)]
     if password_hash is .Some(hash) { arguments.push(sql.text(hash)) }
+    // The reading speeds can be too large for their columns. PostgreSQL has another message for a number with 64 bits.
     let settings: Vec<sql.Val> = [
         sql.text(user.theme), sql.text(user.language), sql.text(user.timezone), sql.text(user.entry_direction),
         sql.int(user.entries_per_page), sql.bool(user.keyboard_shortcuts), sql.bool(user.show_reading_time),
         sql.bool(user.entry_swipe), sql.text(user.gesture_nav), sql.text(user.stylesheet), sql.text(user.custom_js),
         sql.text(user.external_font_hosts), sql.text(user.google_id), sql.text(user.openid_connect_id),
-        sql.text(user.display_mode), sql.text(user.entry_order), sql.int(user.default_reading_speed),
-        sql.int(user.cjk_reading_speed), sql.text(user.default_home_page), sql.text(user.categories_sorting_order),
+        sql.text(user.display_mode), sql.text(user.entry_order), sql.text("${user.default_reading_speed}"),
+        sql.text("${user.cjk_reading_speed}"), sql.text(user.default_home_page), sql.text(user.categories_sorting_order),
         sql.bool(user.mark_read_on_view), sql.bool(user.mark_read_on_media_player_completion),
         sql.text(user.media_playback_rate), sql.text(user.block_filter_entry_rules),
         sql.text(user.keep_filter_entry_rules), sql.bool(user.always_open_external_links),

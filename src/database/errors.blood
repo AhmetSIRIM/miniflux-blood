@@ -7,8 +7,8 @@ namespace miniflux_blood.database
 // error of `sql` only has its kind.
 //
 // What this patch affects, side effects included: Of two queries that fail at the same moment, one can get the message of
-// the other. So the message only goes to the log: nothing is decided by it, and no client gets it, although Miniflux
-// sends it with the status 500.
+// the other, and a row that cannot be read can get the one of an earlier value that did not fit. So the message only goes
+// to the log: nothing is decided by it, and no client gets it, although Miniflux sends it with the status 500.
 //
 // Remove this patch when Blood fixes: https://github.com/anomalyco/blood/issues/2528
 
@@ -16,7 +16,11 @@ namespace miniflux_blood.database
 pub fn reason(e: sql.Error, query: str) -> str needs { sql.pg.Pg } {
     match e {
         .Connection | .Timeout | .Busy => "driver: bad connection",
-        .Decode => "sql: a column has a value that does not fit",
+        // This kind stands for the codes that start with 22, and for a row that Blood cannot read.
+        .Decode => match sql.pg.Pg.last_server_error() {
+            .Some(error) if error.code.starts_with("22") => described(.Server(error), query),
+            _ => "sql: a column has a value that does not fit",
+        },
         .NotFound => "sql: no rows in result set",
         _ => match sql.pg.Pg.last_server_error() { .Some(error) => described(.Server(error), query), .None => "sql: $e" },
     }
