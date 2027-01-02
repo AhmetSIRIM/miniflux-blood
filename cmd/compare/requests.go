@@ -423,6 +423,13 @@ func settings(server *feedServer) []setting {
 			{name: "a known one again", request: send("PUT", "/v1/users/1", `{"timezone":"Asia/Kathmandu"}`, key)},
 			{name: "user in the known one", request: get("/v1/users/4", key)},
 		}},
+		{name: "feeds from summers after the years that Blood counts", variables: []string{"TZ=Europe/Berlin"}, prepared: []string{
+			"UPDATE users SET timezone = '<+03>-03' WHERE id = 1101",
+			"UPDATE feeds SET checked_at = '9999-06-01 01:00:00+00', next_check_at = '2255-07-01 01:00:00+00' WHERE id = 8014",
+			"UPDATE feeds SET checked_at = '2300-10-28 00:59:59+00', next_check_at = '2300-10-28 01:00:00+00' WHERE id = 8013",
+		}, exchanges: []exchange{
+			{name: "the last year", request: get("/v1/feeds/8014", readerKey)}, {name: "the end of a summer", request: get("/v1/feeds/8013", readerKey)},
+		}},
 		{name: "base path", variables: []string{"BASE_URL=https://example.org/mini/flux/"}, exchanges: append([]exchange{
 			{name: "healthcheck", request: get("/mini/flux/healthcheck")},
 			{name: "healthcheck at the root", request: get("/healthcheck")},

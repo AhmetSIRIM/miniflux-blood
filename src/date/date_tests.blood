@@ -165,3 +165,23 @@ test "a zone that the system does not know is the one of the computer" {
         assert settled("9999-01-01 00:00:00", .None) == "\"9999-01-01T00:00:00-03:30\" 9999-01-01T00:00:00-03:30:00"
     }
 }
+
+/// One hour east of UTC, and two from April to September.
+priv layer StubSummer: std.sys.Clock needs { std.sys.Clock } {
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let month = std.time.civil_from_days(t.ns.div_floor(86_400_000_000_000)).month
+        if month >= 4 && month <= 9 { 7200 } else { 3600 }
+    }
+    ..
+}
+
+test "summer time does not end with the years that the computer counts" {
+    provide { std.sys.Clock.Fixed, StubSummer } {
+        for year in ["2024", "2254", "2255", "2256", "2300", "2400", "9999"] {
+            for (day, offset) in [("01-01", "+01:00"), ("02-28", "+01:00"), ("03-31", "+01:00"), ("04-02", "+02:00"), ("09-30", "+02:00"), ("10-01", "+01:00"), ("12-31", "+01:00")] {
+                assert settled("$year-$day 12:00:00", .None) == "\"$year-${day}T12:00:00$offset\" $year-${day}T12:00:00$offset:00"
+            }
+        }
+        assert settled("1850-06-01 12:00:00", .None).ends_with("+02:00:00")
+    }
+}
