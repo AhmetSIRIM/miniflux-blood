@@ -315,7 +315,7 @@ priv fn is_late(e: http.ClientError) -> bool { e is .Request { kind: .Timeout { 
 priv fn cause_of(e: http.ClientError) -> Cause {
     match e {
         .Request { kind: .Tls { kind: .BadCert | .UnknownCa | .HostnameMismatch | .Expired, .. }, .. } => .Certificate,
-        .Request { kind: .BodyRead { .. }, .. } => .Silent,
+        .Request { kind: .BodyRead { .. } | .Tls { kind: .Closed, .. }, .. } => .Silent,
         _ => .Other,
     }
 }

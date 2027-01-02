@@ -76,7 +76,7 @@ test "a wrong certificate and a slow server are told from other failures" {
     provide { std.sys.Host } {
         let failures: Vec<(http.RequestError, Cause)> = [
             (.Tls { kind: .BadCert, detail: "x" }, .Certificate), (.Tls { kind: .UnknownCa, detail: "x" }, .Certificate), (.Tls { kind: .HostnameMismatch, detail: "x" }, .Certificate), (.Tls { kind: .Expired, detail: "x" }, .Certificate),
-            (.Tls { kind: .Handshake, detail: "x" }, .Other), (.Timeout { phase: .Total }, .Late), (.BodyRead { detail: "ended" }, .Silent), (.Connect { detail: "refused" }, .Other), (.Dns { host: "x.example", detail: "x" }, .Other),
+            (.Tls { kind: .Handshake, detail: "x" }, .Other), (.Tls { kind: .Closed, detail: "x" }, .Silent), (.Timeout { phase: .Total }, .Late), (.BodyRead { detail: "ended" }, .Silent), (.Connect { detail: "refused" }, .Other), (.Dns { host: "x.example", detail: "x" }, .Other),
         ]
         for (kind, expected) in move failures {
             provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Err { kind })) } { assert (try fetch("https://x.example/")) is .Err(.NoAnswer { cause, .. }) && cause == expected }

@@ -68,7 +68,7 @@ func main() {
 	damaged := flag.Int("damaged", 0, "how many damaged copies to make of each feed")
 	seed := flag.Uint64("seed", 1, "decides how the copies are damaged")
 	database := flag.String("database", "", "the address of a PostgreSQL server: compare the programs as servers there, and not the feeds")
-	port := flag.Int("port", 18081, "the first of the two ports for the servers")
+	port := flag.Int("port", 18081, "the first of the ports in a row for the servers")
 	rules := flag.Bool("rules", false, "compare the rules for entries, and not the feeds")
 	update := flag.Bool("update", false, "store what Miniflux reads from the samples as the expected results")
 	flag.Parse()

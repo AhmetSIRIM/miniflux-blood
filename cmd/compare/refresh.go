@@ -275,6 +275,19 @@ func (f *feedServer) failedRefreshes() []exchange {
 	for _, path := range []string{"/redirects/10", "/redirect-loop", "/hang-up", "/new/silent"} {
 		at(path, f.at(path), deadServer)
 	}
+	for way, name := range []string{"at once", "after the request", "in a record", "by a reset"} {
+		for _, scheme := range []string{"http", "https"} {
+			if scheme == "http" && way == dropInRecord {
+				continue
+			}
+			reason := deadServer
+			if way == dropInRecord {
+				reason = cutAnswer
+			}
+			at(scheme+", the connection ends "+name, scheme+"://"+f.dropping.Addr().String()+"/", reason)
+			r.exchanges[len(r.exchanges)-1].before = func() { f.drop.Store(int64(way)) }
+		}
+	}
 	at("nobody there", "http://127.0.0.1:1/", deadServer)
 	at("no address", "feed", deadServer)
 	at("another server", "https://feeds.example/", needsProxy)

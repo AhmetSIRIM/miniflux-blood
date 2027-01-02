@@ -35,6 +35,9 @@ const contentFeed = `<rss><channel><title>Content</title><link>https://site.exam
 type feedServer struct {
 	plain, secure *httptest.Server
 	names         []string
+	// dropping ends every connection, in the way that drop says.
+	dropping net.Listener
+	drop     atomic.Int64
 	// connections counts who connects to one of the two.
 	connections atomic.Int64
 	// manyRead counts how often a program has read the feed with many entries.
@@ -49,6 +52,44 @@ func (f *feedServer) close() {
 	close(f.stop)
 	f.plain.Close()
 	f.secure.Close()
+	f.dropping.Close()
+}
+
+// Ways to end a connection.
+const (
+	dropAtOnce = iota
+	dropAfterRequest
+	// dropInRecord is in the middle of the start of an answer over TLS.
+	dropInRecord
+	dropByReset
+)
+
+func (f *feedServer) dropAll() {
+	for {
+		accepted, err := f.dropping.Accept()
+		if err != nil {
+			return
+		}
+		connection := accepted.(*net.TCPConn)
+		go func() {
+			defer connection.Close()
+			connection.SetDeadline(time.Now().Add(patience))
+			way := f.drop.Load()
+			if way != dropAtOnce {
+				connection.Read(make([]byte, 64*1024))
+			}
+			switch way {
+			case dropInRecord:
+				connection.Write([]byte{22, 3, 3})
+			case dropByReset:
+				connection.SetLinger(0)
+				return
+			}
+			// The client would get a reset, and not the end, if there were something from it that nobody reads.
+			connection.CloseWrite()
+			io.Copy(io.Discard, connection)
+		}()
+	}
 }
 
 // at returns the address of a path on the server.
@@ -90,8 +131,9 @@ func fullFeed() string {
 		`</channel></rss>`
 }
 
-// serveFeeds starts the server on this port, and one with a certificate that nobody knows on the other port.
-func serveFeeds(port, securePort int) (*feedServer, error) {
+// serveFeeds starts the server on this port, and one with a certificate that nobody knows on the next one. The one after that
+// has a server that ends every connection before it answers.
+func serveFeeds(port int) (*feedServer, error) {
 	f := &feedServer{stop: make(chan struct{})}
 	files, err := filesOfSamples()
 	if err != nil {
@@ -146,10 +188,16 @@ func serveFeeds(port, securePort int) (*feedServer, error) {
 	if f.plain, err = start(port, (*httptest.Server).Start); err != nil {
 		return nil, err
 	}
-	if f.secure, err = start(securePort, (*httptest.Server).StartTLS); err != nil {
+	if f.secure, err = start(port+1, (*httptest.Server).StartTLS); err != nil {
 		f.plain.Close()
 		return nil, err
 	}
+	if f.dropping, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port+2)); err != nil {
+		f.plain.Close()
+		f.secure.Close()
+		return nil, err
+	}
+	go f.dropAll()
 	return f, nil
 }
 
