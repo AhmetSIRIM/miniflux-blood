@@ -40,7 +40,8 @@ pub fn Request.of(request: http.Request) -> Request {
     }
 }
 
-/// How much of a body the server of Go still reads after the answer, to take the next request.
+/// How much of a body the server of Go still reads after the answer, to take the next request. So this is also our limit
+/// for the body of a request for a page that reads none.
 priv const SKIPPED_BODY: u64 = 262_144
 
 /// Whether the next request can follow over the same connection after this much of the body that no page reads.

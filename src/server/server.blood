@@ -17,9 +17,6 @@ priv const MAX_HEAD: u64 = 1_052_672
 /// The number of header lines that Go allows.
 priv const MAX_HEADERS: u64 = 500
 
-/// The largest body of a request for a page that reads none. This is only what Go skips before it answers.
-priv const UNREAD_BODY: u64 = 262_144
-
 /// Stands for the header "Connection" between `response` and `on_send`, because Blood only takes that one in the second.
 priv const CLOSING: str = "X-Closing"
 
@@ -158,7 +155,7 @@ priv fn settings(config: miniflux_blood.config.Config) -> http.ServerConfig {
         max_conns: std.u64.MAX,
         // The end of this wait tells that a client was still connected, so it has to come after `Stop.at`.
         drain_ms: STOP_MILLISECONDS + 20,
-        config: http.Config { max_body: UNREAD_BODY, max_chunked_wire, max_head: MAX_HEAD, max_headers: MAX_HEADERS, idle_ms: milliseconds, write_ms: milliseconds },
+        config: http.Config { max_body: SKIPPED_BODY, max_chunked_wire, max_head: MAX_HEAD, max_headers: MAX_HEADERS, idle_ms: milliseconds, write_ms: milliseconds },
     }
 }
 
@@ -300,13 +297,16 @@ priv layer Front(site: Site): http.Exchange needs { std.Log, std.sys.Clock } {
             }
         }
     }
-    /// Answers before the body comes, so that it is not kept for somebody who did not log in.
+    /// Refuses a body before it comes, or answers without it, so that nobody can fill the memory without a key or a password.
+    /// Whether these are right is only known after the body. The checks of the database take no body at all: Blood can only
+    /// answer here at once or wait for the whole body, and the thread that reads may not wait for the database.
     fn check_head(_meta: http.RequestMeta, request: http.Request) -> http.ExchangeHeadVerdict {
         if request.head.content_length == 0 && !request.head.chunked { return .Proceed }
         let asked = Request.of(request)
         match begin(mut asked, site) {
             .Nothing(reply) => .Reply(response(move reply)),
-            .Check | .Page | .Password => if asked.body_length <= UNREAD_BODY || miniflux_blood.api.reads_body(asked) { .Proceed } else { .Reply(response(plain(413, "Content Too Large"))) },
+            .Check => .Reply(response(too_large())),
+            .Page | .Password => if asked.body_length <= SKIPPED_BODY || miniflux_blood.api.reads_body(asked) { .Proceed } else { .Reply(response(too_large())) },
         }
     }
     /// Gets the paths that the router of Blood refuses, for example those with "..". No page has one.
@@ -344,6 +344,8 @@ priv layer Work(pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site): http.W
         }
     }
 }
+
+priv fn too_large() -> Reply { plain(413, "Content Too Large") }
 
 priv fn response(move reply: Reply) -> http.Response {
     let headers = http.HeaderBuf.new()
