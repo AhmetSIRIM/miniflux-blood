@@ -83,8 +83,8 @@ func (c *comparison) stop(program, name, lock, way string) (outcome, error) {
 	if err != nil {
 		return outcome{}, err
 	}
-	// Every wait below has an end of its own, and the lock only has to be there until then.
-	holding, err := programs.Start(holder, func() string { return "psql" })
+	// The lock has to be there until the migration is over, which can take its time after another wait.
+	holding, err := programs.Start(holder, 3*patience, func() string { return "psql, which locks " + name })
 	if err != nil {
 		return outcome{}, err
 	}
@@ -93,7 +93,7 @@ func (c *comparison) stop(program, name, lock, way string) (outcome, error) {
 		holding.Kill()
 		holding.Wait()
 	}()
-	fmt.Fprintf(input, "BEGIN; %s; SELECT 'locked';\n", lock)
+	fmt.Fprintf(input, "SET lock_timeout = %d; BEGIN; %s; SELECT 'locked';\n", patience.Milliseconds(), lock)
 	if line, err := bufio.NewReader(output).ReadString('\n'); err != nil || strings.TrimSpace(line) != "locked" {
 		return outcome{}, fmt.Errorf("the lock is refused: %q, %w", line, err)
 	}
@@ -102,7 +102,7 @@ func (c *comparison) stop(program, name, lock, way string) (outcome, error) {
 	migration.Env = append(os.Environ(), "DATABASE_URL="+c.addressOf(name))
 	var messages strings.Builder
 	migration.Stdout, migration.Stderr = &messages, &messages
-	migrating, err := programs.Start(migration, func() string { return program })
+	migrating, err := programs.Start(migration, patience, func() string { return program })
 	if err != nil {
 		return outcome{}, err
 	}
@@ -122,7 +122,10 @@ func (c *comparison) stop(program, name, lock, way string) (outcome, error) {
 		}
 	}
 	// The end of a stopped program is always an error, and its code says which one.
-	migrating.Wait()
+	err = migrating.Wait()
+	if _, isExit := errors.AsType[*exec.ExitError](err); err != nil && !isExit {
+		return outcome{}, err
+	}
 	fmt.Fprintln(input, "ROLLBACK;")
 	input.Close()
 	// The server only sees that a program is gone when it writes to it.
@@ -176,7 +179,7 @@ func (c *comparison) compareRandomCuts(rounds int, seed uint64) error {
 			}
 			command := exec.Command(program, "-migrate")
 			command.Env = append(os.Environ(), "DATABASE_URL="+c.addressOf("cut"))
-			migrating, err := programs.Start(command, func() string { return program })
+			migrating, err := programs.Start(command, patience, func() string { return program })
 			if err != nil {
 				return err
 			}

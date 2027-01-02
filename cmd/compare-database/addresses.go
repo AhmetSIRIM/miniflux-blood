@@ -394,7 +394,9 @@ func (c *comparison) compareWaiting(listen string) error {
 				err := programs.Run(command, limit, func() string { return program })
 				_, hasCode := errors.AsType[*exec.ExitError](err)
 				waited, isOver := time.Since(start), err == nil || hasCode
-				if isOver != (try.waits > 0) || waited < try.waits || isOver && command.ProcessState.ExitCode() != 1 {
+				if !isOver && !errors.Is(err, programs.ErrTime) {
+					c.report("%s with %q and a silent server: %v", program, try.setting, err)
+				} else if isOver != (try.waits > 0) || waited < try.waits || isOver && command.ProcessState.ExitCode() != 1 {
 					c.report("%s with %q and a silent server: after %s, %v: %s", program, try.setting, waited, command.ProcessState, message.String())
 				}
 			})

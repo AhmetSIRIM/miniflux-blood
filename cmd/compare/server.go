@@ -89,7 +89,7 @@ func compareServers(ours, theirs, database string, port int) error {
 		{name: "miniflux", program: theirs, address: fmt.Sprintf("127.0.0.1:%d", port)},
 		{name: "ours", program: ours, address: fmt.Sprintf("127.0.0.1:%d", port+1)},
 	}
-	admin, err := sql.Open("postgres", database)
+	admin, err := openStore(database)
 	if err != nil {
 		return err
 	}
@@ -244,6 +244,19 @@ func compareServers(ours, theirs, database string, port int) error {
 	return nil
 }
 
+// openStore connects to a database for queries of this command. None of them waits for a lock without an end.
+func openStore(database string) (*sql.DB, error) {
+	address, err := url.Parse(database)
+	if err != nil {
+		return nil, err
+	}
+	query := address.Query()
+	query.Set("statement_timeout", strconv.FormatInt(patience.Milliseconds(), 10))
+	query.Set("connect_timeout", strconv.Itoa(int(patience.Seconds())))
+	address.RawQuery = query.Encode()
+	return sql.Open("postgres", address.String())
+}
+
 func (s *side) createDatabase(admin *sql.DB, database, name string) error {
 	if _, err := admin.Exec("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)"); err != nil {
 		return err
@@ -257,7 +270,7 @@ func (s *side) createDatabase(admin *sql.DB, database, name string) error {
 	}
 	address.Path = "/" + name
 	s.database = address.String()
-	if s.store, err = sql.Open("postgres", s.database); err != nil {
+	if s.store, err = openStore(s.database); err != nil {
 		return err
 	}
 	if err := s.timeOfDatabase(&s.created); err != nil {
@@ -332,7 +345,7 @@ func (s *side) run(extra []string, log *os.File) error {
 	if !slices.Contains(extra, "LOG_FILE=stdout") {
 		s.command.Stderr = log
 	}
-	running, err := programs.Start(s.command, func() string { return s.name })
+	running, err := programs.Start(s.command, programs.NoLimit, func() string { return s.name })
 	if err != nil {
 		s.command = nil
 		return err

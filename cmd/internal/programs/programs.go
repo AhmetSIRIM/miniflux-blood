@@ -4,6 +4,7 @@ package programs
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -23,8 +24,16 @@ const (
 	MaxMemory = 2 << 30
 	// guardArgument makes a command the guard of another one.
 	guardArgument = "guard-programs"
+	// NoLimit is the limit of a program that somebody else ends, such as a server.
+	NoLimit time.Duration = 0
 	// parentVariable tells the program of src/comparison whom to watch.
 	parentVariable = "COMPARISON_PARENT"
+)
+
+// Why this command has ended a program.
+var (
+	ErrTime   = errors.New("it was not finished in time")
+	ErrMemory = errors.New("it used too much memory")
 )
 
 // name is that of the command, for its messages.
@@ -44,6 +53,7 @@ type Program struct {
 	place func() string
 	// stopped is why this command has ended the program.
 	stopped error
+	timer   *time.Timer
 }
 
 // Watch has to come first in a command with this name. It keeps the programs from using too much memory, and ends them with
@@ -133,7 +143,9 @@ func processesOnce(columns string, ids []int) ([][]string, error) {
 	for _, id := range ids {
 		list = append(list, strconv.Itoa(id))
 	}
-	output, err := exec.Command("ps", "-o", columns, "-p", strings.Join(list, ",")).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "ps", "-o", columns, "-p", strings.Join(list, ",")).Output()
 	// Without any of the processes, ps fails and says nothing.
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok && len(output) == 0 && len(exit.Stderr) == 0 {
 		return nil, nil
@@ -176,7 +188,7 @@ func checkPrograms(parents []int) error {
 			return gone
 		}
 		if p := all.running[id]; p != nil && p.stopped == nil && kibibytes<<10 > MaxMemory {
-			p.end(fmt.Errorf("stopped, because it used more than %d MiB of memory", MaxMemory>>20))
+			p.end(fmt.Errorf("stopped, because %w, more than %d MiB", ErrMemory, MaxMemory>>20))
 		}
 	}
 	return nil
@@ -185,11 +197,20 @@ func checkPrograms(parents []int) error {
 // end stops the program with everything that it has started. The programs have to be locked.
 func (p *Program) end(reason error) {
 	p.stopped = reason
-	syscall.Kill(-p.command.Process.Pid, syscall.SIGKILL)
+	p.signal()
 }
 
-// Start starts a program. place says what the program works on, for the message if it has to be ended.
-func Start(command *exec.Cmd, place func() string) (*Program, error) {
+// signal ends the processes of the program. The number of one that is over can belong to somebody else. The programs have to
+// be locked.
+func (p *Program) signal() {
+	if all.running[p.command.Process.Pid] == p && p.command.Process.Signal(syscall.Signal(0)) == nil {
+		syscall.Kill(-p.command.Process.Pid, syscall.SIGKILL)
+	}
+}
+
+// Start starts a program, which has this much time. place says what the program works on, for the message if it has to be
+// ended.
+func Start(command *exec.Cmd, limit time.Duration, place func() string) (*Program, error) {
 	if command.Env == nil {
 		command.Env = os.Environ()
 	}
@@ -205,12 +226,25 @@ func Start(command *exec.Cmd, place func() string) (*Program, error) {
 	if _, err := fmt.Fprintf(all.guard, "+%d\n", command.Process.Pid); err != nil {
 		p.end(err)
 	}
+	if limit != NoLimit {
+		p.timer = time.AfterFunc(limit, func() {
+			all.Lock()
+			defer all.Unlock()
+			if p.stopped == nil {
+				p.end(fmt.Errorf("stopped, because %w, after %s", ErrTime, limit))
+			}
+		})
+	}
 	return p, nil
 }
 
-// Wait returns when the program has ended, and says what it was working on if this command had to end it.
+// Wait returns when the program has ended. If this command had to end it, the mistake has ErrTime or ErrMemory, and what the
+// program was working on. A program that fails by itself or that Kill has ended gives an exec.ExitError.
 func (p *Program) Wait() error {
 	err := p.command.Wait()
+	if p.timer != nil {
+		p.timer.Stop()
+	}
 	all.Lock()
 	defer all.Unlock()
 	delete(all.running, p.command.Process.Pid)
@@ -226,22 +260,18 @@ func (p *Program) Wait() error {
 }
 
 // Kill ends the program without a reason that its result names.
-func (p *Program) Kill() { syscall.Kill(-p.command.Process.Pid, syscall.SIGKILL) }
+func (p *Program) Kill() {
+	all.Lock()
+	defer all.Unlock()
+	p.signal()
+}
 
 // Run waits for the end of a program, which has this much time.
 func Run(command *exec.Cmd, limit time.Duration, place func() string) error {
-	p, err := Start(command, place)
+	p, err := Start(command, limit, place)
 	if err != nil {
 		return err
 	}
-	timer := time.AfterFunc(limit, func() {
-		all.Lock()
-		defer all.Unlock()
-		if all.running[p.command.Process.Pid] == p && p.stopped == nil {
-			p.end(fmt.Errorf("stopped, because it was not finished after %s", limit))
-		}
-	})
-	defer timer.Stop()
 	return p.Wait()
 }
 
