@@ -17,7 +17,6 @@ priv struct Document {
     description: str = "",
     creator: str = "",
     language: str = "",
-    items: Vec<Item> = [],
 }
 
 priv struct Item {
@@ -31,20 +30,39 @@ priv struct Item {
     language: str = "",
 }
 
-pub fn parse(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
-    read_document(move data)?.feed(setting)
+/// Reads the document twice, because an entry needs what the channel says, and that can come after it.
+pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
+    let document = read_document(data)?
+    let feed = document.feed(setting)
+    let channel_author = miniflux_blood.html.strip_tags(document.creator)
+    let d = reader_of(data)?
+    while batch.wants_more() && d.next_child()? is .Some(element) {
+        if element.name.local != "item" || batch.skips() { d.skip_to_end()?; continue }
+        let item = read_item(mut d)?
+        let entry = item.entry(feed, setting)
+        if item.creator == "" { entry.author = channel_author.clone() }
+        batch.add(move entry)
+    }
+    feed.entries = batch.take()
+    feed
 }
 
-priv fn read_document(move data: Vec<u8>) -> Document fails { miniflux_blood.xml.Error } {
-    let d = miniflux_blood.xml.Decoder.new(move data)
+/// Returns a reader that is behind the start of the outermost element.
+priv fn reader_of(data: [u8]) -> miniflux_blood.xml.Decoder fails { miniflux_blood.xml.Error } {
+    let d = miniflux_blood.xml.Decoder.new(data.to_vec())
     let .Some(root) = d.next_child()? else { fail d.refuse("no element") }
     if root.name.local != "RDF" || !d.is_space(root.name.space, RDF) { fail d.refuse("the document is no RDF") }
+    d
+}
+
+/// Reads everything but the items.
+priv fn read_document(data: [u8]) -> Document fails { miniflux_blood.xml.Error } {
+    let d = reader_of(data)?
     let document = Document {}
     // As in Miniflux, most names count in every namespace.
     while d.next_child()? is .Some(element) {
         match element.name.local {
             "channel" => document.read_channel(mut d)?,
-            "item" => document.items.push(read_item(mut d)?),
             _ => d.skip_to_end()?,
         }
     }
@@ -88,7 +106,7 @@ priv fn read_item(mut d: miniflux_blood.xml.Decoder) -> Item fails { miniflux_bl
 priv fn Document.feed(c: Document, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed {
     let title = miniflux_blood.html.strip_tags(c.title)
     let link = miniflux_blood.text.trim(c.link)
-    let feed = miniflux_blood.feed.Feed {
+    miniflux_blood.feed.Feed {
         title: if title == "" { setting.address.clone() } else { title },
         feed_url: setting.address.clone(),
         site_url: miniflux_blood.url.resolved(setting.address, link, link),
@@ -98,13 +116,6 @@ priv fn Document.feed(c: Document, setting: miniflux_blood.feed.Setting) -> mini
         ttl_minutes: 0,
         entries: [],
     }
-    let channel_author = miniflux_blood.html.strip_tags(c.creator)
-    for item in c.items {
-        let entry = item.entry(feed, setting)
-        if item.creator == "" { entry.author = channel_author.clone() }
-        feed.entries.push(entry)
-    }
-    feed
 }
 
 priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {

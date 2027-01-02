@@ -242,6 +242,16 @@ test "one rule after the other changes all entries, and a site without rules has
     }
 }
 
+test "after a limit, the rules do nothing for the other parts of a feed" {
+    provide { std.sys.Host } {
+        let shop = Workshop.new(ContentSettings { rules: "nl2br" })
+        shop.growth = 4
+        let parts: Vec<Vec<miniflux_blood.feed.Entry>> = [[entry_of("https://a.example/1", "", "a\nb\nc", [])], [entry_of("https://a.example/2", "", "a\nb", [])]]
+        for part in mut parts { shop.rewrite(mut part) }
+        assert parts[0][0].content == "a\nb\nc" && parts[1][0].content == "a\nb"
+    }
+}
+
 test "what is wrong with a rule does not stop the others" {
     provide { std.sys.Host } {
         for (rules, expected) in [

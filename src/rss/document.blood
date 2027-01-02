@@ -45,7 +45,6 @@ priv struct Channel {
     itunes_categories: Vec<str> = [],
     google_play_author: str = "",
     google_play_category: str = "",
-    items: Vec<Item> = [],
 }
 
 priv struct Item {
@@ -82,8 +81,9 @@ priv struct Item {
 /// The text of an author, and the bytes in the element, which can be broken in comments and instructions.
 priv struct Author { text: str = "", markup: Vec<u8> = [] }
 
-priv fn read_channel(move data: Vec<u8>) -> Channel fails { miniflux_blood.xml.Error } {
-    let d = miniflux_blood.xml.Decoder.new(move data, OWN_SPACE)
+/// Returns a reader that is behind the start of the outermost element.
+priv fn reader_of(data: [u8]) -> miniflux_blood.xml.Decoder fails { miniflux_blood.xml.Error } {
+    let d = miniflux_blood.xml.Decoder.new(data.to_vec(), OWN_SPACE)
     while true {
         match d.next()? {
             .Some(.Start { .. }) => break,
@@ -91,11 +91,35 @@ priv fn read_channel(move data: Vec<u8>) -> Channel fails { miniflux_blood.xml.E
             .None => fail d.refuse("no element"),
         }
     }
+    d
+}
+
+priv fn is_own(d: miniflux_blood.xml.Decoder, element: miniflux_blood.xml.Element, name: str) -> bool { element.name.local == name && space_of(d, element.name) == .Rss }
+
+/// Reads everything but the items, and refuses the document if one of them has a mistake.
+priv fn read_channel(data: [u8]) -> Channel fails { miniflux_blood.xml.Error } {
+    let d = reader_of(data)?
     let channel = Channel {}
-    while d.next_child()? is .Some(element) {
-        if space_of(d, element.name) == .Rss && element.name.local == "channel" { channel.read(mut d)? } else { d.skip_to_end()? }
-    }
+    while d.next_child()? is .Some(element) { if is_own(d, element, "channel") { channel.read(mut d)? } else { d.skip_to_end()? } }
     channel
+}
+
+/// Reads one item after the other.
+priv struct ItemReader { reader: miniflux_blood.xml.Decoder, is_in_channel: bool }
+
+pub fn ItemReader.new(data: [u8]) -> ItemReader fails { miniflux_blood.xml.Error } { ItemReader { reader: reader_of(data)?, is_in_channel: false } }
+
+pub fn ItemReader.next(mut i: ItemReader) -> Option<Item> fails { miniflux_blood.xml.Error } {
+    while true {
+        let .Some(element) = i.reader.next_child()? else {
+            if !i.is_in_channel { return .None }
+            i.is_in_channel = false
+            continue
+        }
+        if i.is_in_channel && is_own(i.reader, element, "item") { return .Some(read_item(mut i.reader)?) }
+        if !i.is_in_channel && is_own(i.reader, element, "channel") { i.is_in_channel = true } else { i.reader.skip_to_end()? }
+    }
+    .None
 }
 
 priv fn Channel.read(mut c: Channel, mut d: miniflux_blood.xml.Decoder) fails { miniflux_blood.xml.Error } {
@@ -117,7 +141,7 @@ priv fn Channel.read(mut c: Channel, mut d: miniflux_blood.xml.Decoder) fails { 
                         if part.name.local == "url" { c.image_url = .Some(d.text_to_end()?) } else { d.skip_to_end()? }
                     }
                 },
-                "item" => c.items.push(read_item(mut d)?),
+                "item" => { let _ = read_item(mut d)? },
                 _ => d.skip_to_end()?,
             },
             .DublinCore => match name {

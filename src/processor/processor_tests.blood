@@ -43,6 +43,16 @@ test "the entries of a feed share the limit on the size of their content" {
     }
 }
 
+test "the parts of a feed share its limits" {
+    provide { std.sys.Host } {
+        let parts = [feed_with("https://site.example/a", "some words"), feed_with("https://site.example/b", "some words")]
+        let settings = Settings {}
+        let limits = Limits { shop: miniflux_blood.rewrite.Workshop.new(settings.content), room: miniflux_blood.html.Room { left: 15 } }
+        for part in mut parts { process_part(mut part, settings, mut limits) }
+        assert [part.entries[0].content.clone() for part in parts] == ["some words", ""]
+    }
+}
+
 test "rules see the entries before anything changes them, and the oldest entry comes first" {
     provide { std.sys.Host } {
         let feed = feed_with("https://site.example/b?utm_source=x", "<script>secret</script>two words")

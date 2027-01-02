@@ -7,7 +7,8 @@ priv fn document(inner: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fa
         now: miniflux_blood.date.Moment { seconds: 1_136_214_245 },
         zones: miniflux_blood.date.Zones.load()?,
     }
-    parse(std.bytes.of_str("<r:RDF xmlns:r='$RDF' xmlns='$RSS' xmlns:dc='$DUBLIN_CORE' xmlns:content='$CONTENT'>$inner</r:RDF>"), setting)?
+    let batch = miniflux_blood.feed.Batch.of_all()
+    parse(std.bytes.of_str("<r:RDF xmlns:r='$RDF' xmlns='$RSS' xmlns:dc='$DUBLIN_CORE' xmlns:content='$CONTENT'>$inner</r:RDF>"), setting, mut batch)?
 }
 
 test "items take their site, author and language from the channel" {
@@ -52,7 +53,8 @@ test "another element named RDF is refused" {
     provide { std.sys.Host } {
         let zones = miniflux_blood.date.Zones.load()?
         let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones }
-        let feed: Option<miniflux_blood.feed.Feed> = try parse(std.bytes.of_str("<RDF/>"), setting)
+        let batch = miniflux_blood.feed.Batch.of_all()
+        let feed: Option<miniflux_blood.feed.Feed> = try parse(std.bytes.of_str("<RDF/>"), setting, mut batch)
         assert feed is .None
     }
 }

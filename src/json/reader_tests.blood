@@ -22,11 +22,11 @@ test "the last value for a name counts, unless it is null" {
 
 test "a list that comes again changes the values of the first one" {
     let document = read_document(std.bytes.of_str(r#"{"items": [{"id": "1", "title": "a"}, {"id": "2"}], "items": [{"title": "b"}], "items": [{}, {"title": "c"}]}"#))?
-    let items = ["${item.id}${item.title}" for item in document.items.values()]
+    let items = [if slot.item is .Some(item) { "${item.view().id}${item.view().title}" } else { "" } for slot in document.items.values()]
     assert items == ["1b", "2c"]
     for middle in ["[]", "null"] {
         let document = read_document(std.bytes.of_str("{\"items\": [{\"id\": \"1\"}], \"items\": $middle, \"items\": [{}]}"))?
-        assert document.items.values().len() == 1 && document.items.values()[0].id == ""
+        assert document.items.values().len() == 1 && document.items.values()[0].item is .None
     }
 }
 

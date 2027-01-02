@@ -16,10 +16,11 @@ priv struct Document {
     language: str = "",
     authors: Authors = Authors { names: [] },
     author: Author = Author { name: "" },
-    items: List<Item> = List { slots: [], size: 0 },
+    items: List<Slot> = List { slots: [], size: 0 },
     hubs: List<Hub> = List { slots: [], size: 0 },
 }
 
+@derive(Eq)
 priv struct Item {
     id: str = "",
     url: str = "",
@@ -37,11 +38,17 @@ priv struct Item {
     attachments: List<Attachment> = List { slots: [], size: 0 },
 }
 
+/// An item, or none if it has nothing. A small document can have millions of those.
+priv struct Slot { item: Option<Box<Item>> }
+
+@derive(Eq)
 priv struct Author { name: str }
 
 /// The names of several authors. Some feeds have a single author here, and a list that cannot be read counts as missing.
+@derive(Eq)
 priv struct Authors { names: Vec<str> }
 
+@derive(Eq)
 priv struct Attachment { url: str = "", mime_type: str = "", size: i64 = 0 }
 
 @derive(Copy)
@@ -109,6 +116,16 @@ impl Target for Item {
                 _ => r.skip_value(),
             }
         }
+    }
+}
+
+impl Target for Slot {
+    fn empty() -> Self { Slot { item: .None } }
+    fn fill(mut x: Self, mut r: Reader) fails { Error } {
+        let before = std.mem.take(mut x.item)
+        let item = match move before { .Some(held) => held.into_inner(), .None => Item {} }
+        Target.fill(mut item, mut r)?
+        if item != (Item {}) { x.item = .Some(Box.new(move item)) }
     }
 }
 

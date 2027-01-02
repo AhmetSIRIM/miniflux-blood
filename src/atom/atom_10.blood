@@ -15,7 +15,6 @@ priv struct Feed10 {
     links: Vec<Link> = [],
     authors: Vec<str> = [],
     categories: Vec<str> = [],
-    entries: Vec<Entry10> = [],
 }
 
 priv struct Entry10 {
@@ -33,10 +32,36 @@ priv struct Entry10 {
     groups: Vec<miniflux_blood.media.Media> = [],
 }
 
-pub fn parse_10(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
-    let d = miniflux_blood.xml.Decoder.new(move data)
+/// Reads the document twice, because an entry needs what the feed says, and that can come after it.
+pub fn parse_10(data: [u8], setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
+    let source = read_feed_10(data)?
+    let feed = source.convert(setting)
+    let author = joined(source.authors)
+    let tags = miniflux_blood.feed.sorted_names(source.categories)
+    let (d, _) = reader_of_10(data)?
+    while batch.wants_more() && d.next_child()? is .Some(element) {
+        if element.name.local != "entry" || !d.is_space(element.name.space, ATOM_10) || batch.skips() { d.skip_to_end()?; continue }
+        let entry = read_entry_10(element, mut d)?.convert(feed.site_url, setting)
+        if entry.language == "" { entry.language = source.language.clone() }
+        if entry.author == "" { entry.author = author.clone() }
+        if entry.tags.len() == 0 { entry.tags = tags.clone() }
+        batch.add(move entry)
+    }
+    feed.entries = batch.take()
+    feed
+}
+
+/// Returns a reader that is behind the start of the outermost element, and that element.
+priv fn reader_of_10(data: [u8]) -> (miniflux_blood.xml.Decoder, miniflux_blood.xml.Element) fails { miniflux_blood.xml.Error } {
+    let d = miniflux_blood.xml.Decoder.new(data.to_vec())
     let .Some(root) = d.next_child()? else { fail d.refuse("no element") }
     if root.name.local != "feed" || !d.is_space(root.name.space, ATOM_10) { fail d.refuse("the document is no Atom feed") }
+    (move d, move root)
+}
+
+/// Reads everything but the entries.
+priv fn read_feed_10(data: [u8]) -> Feed10 fails { miniflux_blood.xml.Error } {
+    let (d, root) = reader_of_10(data)?
     let feed = Feed10 { language: language_of(d, root) }
     while d.next_child()? is .Some(element) {
         if !d.is_space(element.name.space, ATOM_10) { d.skip_to_end()?; continue }
@@ -48,11 +73,10 @@ pub fn parse_10(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> min
             "link" => { feed.links.push(link_of(element)); d.skip_to_end()? },
             "author" => feed.authors.push(read_author(mut d)?),
             "category" => { feed.categories.push(category_of(element)); d.skip_to_end()? },
-            "entry" => feed.entries.push(read_entry_10(element, mut d)?),
             _ => d.skip_to_end()?,
         }
     }
-    feed.convert(setting)
+    feed
 }
 
 priv fn read_entry_10(entry_element: miniflux_blood.xml.Element, mut d: miniflux_blood.xml.Decoder) -> Entry10 fails { miniflux_blood.xml.Error } {
@@ -107,16 +131,6 @@ priv fn Feed10.convert(f: Feed10, setting: miniflux_blood.feed.Setting) -> minif
     let title = miniflux_blood.text.from_bytes(f.title.body())
     let icon_url = resolved(site_url, miniflux_blood.text.trim(f.icon), "")
     if icon_url == "" { icon_url = resolved(site_url, miniflux_blood.text.trim(f.logo), "") }
-    let author = joined(f.authors)
-    let tags = miniflux_blood.feed.sorted_names(f.categories)
-    let entries: Vec<miniflux_blood.feed.Entry> = []
-    for item in f.entries {
-        let entry = item.convert(site_url, setting)
-        if entry.language == "" { entry.language = f.language.clone() }
-        if entry.author == "" { entry.author = author.clone() }
-        if entry.tags.len() == 0 { entry.tags = tags.clone() }
-        entries.push(entry)
-    }
     miniflux_blood.feed.Feed {
         title: if title == "" { site_url.clone() } else { title },
         feed_url: resolved(setting.address, own_address(f.links), setting.address),
@@ -125,7 +139,7 @@ priv fn Feed10.convert(f: Feed10, setting: miniflux_blood.feed.Setting) -> minif
         language: f.language.clone(),
         icon_url,
         ttl_minutes: 0,
-        entries,
+        entries: [],
     }
 }
 

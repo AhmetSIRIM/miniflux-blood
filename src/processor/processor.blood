@@ -27,6 +27,17 @@ pub struct Settings {
 pub fn process(mut feed: miniflux_blood.feed.Feed, settings: Settings = Settings {}, move room: miniflux_blood.html.Room = miniflux_blood.html.Room {})
     needs { std.sys.Clock, std.sys.Stdio }
 {
+    let limits = Limits { shop: miniflux_blood.rewrite.Workshop.new(settings.content), room }
+    process_part(mut feed, settings, mut limits)
+}
+
+/// What the work on the entries of one feed can still take.
+pub struct Limits { priv shop: miniflux_blood.rewrite.Workshop, priv room: miniflux_blood.html.Room }
+
+pub fn Limits.new(settings: Settings) -> Limits { Limits { shop: miniflux_blood.rewrite.Workshop.new(settings.content), room: miniflux_blood.html.Room {} } }
+
+/// Does the same for a feed that has a part of its entries.
+pub fn process_part(mut feed: miniflux_blood.feed.Feed, settings: Settings, mut limits: Limits) needs { std.sys.Clock, std.sys.Stdio } {
     let feed_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(feed.feed_url)
     let site_url: Option<miniflux_blood.url.Url> = try miniflux_blood.url.Url.parse(feed.site_url)
     let address_rule = miniflux_blood.rewrite.AddressRule.parse(settings.address_rule)
@@ -46,10 +57,10 @@ pub fn process(mut feed: miniflux_blood.feed.Feed, settings: Settings = Settings
         entry.url = address_rule.apply(entry.url)
         entries.push(move entry)
     }
-    miniflux_blood.rewrite.rewrite_entries(mut entries, settings.content)
+    limits.shop.rewrite(mut entries)
     // The rules can add what is harmful, so nothing may change the content after this.
     for entry in mut entries {
-        entry.content = miniflux_blood.html.sanitize(entry.url, entry.content, mut room, options) catch {
+        entry.content = miniflux_blood.html.sanitize(entry.url, entry.content, mut limits.room, options) catch {
             miniflux_blood.html.Unreadable { reason } => {
                 std.sys.Stdio.eprintln("the content of ${std.json.encode(miniflux_blood.url.redacted(entry.url))} is left out: $reason")
                 ""

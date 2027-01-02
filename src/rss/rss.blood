@@ -5,8 +5,14 @@
 
 namespace miniflux_blood.rss
 
-pub fn parse(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
-    read_channel(move data)?.feed(setting)
+/// Reads the document twice, because an entry needs what the channel says, and that can come after it. All items of a large
+/// channel at once would need much more memory than their entries.
+pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
+    let channel = read_channel(data)?
+    let feed = channel.feed(setting)
+    channel.make_entries(data, feed, setting, mut batch)?
+    feed.entries = batch.take()
+    feed
 }
 
 priv const MINUTE_NS: i64 = 60_000_000_000
@@ -32,7 +38,7 @@ priv fn Channel.feed(c: Channel, setting: miniflux_blood.feed.Setting) -> minifl
     if language == "" { language = miniflux_blood.feed.language_tag(c.dublin_core_language) }
     let ttl: Option<i64> = try std.num.parse_i64(c.ttl)
 
-    let feed = miniflux_blood.feed.Feed {
+    miniflux_blood.feed.Feed {
         title: first_of([miniflux_blood.html.unescape(trim(c.title)), site_url.clone()]),
         feed_url, site_url, language,
         description: trim(c.description),
@@ -41,22 +47,26 @@ priv fn Channel.feed(c: Channel, setting: miniflux_blood.feed.Setting) -> minifl
         ttl_minutes: (ttl ?? 0).wrapping_mul(MINUTE_NS) / MINUTE_NS,
         entries: [],
     }
+}
+
+priv fn Channel.make_entries(c: Channel, data: [u8], feed: miniflux_blood.feed.Feed, setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) fails { miniflux_blood.xml.Error } {
     let channel_author = c.author()
     let channel_tags = tags_of([c.categories.clone(), c.itunes_categories.clone(), [c.google_play_category.clone()]])
     let seen_guids = std.BTreeMap.new<str, bool>()
-    for item in c.items {
-        let entry = item.entry(feed, setting)
+    let items = ItemReader.new(data)?
+    while batch.wants_more() && items.next()? is .Some(item) {
         // Some feeds have the same GUID for all items, and only the first one keeps the hash of the GUID.
+        let is_known = seen_guids.get_cloned(item.guid) is .Some(_)
+        if item.guid != "" && !is_known { seen_guids.insert(item.guid.clone(), true) }
+        if batch.skips() { continue }
+        let entry = item.entry(feed, setting)
         if item.guid != "" {
-            let is_known = seen_guids.get_cloned(item.guid) is .Some(_)
-            seen_guids.insert(item.guid.clone(), true)
             entry.hash = miniflux_blood.feed.sha256(std.bytes.of_str(if is_known { "${item.guid}|${entry.url}" } else { item.guid.clone() }))
         }
         if entry.author == "" { entry.author = channel_author.clone() }
         if entry.tags.len() == 0 { entry.tags = channel_tags.clone() }
-        feed.entries.push(entry)
+        batch.add(move entry)
     }
-    feed
 }
 
 /// The author of items that name none.

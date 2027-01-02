@@ -5,8 +5,12 @@
 /// JSON Feed, in all its versions.
 namespace miniflux_blood.json
 
-pub fn parse(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed fails { Error } {
-    read_document(move data)?.feed(setting)
+pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) -> miniflux_blood.feed.Feed fails { Error } {
+    let document = read_document(data.to_vec())?
+    let feed = document.feed(setting)
+    document.make_entries(feed, setting, mut batch)
+    feed.entries = batch.take()
+    feed
 }
 
 priv fn trim(text: str) -> str { miniflux_blood.text.trim(text) }
@@ -27,7 +31,7 @@ priv fn Document.feed(d: Document, setting: miniflux_blood.feed.Setting) -> mini
     if site_url == "" { site_url = feed_url.clone() }
     site_url = miniflux_blood.url.resolved(setting.address, site_url, site_url)
     let title = trim(d.title)
-    let feed = miniflux_blood.feed.Feed {
+    miniflux_blood.feed.Feed {
         title: if title == "" { site_url.clone() } else { title },
         feed_url: miniflux_blood.url.resolved(setting.address, feed_url, feed_url),
         description: trim(d.description),
@@ -37,12 +41,18 @@ priv fn Document.feed(d: Document, setting: miniflux_blood.feed.Setting) -> mini
         entries: [],
         site_url,
     }
+}
+
+priv fn Document.make_entries(d: Document, feed: miniflux_blood.feed.Feed, setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) {
     // Once for all entries, because a feed can have many of both.
     let authors = [trim(name) for name in d.authors.names]
     authors.push(trim(d.author.name))
     authors = miniflux_blood.feed.sorted_names(authors)
-    for item in d.items.values() { feed.entries.push(item.entry(feed, authors, setting)) }
-    feed
+    for slot in d.items.values() {
+        if !batch.wants_more() { break }
+        if batch.skips() { continue }
+        batch.add(if slot.item is .Some(item) { item.view().entry(feed, authors, setting) } else { Item {}.entry(feed, authors, setting) })
+    }
 }
 
 priv fn Item.entry(item: Item, feed: miniflux_blood.feed.Feed, feed_authors: [str], setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {

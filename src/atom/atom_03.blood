@@ -11,7 +11,6 @@ priv struct Feed03 {
     language: str = "",
     links: Vec<Link> = [],
     author: Person = Person {},
-    entries: Vec<Entry03> = [],
 }
 
 priv struct Entry03 {
@@ -44,9 +43,34 @@ pub fn is_version_03(data: [u8]) -> bool {
 }
 
 /// Reads a feed in Atom 0.3. The outermost element can have any name.
-pub fn parse_03(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
-    let d = miniflux_blood.xml.Decoder.new(move data)
+///
+/// This reads the document twice, because an entry needs what the feed says, and that can come after it.
+pub fn parse_03(data: [u8], setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
+    let source = read_feed_03(data)?
+    let feed = source.convert(setting)
+    let author = source.author.label()
+    let (d, _) = reader_of_03(data)?
+    while batch.wants_more() && d.next_child()? is .Some(element) {
+        if element.name.local != "entry" || !d.is_space(element.name.space, ATOM_03) || batch.skips() { d.skip_to_end()?; continue }
+        let entry = read_entry_03(element, mut d)?.convert(feed.site_url, setting)
+        if entry.language == "" { entry.language = source.language.clone() }
+        if entry.author == "" { entry.author = author.clone() }
+        batch.add(move entry)
+    }
+    feed.entries = batch.take()
+    feed
+}
+
+/// Returns a reader that is behind the start of the outermost element, and that element.
+priv fn reader_of_03(data: [u8]) -> (miniflux_blood.xml.Decoder, miniflux_blood.xml.Element) fails { miniflux_blood.xml.Error } {
+    let d = miniflux_blood.xml.Decoder.new(data.to_vec())
     let .Some(root) = d.next_child()? else { fail d.refuse("no element") }
+    (move d, move root)
+}
+
+/// Reads everything but the entries.
+priv fn read_feed_03(data: [u8]) -> Feed03 fails { miniflux_blood.xml.Error } {
+    let (d, root) = reader_of_03(data)?
     let feed = Feed03 { language: language_of(d, root) }
     while d.next_child()? is .Some(element) {
         if !d.is_space(element.name.space, ATOM_03) { d.skip_to_end()?; continue }
@@ -54,11 +78,10 @@ pub fn parse_03(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> min
             "title" => feed.title.read(element, mut d)?,
             "link" => { feed.links.push(link_of(element)); d.skip_to_end()? },
             "author" => feed.author.read(mut d)?,
-            "entry" => feed.entries.push(read_entry_03(element, mut d)?),
             _ => d.skip_to_end()?,
         }
     }
-    feed.convert(setting)
+    feed
 }
 
 /// As in Miniflux, the elements of an entry count in every namespace.
@@ -104,14 +127,6 @@ priv fn decoded(text: str) -> Vec<u8> {
 priv fn Feed03.convert(f: Feed03, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed {
     let site_url = resolved(setting.address, page_address(f.links), setting.address)
     let title = miniflux_blood.text.from_bytes(f.title.html_03())
-    let author = f.author.label()
-    let entries: Vec<miniflux_blood.feed.Entry> = []
-    for item in f.entries {
-        let entry = item.convert(site_url, setting)
-        if entry.language == "" { entry.language = f.language.clone() }
-        if entry.author == "" { entry.author = author.clone() }
-        entries.push(entry)
-    }
     miniflux_blood.feed.Feed {
         title: if title == "" { site_url.clone() } else { title },
         feed_url: resolved(setting.address, own_address(f.links), setting.address),
@@ -120,7 +135,7 @@ priv fn Feed03.convert(f: Feed03, setting: miniflux_blood.feed.Setting) -> minif
         language: f.language.clone(),
         icon_url: "",
         ttl_minutes: 0,
-        entries,
+        entries: [],
     }
 }
 

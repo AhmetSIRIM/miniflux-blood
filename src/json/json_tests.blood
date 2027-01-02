@@ -7,7 +7,8 @@ priv fn feed_of(document: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } 
         now: miniflux_blood.date.Moment { seconds: 1_136_214_245 },
         zones: miniflux_blood.date.Zones.load()?,
     }
-    parse(std.bytes.of_str(document), setting)?
+    let batch = miniflux_blood.feed.Batch.of_all()
+    parse(std.bytes.of_str(document), setting, mut batch)?
 }
 
 /// Reads an item with [members].

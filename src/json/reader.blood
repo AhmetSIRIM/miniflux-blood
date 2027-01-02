@@ -237,6 +237,7 @@ impl Target for bool {
 }
 
 /// A list as Go fills it. The values behind its end stay in memory, and come back if it grows again.
+@derive(Eq)
 priv struct List<T> {
     slots: Vec<T>,
     size: u64,

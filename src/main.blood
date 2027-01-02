@@ -130,7 +130,8 @@ fn json_of(address: str, videos: miniflux_blood.config.VideoSettings) -> str nee
     }
     let now = miniflux_blood.date.Moment { seconds: std.time.wall_ns().div_floor(1_000_000_000) }
     let setting = miniflux_blood.feed.Setting { address: document.address.clone(), now, zones }
-    let feed = miniflux_blood.parser.parse(document.content.clone(), setting) catch {
+    let batch = miniflux_blood.feed.Batch.of_all()
+    let feed = miniflux_blood.parser.parse(document.content, setting, mut batch) catch {
         miniflux_blood.parser.UnknownFormat {} => fail Failure { message: "the document is no feed in a format that is known" },
         miniflux_blood.json.Error { message } => fail Failure { message },
         miniflux_blood.xml.Error { message, line } => fail Failure { message: "line $line: $message" },

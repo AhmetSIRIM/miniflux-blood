@@ -8,7 +8,8 @@ priv fn channel(inner: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fai
         zones: miniflux_blood.date.Zones.load()?,
     }
     let spaces = "xmlns:atom='http://www.w3.org/2005/Atom' xmlns:itunes='http://www.itunes.com/dtds/podcast-1.0.dtd' xmlns:media='http://search.yahoo.com/mrss/'"
-    parse(std.bytes.of_str("<rss $spaces><channel>$inner</channel></rss>"), setting)?
+    let batch = miniflux_blood.feed.Batch.of_all()
+    parse(std.bytes.of_str("<rss $spaces><channel>$inner</channel></rss>"), setting, mut batch)?
 }
 
 test "links are resolved against the address of the feed" {
@@ -55,7 +56,8 @@ test "the markup of an author is read as bytes" {
         let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
         // The name of an encoding outside of a declaration keeps the reader from leaving broken bytes out.
         let document = b"<!-- encoding='x' --><rss><channel><item><author><?a >\xe2\x82<b>\xac</b>?></author></item></channel></rss>"
-        assert parse(document.to_vec(), setting)?.entries[0].author == "€?>"
+        let batch = miniflux_blood.feed.Batch.of_all()
+        assert parse(document, setting, mut batch)?.entries[0].author == "€?>"
         assert channel("<item><author><![CDATA[<i>A</i> &amp; B]]></author></item>")?.entries[0].author == "A & B"
     }
 }

@@ -12,16 +12,17 @@ pub enum Format { Atom, Json, Rdf, Rss, Unknown }
 @derive(Copy, Eq, Show)
 pub struct UnknownFormat {}
 
-pub fn parse(move data: Vec<u8>, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed
+/// Reads the feed with the entries that the batch takes.
+pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) -> miniflux_blood.feed.Feed
     fails { UnknownFormat, miniflux_blood.json.Error, miniflux_blood.xml.Error }
 {
     match format_of(data) {
-        .Rdf => miniflux_blood.rdf.parse(move data, setting)?,
-        .Rss => miniflux_blood.rss.parse(move data, setting)?,
+        .Rdf => miniflux_blood.rdf.parse(data, setting, mut batch)?,
+        .Rss => miniflux_blood.rss.parse(data, setting, mut batch)?,
         .Atom => {
-            if miniflux_blood.atom.is_version_03(data) { miniflux_blood.atom.parse_03(move data, setting)? } else { miniflux_blood.atom.parse_10(move data, setting)? }
+            if miniflux_blood.atom.is_version_03(data) { miniflux_blood.atom.parse_03(data, setting, mut batch)? } else { miniflux_blood.atom.parse_10(data, setting, mut batch)? }
         },
-        .Json => miniflux_blood.json.parse(move data, setting)?,
+        .Json => miniflux_blood.json.parse(data, setting, mut batch)?,
         .Unknown => fail UnknownFormat {},
     }
 }

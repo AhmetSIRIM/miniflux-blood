@@ -1,0 +1,74 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.handler
+
+/// A document that is read in parts, so that not all of its entries are in the memory at once. They are changed for the user
+/// with the settings.
+priv struct Reading {
+    user_id: i64,
+    document: miniflux_blood.fetch.Document,
+    settings: miniflux_blood.processor.Settings,
+    /// What the work on the entries can still take.
+    limits: miniflux_blood.processor.Limits,
+    zones: miniflux_blood.date.Zones,
+    /// The date of entries that have none.
+    now: miniflux_blood.date.Moment,
+    batch: miniflux_blood.feed.Batch,
+}
+
+/// How many bytes the entries of a part can have before they are changed. The entries of most feeds have less in all.
+priv const MAX_PART_BYTES: u64 = 64 * 1024 * 1024
+
+pub fn Reading.new(move document: miniflux_blood.fetch.Document, user_id: i64, move settings: miniflux_blood.processor.Settings) -> Reading needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let zones = miniflux_blood.date.Zones.load() catch { _ => fail Error.Broken { reason: "cannot read the time zones of the system" } }
+    Reading {
+        user_id, document, limits: miniflux_blood.processor.Limits.new(settings), settings, zones, now: miniflux_blood.date.Moment.of(std.sys.Clock.wall()),
+        batch: miniflux_blood.feed.Batch.new(MAX_PART_BYTES),
+    }
+}
+
+/// Returns the feed with the last entries that were not there yet.
+pub fn Reading.next(mut r: Reading) -> miniflux_blood.feed.Feed needs { std.Log, std.sys.Clock } fails { Error } {
+    let feed = r.parsed()?
+    // What the feed says about its own address does not count.
+    feed.feed_url = r.document.address.clone()
+    provide { WarningsToLog(r.user_id, miniflux_blood.url.redacted(r.document.address)) } { miniflux_blood.processor.process_part(mut feed, r.settings, mut r.limits) }
+    feed
+}
+
+pub fn Reading.is_done(r: Reading) -> bool { r.batch.is_done() }
+
+priv fn Reading.parsed(mut r: Reading) -> miniflux_blood.feed.Feed fails { Error } {
+    let content = r.document.content
+    let setting = miniflux_blood.feed.Setting { address: r.document.address.clone(), now: r.now, zones: r.zones.clone() }
+    miniflux_blood.parser.parse(content, setting, mut r.batch) catch {
+        miniflux_blood.parser.UnknownFormat {} => fail Error.Refused { reason: "parser: unable to detect feed format" },
+        miniflux_blood.json.Error { message } => fail Error.Refused { reason: "${source_of(content)}: $message" },
+        miniflux_blood.xml.Error { message, line } => fail Error.Refused { reason: "${source_of(content)}: line $line: $message" },
+    }
+}
+
+/// What the message about a mistake in a document starts with.
+priv fn source_of(content: [u8]) -> str {
+    match miniflux_blood.parser.format_of(content) {
+        .Atom => if miniflux_blood.atom.is_version_03(content) { "atom: unable to parse Atom 0.3 feed" } else { "atom: unable to parse Atom 1.0 feed" },
+        .Json => "json: unable to parse feed",
+        .Rdf => "rdf: unable to parse feed",
+        .Rss => "rss: unable to parse feed",
+        .Unknown => "",
+    }
+}
+
+/// Brings the warnings of the parts that write them to the standard error into the log of the server, which can be elsewhere
+/// and never waits for its reader.
+priv layer WarningsToLog(user_id: i64, feed_url: str): std.sys.Stdio needs { std.Log } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { warn_about(user_id, feed_url, miniflux_blood.text.from_bytes(bytes)) }
+    fn eprintln(line: str) { warn_about(user_id, feed_url, line) }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn warn_about(user_id: i64, feed_url: str, line: str) needs { std.Log } { std.Log.warn(line, [.Int("user_id", user_id), .Str("feed_url", feed_url)]) }
