@@ -12,18 +12,64 @@ pub enum Format { Atom, Json, Rdf, Rss, Unknown }
 @derive(Copy, Eq, Show)
 pub struct UnknownFormat {}
 
-/// Reads the feed with the entries that the batch takes.
-pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) -> miniflux_blood.feed.Feed
-    fails { UnknownFormat, miniflux_blood.json.Error, miniflux_blood.xml.Error }
+/// A document that was read, in any of the formats.
+pub enum Source {
+    /// What is left while entries are taken.
+    Empty,
+    Atom(miniflux_blood.atom.Source),
+    Json(miniflux_blood.json.Source),
+    Rdf(miniflux_blood.rdf.Source),
+    Rss(miniflux_blood.rss.Source),
+}
+
+pub fn read(data: [u8], setting: miniflux_blood.feed.Setting) -> Source
+    fails { UnknownFormat, miniflux_blood.feed.TooRepetitive, miniflux_blood.json.Error, miniflux_blood.xml.Error }
 {
-    match format_of(data) {
-        .Rdf => miniflux_blood.rdf.parse(data, setting, mut batch)?,
-        .Rss => miniflux_blood.rss.parse(data, setting, mut batch)?,
-        .Atom => {
-            if miniflux_blood.atom.is_version_03(data) { miniflux_blood.atom.parse_03(data, setting, mut batch)? } else { miniflux_blood.atom.parse_10(data, setting, mut batch)? }
-        },
-        .Json => miniflux_blood.json.parse(data, setting, mut batch)?,
+    let source: Source = match format_of(data) {
+        .Rdf => .Rdf(miniflux_blood.rdf.parse(data, setting)?),
+        .Rss => .Rss(miniflux_blood.rss.parse(data, setting)?),
+        .Atom => .Atom(if miniflux_blood.atom.is_version_03(data) { miniflux_blood.atom.parse_03(data, setting)? } else { miniflux_blood.atom.parse_10(data, setting)? }),
+        .Json => .Json(miniflux_blood.json.parse(data, setting)?),
         .Unknown => fail UnknownFormat {},
+    }
+    if source.repeated().is_too_much() { fail miniflux_blood.feed.TooRepetitive {} }
+    source
+}
+
+/// What the document says about the feed, without its entries.
+pub fn Source.feed(s: Source) -> miniflux_blood.feed.Feed {
+    match s { .Atom(known) => known.feed(), .Json(known) => known.feed(), .Rdf(known) => known.feed(), .Rss(known) => known.feed(), .Empty => miniflux_blood.feed.Feed { title: "", feed_url: "", site_url: "", description: "", language: "", icon_url: "", ttl_minutes: 0, entries: [] } }
+}
+
+priv fn Source.repeated(s: Source) -> miniflux_blood.feed.Repeated {
+    match s { .Atom(known) => known.repeated(), .Json(known) => known.repeated(), .Rdf(known) => known.repeated(), .Rss(known) => known.repeated(), .Empty => miniflux_blood.feed.Repeated {} }
+}
+
+pub fn Source.is_done(s: Source) -> bool {
+    match s { .Atom(known) => known.is_done(), .Json(known) => known.is_done(), .Rdf(known) => known.is_done(), .Rss(known) => known.is_done(), .Empty => true }
+}
+
+/// Returns the last entries that were not taken yet, as `miniflux_blood.feed.take_part` does.
+pub fn Source.take_part(mut s: Source, setting: miniflux_blood.feed.Setting, limit: u64) -> Vec<miniflux_blood.feed.Entry> fails { miniflux_blood.feed.Unreadable } {
+    match move std.mem.replace(mut s, .Empty) {
+        .Atom(known) => { let part = miniflux_blood.feed.take_part(mut known, setting, limit)?; s = .Atom(move known); part },
+        .Json(known) => { let part = miniflux_blood.feed.take_part(mut known, setting, limit)?; s = .Json(move known); part },
+        .Rdf(known) => { let part = miniflux_blood.feed.take_part(mut known, setting, limit)?; s = .Rdf(move known); part },
+        .Rss(known) => { let part = miniflux_blood.feed.take_part(mut known, setting, limit)?; s = .Rss(move known); part },
+        .Empty => [],
+    }
+}
+
+/// Reads the feed with all its entries.
+pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Feed
+    fails { UnknownFormat, miniflux_blood.feed.TooRepetitive, miniflux_blood.feed.Unreadable, miniflux_blood.json.Error, miniflux_blood.xml.Error }
+{
+    match move read(data, setting)? {
+        .Atom(known) => miniflux_blood.feed.whole(move known, setting)?,
+        .Json(known) => miniflux_blood.feed.whole(move known, setting)?,
+        .Rdf(known) => miniflux_blood.feed.whole(move known, setting)?,
+        .Rss(known) => miniflux_blood.feed.whole(move known, setting)?,
+        .Empty => fail UnknownFormat {},
     }
 }
 

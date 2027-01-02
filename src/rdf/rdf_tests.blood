@@ -1,14 +1,13 @@
 namespace miniflux_blood.rdf
 
 /// Reads a document with [inner] in it, fetched from https://x.example/dir/feed.
-priv fn document(inner: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fails { miniflux_blood.xml.Error, time.TzError, std.sys.IoError } {
+priv fn document(inner: str) -> miniflux_blood.feed.Feed needs { std.sys.Fs } fails { miniflux_blood.feed.Unreadable, miniflux_blood.xml.Error, time.TzError, std.sys.IoError } {
     let setting = miniflux_blood.feed.Setting {
         address: "https://x.example/dir/feed",
         now: miniflux_blood.date.Moment { seconds: 1_136_214_245 },
         zones: miniflux_blood.date.Zones.load()?,
     }
-    let batch = miniflux_blood.feed.Batch.of_all()
-    parse(std.bytes.of_str("<r:RDF xmlns:r='$RDF' xmlns='$RSS' xmlns:dc='$DUBLIN_CORE' xmlns:content='$CONTENT'>$inner</r:RDF>"), setting, mut batch)?
+    miniflux_blood.feed.whole(parse(std.bytes.of_str("<r:RDF xmlns:r='$RDF' xmlns='$RSS' xmlns:dc='$DUBLIN_CORE' xmlns:content='$CONTENT'>$inner</r:RDF>"), setting)?, setting)?
 }
 
 test "items take their site, author and language from the channel" {
@@ -53,8 +52,7 @@ test "another element named RDF is refused" {
     provide { std.sys.Host } {
         let zones = miniflux_blood.date.Zones.load()?
         let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones }
-        let batch = miniflux_blood.feed.Batch.of_all()
-        let feed: Option<miniflux_blood.feed.Feed> = try parse(std.bytes.of_str("<RDF/>"), setting, mut batch)
-        assert feed is .None
+        let source: Option<Source> = try parse(std.bytes.of_str("<RDF/>"), setting)
+        assert source is .None
     }
 }

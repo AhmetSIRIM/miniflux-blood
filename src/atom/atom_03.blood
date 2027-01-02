@@ -43,34 +43,16 @@ pub fn is_version_03(data: [u8]) -> bool {
 }
 
 /// Reads a feed in Atom 0.3. The outermost element can have any name.
-///
-/// This reads the document twice, because an entry needs what the feed says, and that can come after it.
-pub fn parse_03(data: [u8], setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
-    let source = read_feed_03(data)?
-    let feed = source.convert(setting)
-    let author = source.author.label()
-    let (d, _) = reader_of_03(data)?
-    while batch.wants_more() && d.next_child()? is .Some(element) {
-        if element.name.local != "entry" || !d.is_space(element.name.space, ATOM_03) || batch.skips() { d.skip_to_end()?; continue }
-        let entry = read_entry_03(element, mut d)?.convert(feed.site_url, setting)
-        if entry.language == "" { entry.language = source.language.clone() }
-        if entry.author == "" { entry.author = author.clone() }
-        batch.add(move entry)
-    }
-    feed.entries = batch.take()
-    feed
+pub fn parse_03(data: [u8], setting: miniflux_blood.feed.Setting) -> Source fails { miniflux_blood.xml.Error } {
+    let drafts = Drafts {}
+    let source = read_feed_03(data, mut drafts)?
+    Source { feed: source.convert(setting), author: source.author.label(), tags: [], drafts, is_version_03: true }
 }
 
-/// Returns a reader that is behind the start of the outermost element, and that element.
-priv fn reader_of_03(data: [u8]) -> (miniflux_blood.xml.Decoder, miniflux_blood.xml.Element) fails { miniflux_blood.xml.Error } {
+/// Reads the feed, and keeps its entries in `drafts`.
+priv fn read_feed_03(data: [u8], mut drafts: Drafts) -> Feed03 fails { miniflux_blood.xml.Error } {
     let d = miniflux_blood.xml.Decoder.new(data.to_vec())
     let .Some(root) = d.next_child()? else { fail d.refuse("no element") }
-    (move d, move root)
-}
-
-/// Reads everything but the entries.
-priv fn read_feed_03(data: [u8]) -> Feed03 fails { miniflux_blood.xml.Error } {
-    let (d, root) = reader_of_03(data)?
     let feed = Feed03 { language: language_of(d, root) }
     while d.next_child()? is .Some(element) {
         if !d.is_space(element.name.space, ATOM_03) { d.skip_to_end()?; continue }
@@ -78,6 +60,7 @@ priv fn read_feed_03(data: [u8]) -> Feed03 fails { miniflux_blood.xml.Error } {
             "title" => feed.title.read(element, mut d)?,
             "link" => { feed.links.push(link_of(element)); d.skip_to_end()? },
             "author" => feed.author.read(mut d)?,
+            "entry" => drafts.add(read_entry_03(element, mut d)?.draft()),
             _ => d.skip_to_end()?,
         }
     }
@@ -139,25 +122,13 @@ priv fn Feed03.convert(f: Feed03, setting: miniflux_blood.feed.Setting) -> minif
     }
 }
 
-priv fn Entry03.convert(e: Entry03, site_url: str, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
-    let link = page_address(e.links)
-    let url = resolved(site_url, link, link)
+priv fn Entry03.draft(e: Entry03) -> Draft {
     let content = e.content.html_03()
     if content.len() == 0 { content = e.summary.html_03() }
     let title = e.title.html_03()
     if title.len() == 0 { title = miniflux_blood.html.truncate(content, 100) }
-    let identity = if e.id == "" { link } else { e.id.clone() }
-    miniflux_blood.feed.Entry {
-        hash: if identity == "" { "" } else { miniflux_blood.feed.sha256(identity) },
-        title: if title.len() == 0 { url.clone() } else { miniflux_blood.text.from_bytes(title) },
-        url,
-        comments_url: "",
-        language: e.language.clone(),
-        published_at: setting.first_date([e.issued.clone(), e.modified.clone(), e.created.clone()]),
-        content: miniflux_blood.text.from_bytes(content),
-        author: e.author.label(),
-        reading_time: 0,
-        enclosures: [],
-        tags: [],
+    Draft {
+        id: e.id.clone(), link: page_address(e.links), title: miniflux_blood.text.from_bytes(title), content: miniflux_blood.text.from_bytes(content),
+        language: e.language.clone(), dates: [e.issued.clone(), e.modified.clone(), e.created.clone()], author: e.author.label(),
     }
 }

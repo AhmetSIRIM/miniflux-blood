@@ -8,7 +8,8 @@ namespace miniflux_blood.media
 pub const SPACE: str = "http://search.yahoo.com/mrss/"
 
 /// A file as an element describes it. `size` is not always a number.
-pub struct File { pub address: str, pub mime_type: str, pub size: str }
+@derive(std.Json)
+pub struct File { @std.Json(omit_empty) pub address: str = "", @std.Json(omit_empty) pub mime_type: str = "", @std.Json(omit_empty) pub size: str = "" }
 
 /// What an entry or a group in it has, in the order of the document.
 pub struct Media {

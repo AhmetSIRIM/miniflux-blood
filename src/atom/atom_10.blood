@@ -32,36 +32,19 @@ priv struct Entry10 {
     groups: Vec<miniflux_blood.media.Media> = [],
 }
 
-/// Reads the document twice, because an entry needs what the feed says, and that can come after it.
-pub fn parse_10(data: [u8], setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
-    let source = read_feed_10(data)?
-    let feed = source.convert(setting)
-    let author = joined(source.authors)
-    let tags = miniflux_blood.feed.sorted_names(source.categories)
-    let (d, _) = reader_of_10(data)?
-    while batch.wants_more() && d.next_child()? is .Some(element) {
-        if element.name.local != "entry" || !d.is_space(element.name.space, ATOM_10) || batch.skips() { d.skip_to_end()?; continue }
-        let entry = read_entry_10(element, mut d)?.convert(feed.site_url, setting)
-        if entry.language == "" { entry.language = source.language.clone() }
-        if entry.author == "" { entry.author = author.clone() }
-        if entry.tags.len() == 0 { entry.tags = tags.clone() }
-        batch.add(move entry)
+pub fn parse_10(data: [u8], setting: miniflux_blood.feed.Setting) -> Source fails { miniflux_blood.xml.Error } {
+    let drafts = Drafts {}
+    let source = read_feed_10(data, mut drafts)?
+    Source {
+        feed: source.convert(setting), author: joined(source.authors), tags: miniflux_blood.feed.sorted_names(source.categories), drafts, is_version_03: false,
     }
-    feed.entries = batch.take()
-    feed
 }
 
-/// Returns a reader that is behind the start of the outermost element, and that element.
-priv fn reader_of_10(data: [u8]) -> (miniflux_blood.xml.Decoder, miniflux_blood.xml.Element) fails { miniflux_blood.xml.Error } {
+/// Reads the feed, and keeps its entries in `drafts`.
+priv fn read_feed_10(data: [u8], mut drafts: Drafts) -> Feed10 fails { miniflux_blood.xml.Error } {
     let d = miniflux_blood.xml.Decoder.new(data.to_vec())
     let .Some(root) = d.next_child()? else { fail d.refuse("no element") }
     if root.name.local != "feed" || !d.is_space(root.name.space, ATOM_10) { fail d.refuse("the document is no Atom feed") }
-    (move d, move root)
-}
-
-/// Reads everything but the entries.
-priv fn read_feed_10(data: [u8]) -> Feed10 fails { miniflux_blood.xml.Error } {
-    let (d, root) = reader_of_10(data)?
     let feed = Feed10 { language: language_of(d, root) }
     while d.next_child()? is .Some(element) {
         if !d.is_space(element.name.space, ATOM_10) { d.skip_to_end()?; continue }
@@ -73,6 +56,7 @@ priv fn read_feed_10(data: [u8]) -> Feed10 fails { miniflux_blood.xml.Error } {
             "link" => { feed.links.push(link_of(element)); d.skip_to_end()? },
             "author" => feed.authors.push(read_author(mut d)?),
             "category" => { feed.categories.push(category_of(element)); d.skip_to_end()? },
+            "entry" => drafts.add(read_entry_10(element, mut d)?.draft()),
             _ => d.skip_to_end()?,
         }
     }
@@ -145,29 +129,26 @@ priv fn Feed10.convert(f: Feed10, setting: miniflux_blood.feed.Setting) -> minif
 
 priv fn joined(authors: [str]) -> str { std.text.join(miniflux_blood.feed.sorted_names(authors), ", ") }
 
-priv fn Entry10.convert(e: Entry10, site_url: str, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
-    let link = page_address(e.links)
-    let url = resolved(site_url, link, link)
-    if url == "" { url = if miniflux_blood.url.is_absolute(e.id) { e.id.clone() } else { site_url.clone() } }
+priv fn Entry10.draft(e: Entry10) -> Draft {
     let content = e.content.body()
     if content.len() == 0 { content = e.summary.body() }
     if content.len() == 0 { content = std.bytes.of_str(e.media_description()) }
     let title = e.title.title()
     if title.len() == 0 { title = miniflux_blood.html.truncate(content, 100) }
-    let identity = if e.id == "" { link } else { e.id.clone() }
-    miniflux_blood.feed.Entry {
-        hash: if identity == "" { "" } else { miniflux_blood.feed.sha256(identity) },
-        title: if title.len() == 0 { url.clone() } else { miniflux_blood.text.from_bytes(title) },
-        url,
-        comments_url: e.comments_address(),
-        language: e.language.clone(),
-        published_at: setting.first_date([e.published.clone(), e.updated.clone()]),
-        content: miniflux_blood.text.from_bytes(content),
-        author: joined(e.authors),
-        reading_time: 0,
-        enclosures: e.enclosures(site_url),
-        tags: miniflux_blood.feed.sorted_names(e.categories),
+    let draft = Draft {
+        id: e.id.clone(), link: page_address(e.links), title: miniflux_blood.text.from_bytes(title), content: miniflux_blood.text.from_bytes(content), comments_url: e.comments_address(),
+        language: e.language.clone(), dates: [e.published.clone(), e.updated.clone()], author: joined(e.authors), tags: miniflux_blood.feed.sorted_names(e.categories),
     }
+    for file in e.media.thumbnails { draft.thumbnails.push(file.clone()) }
+    for group in e.groups { for file in group.thumbnails { draft.thumbnails.push(file.clone()) } }
+    for link in e.links {
+        if std.text.eq_fold(link.relation, "enclosure") { draft.files.push(miniflux_blood.media.File { address: link.address.clone(), mime_type: link.mime_type.clone(), size: link.size.clone() }) }
+    }
+    for file in e.media.contents { draft.files.push(file.clone()) }
+    for group in e.groups { for file in group.contents { draft.files.push(file.clone()) } }
+    for file in e.media.peer_links { draft.files.push(file.clone()) }
+    for group in e.groups { for file in group.peer_links { draft.files.push(file.clone()) } }
+    draft
 }
 
 priv fn Entry10.media_description(e: Entry10) -> str {
@@ -185,28 +166,4 @@ priv fn Entry10.comments_address(e: Entry10) -> str {
         return if miniflux_blood.url.is_absolute(address) { address } else { "" }
     }
     ""
-}
-
-priv fn Entry10.enclosures(e: Entry10, site_url: str) -> Vec<miniflux_blood.feed.Enclosure> {
-    let out = miniflux_blood.media.Files.new()
-    add_thumbnails(mut out, e.media, site_url)
-    for group in e.groups { add_thumbnails(mut out, group, site_url) }
-    for link in e.links {
-        if !std.text.eq_fold(link.relation, "enclosure") { continue }
-        out.add_all([miniflux_blood.media.File { address: link.address.clone(), mime_type: link.mime_type.clone(), size: link.size.clone() }], site_url)
-    }
-    out.add_all(e.media.contents, site_url)
-    for group in e.groups { out.add_all(group.contents, site_url) }
-    out.add_all(e.media.peer_links, site_url)
-    for group in e.groups { out.add_all(group.peer_links, site_url) }
-    out.all.clone()
-}
-
-/// As in Miniflux, only the address in the document tells whether a thumbnail is known, so a relative one can come twice.
-priv fn add_thumbnails(mut out: miniflux_blood.media.Files, media: miniflux_blood.media.Media, site_url: str) {
-    for file in media.thumbnails {
-        let address = miniflux_blood.text.trim(file.address)
-        let url = resolved(site_url, address, "")
-        if url != "" && !out.has(address) { out.add(file, url) }
-    }
 }

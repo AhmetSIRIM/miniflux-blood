@@ -1,0 +1,94 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.atom
+
+/// A feed of any version that was read, and its entries.
+pub struct Source {
+    priv feed: miniflux_blood.feed.Feed,
+    /// For entries that have none.
+    priv author: str,
+    priv tags: Vec<str>,
+    priv drafts: Drafts,
+    priv is_version_03: bool,
+}
+
+/// The entries of a feed so far.
+priv struct Drafts {
+    pile: miniflux_blood.feed.Pile = miniflux_blood.feed.Pile.new(),
+    /// How many files they have.
+    files: u64 = 0,
+}
+
+pub fn Drafts.add(mut drafts: Drafts, draft: Draft) {
+    drafts.files += draft.thumbnails.len() + draft.files.len()
+    drafts.pile.push(draft)
+}
+
+/// What an entry says, as far as that does not depend on its feed.
+@derive(std.Json)
+priv struct Draft {
+    @std.Json(omit_empty) id: str = "",
+    /// The address of its page, as the feed has it.
+    @std.Json(omit_empty) link: str = "",
+    @std.Json(omit_empty) title: str = "",
+    @std.Json(omit_empty) content: str = "",
+    @std.Json(omit_empty) comments_url: str = "",
+    @std.Json(omit_empty) language: str = "",
+    /// The first one that can be read counts.
+    @std.Json(omit_empty) dates: Vec<str> = [],
+    @std.Json(omit_empty) author: str = "",
+    @std.Json(omit_empty) tags: Vec<str> = [],
+    @std.Json(omit_empty) thumbnails: Vec<miniflux_blood.media.File> = [],
+    @std.Json(omit_empty) files: Vec<miniflux_blood.media.File> = [],
+}
+
+impl miniflux_blood.feed.Supply for Source {
+    fn feed(x: Self) -> miniflux_blood.feed.Feed { x.feed.clone() }
+    fn repeated(x: Self) -> miniflux_blood.feed.Repeated {
+        // An entry without an address has the one of the site, also as its title.
+        let per_entry = x.author.len() + miniflux_blood.feed.bytes_of(x.tags) + x.feed.language.len() + 2 * x.feed.site_url.len()
+        miniflux_blood.feed.Repeated { entries: x.drafts.pile.len(), files: x.drafts.files, per_entry, per_file: x.feed.site_url.len() }
+    }
+    fn is_done(x: Self) -> bool { x.drafts.pile.len() == 0 }
+    fn next(mut x: Self, setting: miniflux_blood.feed.Setting) -> Option<miniflux_blood.feed.Entry> fails { miniflux_blood.feed.Unreadable } {
+        let draft: Option<Draft> = x.drafts.pile.pop()?
+        let .Some(draft) = draft else { return .None }
+        .Some(x.entry(draft, setting))
+    }
+}
+
+priv fn Source.entry(s: Source, draft: Draft, setting: miniflux_blood.feed.Setting) -> miniflux_blood.feed.Entry {
+    let site_url = s.feed.site_url.clone()
+    let url = resolved(site_url, draft.link, draft.link)
+    if url == "" && !s.is_version_03 { url = if miniflux_blood.url.is_absolute(draft.id) { draft.id.clone() } else { site_url } }
+    let identity = if draft.id == "" { draft.link.clone() } else { draft.id.clone() }
+    miniflux_blood.feed.Entry {
+        hash: if identity == "" { "" } else { miniflux_blood.feed.sha256(identity) },
+        title: if draft.title == "" { url.clone() } else { draft.title.clone() },
+        url,
+        comments_url: draft.comments_url.clone(),
+        language: if draft.language == "" { s.feed.language.clone() } else { draft.language.clone() },
+        published_at: setting.first_date(draft.dates),
+        content: draft.content.clone(),
+        author: if draft.author == "" { s.author.clone() } else { draft.author.clone() },
+        reading_time: 0,
+        enclosures: draft.enclosures(s.feed.site_url),
+        tags: if draft.tags.len() == 0 { s.tags.clone() } else { draft.tags.clone() },
+    }
+}
+
+/// The files of the entry, each address once.
+///
+/// As in Miniflux, only the address in the document tells whether a thumbnail is known, so a relative one can come twice.
+priv fn Draft.enclosures(draft: Draft, site_url: str) -> Vec<miniflux_blood.feed.Enclosure> {
+    let out = miniflux_blood.media.Files.new()
+    for file in draft.thumbnails {
+        let address = miniflux_blood.text.trim(file.address)
+        let url = resolved(site_url, address, "")
+        if url != "" && !out.has(address) { out.add(file, url) }
+    }
+    out.add_all(draft.files, site_url)
+    out.all.clone()
+}

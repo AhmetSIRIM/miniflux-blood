@@ -16,7 +16,7 @@ priv struct Document {
     language: str = "",
     authors: Authors = Authors { names: [] },
     author: Author = Author { name: "" },
-    items: List<Slot> = List { slots: [], size: 0 },
+    items: Items = Items {},
     hubs: List<Hub> = List { slots: [], size: 0 },
 }
 
@@ -38,8 +38,19 @@ priv struct Item {
     attachments: List<Attachment> = List { slots: [], size: 0 },
 }
 
-/// An item, or none if it has nothing. A small document can have millions of those.
-priv struct Slot { item: Option<Box<Item>> }
+/// Where the items are in the document. A small document can have millions of them, so they are only read into the memory when
+/// they are needed.
+priv struct Items {
+    /// Where each item starts.
+    starts: Vec<u64> = [],
+    /// If there is more than one list, an item can have a later value that changes it: the number of the item, and where the
+    /// value starts.
+    changes: Vec<(u64, u64)> = [],
+    /// How many items the last list has. The others stay for the next list, as in `List`.
+    size: u64 = 0,
+    /// How many files all items have, of all lists.
+    files: u64 = 0,
+}
 
 @derive(Eq)
 priv struct Author { name: str }
@@ -54,10 +65,10 @@ priv struct Attachment { url: str = "", mime_type: str = "", size: i64 = 0 }
 @derive(Copy)
 priv struct Hub {}
 
-priv fn read_document(move data: Vec<u8>) -> Document fails { Error } {
-    let r = Reader.new(move data)?
+priv fn read_document(mut r: Reader) -> Document fails { Error } {
     let document = Document {}
     Target.fill(mut document, mut r)?
+    document.items.finish()
     document
 }
 
@@ -119,14 +130,42 @@ impl Target for Item {
     }
 }
 
-impl Target for Slot {
-    fn empty() -> Self { Slot { item: .None } }
+impl Target for Items {
+    fn empty() -> Self { Items {} }
     fn fill(mut x: Self, mut r: Reader) fails { Error } {
-        let before = std.mem.take(mut x.item)
-        let item = match move before { .Some(held) => held.into_inner(), .None => Item {} }
-        Target.fill(mut item, mut r)?
-        if item != (Item {}) { x.item = .Some(Box.new(move item)) }
+        x.size = 0
+        if r.starts_with('[')? {
+            while r.has_next() {
+                if x.size == x.starts.len() { x.starts.push(r.at) } else { x.changes.push((x.size, r.at)) }
+                let item = Item {}
+                Target.fill(mut item, mut r)?
+                x.files += item.attachments.size
+                x.size += 1
+            }
+        }
+        if x.size == 0 { x = Items {} }
     }
+}
+
+/// Leaves only the items of the last list, and sorts what changes them for `pop`.
+priv fn Items.finish(mut items: Items) {
+    let size = items.size
+    items.starts.truncate(size)
+    items.changes = [(number, start) for (number, start) in items.changes if number < size]
+    items.changes.sort()
+}
+
+/// Reads the last item and takes it out. It has been read before without a mistake.
+pub fn Items.pop(mut items: Items, mut r: Reader) -> Option<Item> fails { Error } {
+    let .Ok(start) = try items.starts.pop() else { return .None }
+    let starts: Vec<u64> = [start]
+    let from = items.changes.len()
+    while from > 0 && items.changes[from - 1].0 == items.starts.len() { from -= 1 }
+    for at in from..items.changes.len() { starts.push(items.changes[at].1) }
+    items.changes.truncate(from)
+    let item = Item {}
+    for start in starts { r.at = start; Target.fill(mut item, mut r)? }
+    .Some(move item)
 }
 
 impl Target for Author {

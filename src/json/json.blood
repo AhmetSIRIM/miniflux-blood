@@ -5,12 +5,36 @@
 /// JSON Feed, in all its versions.
 namespace miniflux_blood.json
 
-pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) -> miniflux_blood.feed.Feed fails { Error } {
-    let document = read_document(data.to_vec())?
-    let feed = document.feed(setting)
-    document.make_entries(feed, setting, mut batch)
-    feed.entries = batch.take()
-    feed
+pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting) -> Source fails { Error } {
+    let reader = Reader.new(data.to_vec())?
+    let document = read_document(mut reader)?
+    let authors = [trim(name) for name in document.authors.names]
+    authors.push(trim(document.author.name))
+    Source { feed: document.feed(setting), authors: miniflux_blood.feed.sorted_names(authors), reader, items: document.items }
+}
+
+/// A document that was read, except for its items.
+pub struct Source {
+    priv feed: miniflux_blood.feed.Feed,
+    /// For all items.
+    priv authors: Vec<str>,
+    priv reader: Reader,
+    priv items: Items,
+}
+
+impl miniflux_blood.feed.Supply for Source {
+    fn feed(x: Self) -> miniflux_blood.feed.Feed { x.feed.clone() }
+    fn repeated(x: Self) -> miniflux_blood.feed.Repeated {
+        // An item without an address has the one of the site as its title.
+        let per_entry = miniflux_blood.feed.bytes_of(x.authors) + x.feed.language.len() + 2 * x.feed.site_url.len()
+        miniflux_blood.feed.Repeated { entries: x.items.size, files: x.items.files, per_entry, per_file: x.feed.site_url.len() }
+    }
+    fn is_done(x: Self) -> bool { x.items.starts.len() == 0 }
+    fn next(mut x: Self, setting: miniflux_blood.feed.Setting) -> Option<miniflux_blood.feed.Entry> fails { miniflux_blood.feed.Unreadable } {
+        let item = x.items.pop(mut x.reader) catch { Error { .. } => fail miniflux_blood.feed.Unreadable {} }
+        let .Some(item) = item else { return .None }
+        .Some(item.entry(x.feed, x.authors, setting))
+    }
 }
 
 priv fn trim(text: str) -> str { miniflux_blood.text.trim(text) }
@@ -40,18 +64,6 @@ priv fn Document.feed(d: Document, setting: miniflux_blood.feed.Setting) -> mini
         ttl_minutes: 0,
         entries: [],
         site_url,
-    }
-}
-
-priv fn Document.make_entries(d: Document, feed: miniflux_blood.feed.Feed, setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) {
-    // Once for all entries, because a feed can have many of both.
-    let authors = [trim(name) for name in d.authors.names]
-    authors.push(trim(d.author.name))
-    authors = miniflux_blood.feed.sorted_names(authors)
-    for slot in d.items.values() {
-        if !batch.wants_more() { break }
-        if batch.skips() { continue }
-        batch.add(if slot.item is .Some(item) { item.view().entry(feed, authors, setting) } else { Item {}.entry(feed, authors, setting) })
     }
 }
 

@@ -9,8 +9,7 @@ test "samples give what Miniflux reads from them" {
             let name = file.name[0..file.name.find(".")?].clone()
             count += 1
             let setting = miniflux_blood.feed.Setting { address: "http://127.0.0.1:18080/feeds/${file.name}", now, zones: miniflux_blood.date.Zones.load()? }
-            let batch = miniflux_blood.feed.Batch.of_all()
-            let actual = parse(std.sys.Fs.read("testdata/feeds/${file.name}")?, setting, mut batch)?
+            let actual = parse(std.sys.Fs.read("testdata/feeds/${file.name}")?, setting)?
             miniflux_blood.processor.process(mut actual)
             // The stored results say "now" where the feed has no date.
             let stored = std.sys.Fs.read_text("testdata/feeds/$name.json")?.replace("\"now\"", "\"${now.text()}\"")
@@ -53,9 +52,8 @@ test "damaged feeds are read or refused, and never crash the program" (seed: u64
             let at = t.pick(data.len())
             if t.pick(8) == 0 { data.truncate(at + 1) } else { data[at] = t.pick(256).to_u8() }
         }
-        let batch = miniflux_blood.feed.Batch.of_all()
-        match try miniflux_blood.rss.parse(data, setting, mut batch) {
-            .Ok(feed) => { for entry in feed.entries { assert entry.hash.len() == 64 && entry.title != "" } },
+        match try miniflux_blood.rss.parse(data, setting) {
+            .Ok(source) => { for entry in miniflux_blood.feed.whole(move source, setting)?.entries { assert entry.hash.len() == 64 && entry.title != "" } },
             .Err(e) => assert e.message != "",
         }
         let _ = format_of(data)
@@ -72,8 +70,7 @@ test "damaged feeds of the other formats never crash the program" (seed: u64, mu
             let at = t.pick(data.len())
             if t.pick(8) == 0 { data.truncate(at + 1) } else { data[at] = t.pick(256).to_u8() }
         }
-        let batch = miniflux_blood.feed.Batch.of_all()
-        let _: Option<miniflux_blood.feed.Feed> = try parse(data, setting, mut batch)
+        let _: Option<miniflux_blood.feed.Feed> = try parse(data, setting)
     }
 }
 
@@ -94,9 +91,8 @@ test "an empty entry of a document needs little more memory than the entry that 
         let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
         let count: u64 = 5000
         for (format, document) in documents_with(count) {
-            let batch = miniflux_blood.feed.Batch.of_all()
             let before = std.perf.heap_bytes()
-            let feed = parse(std.bytes.of_str(document), setting, mut batch)?
+            let feed = parse(std.bytes.of_str(document), setting)?
             let per_entry = (std.perf.heap_bytes() - before) / count
             assert feed.entries.len() == count
             // This also counts what was given back, such as a list before it grew.
@@ -111,20 +107,68 @@ test "the parts of a document have all entries in the same order" {
         let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
         for name in ["blog.xml", "harbour.xml", "library.xml", "notes.jsonfeed", "podcast.xml", "workshop.xml"] {
             let data = std.sys.Fs.read("testdata/feeds/$name")?
-            let all = miniflux_blood.feed.Batch.of_all()
-            let expected = parse(data, setting, mut all)?
-            assert all.is_done()
-            for limit in [0u64, 1500, 3000] {
-                let batch = miniflux_blood.feed.Batch.new(limit)
+            let expected = parse(data, setting)?
+            for limit in [1u64, 1500, 3000] {
+                let source = read(data, setting)?
                 let entries: Vec<miniflux_blood.feed.Entry> = []
-                while !batch.is_done() {
-                    let part = parse(data, setting, mut batch)?
-                    assert limit > 0 || part.entries.len() == 1
-                    for entry in entries { part.entries.push(entry.clone()) }
-                    entries = part.entries
+                while !source.is_done() {
+                    let part = source.take_part(setting, limit)?
+                    assert limit > 1 || part.len() == 1
+                    for entry in entries { part.push(entry.clone()) }
+                    entries = part
                 }
                 assert entries == expected.entries
             }
+        }
+    }
+}
+
+/// A document of each format, whose feed has a long text that all its entries get. The last one has it in its address.
+priv fn repetitive(text: str, count: u64) -> Vec<str> {
+    let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    [
+        "<rss><channel><managingEditor>$text</managingEditor>${"<item/>".repeat(count)}</channel></rss>",
+        "<r:RDF xmlns:r=\"$rdf\"><channel><creator xmlns=\"http://purl.org/dc/elements/1.1/\">$text</creator></channel>${"<item/>".repeat(count)}</r:RDF>",
+        "<feed xmlns=\"http://www.w3.org/2005/Atom\"><category term=\"$text\"/>${"<entry/>".repeat(count)}</feed>",
+        "<feed version=\"0.3\" xmlns=\"http://purl.org/atom/ns#\"><author><name>$text</name></author>${"<entry/>".repeat(count)}</feed>",
+        "{\"authors\":[{\"name\":\"$text\"}],\"items\":[{}${",{}".repeat(count - 1)}]}",
+        "{\"home_page_url\":\"https://x.example/$text/\",\"items\":[{\"attachments\":[{\"url\":\"a\"}${",{\"url\":\"a\"}".repeat(count - 1)}]}]}",
+    ]
+}
+
+test "a long text of the feed can only be repeated as often as there is room for it" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let text = "x".repeat(1_000_000)
+        for document in repetitive(text, 130) { let _ = read(std.bytes.of_str(document), setting)? }
+        for document in repetitive(text, 140) {
+            let outcome = try { let _ = read(std.bytes.of_str(document), setting)?; "read" } catch {
+                miniflux_blood.feed.TooRepetitive {} => "refused",
+                UnknownFormat {} => "unknown",
+                miniflux_blood.json.Error { message } | miniflux_blood.xml.Error { message, .. } => message,
+            }
+            assert outcome == "refused"
+        }
+        // Short texts have no limit, because they grow with the document.
+        for document in repetitive("x".repeat(100), 20_000) { let _ = read(std.bytes.of_str(document), setting)? }
+    }
+}
+
+/// How much memory is asked for to read a document and to take its entries one by one, also if it is given back at once.
+priv fn bytes_to_read(document: str, setting: miniflux_blood.feed.Setting) -> u64 fails { miniflux_blood.feed.TooRepetitive, miniflux_blood.feed.Unreadable, miniflux_blood.json.Error, miniflux_blood.xml.Error, UnknownFormat } {
+    let before = std.perf.heap_bytes()
+    let source = read(std.bytes.of_str(document), setting)?
+    while !source.is_done() { let _ = source.take_part(setting, 1)? }
+    std.perf.heap_bytes() - before
+}
+
+test "the work for a document grows with its size, however many parts it has" {
+    provide { std.sys.Host } {
+        let setting = miniflux_blood.feed.Setting { address: "https://x.example", now: miniflux_blood.date.Moment { seconds: 0 }, zones: miniflux_blood.date.Zones.load()? }
+        let (short, long) = (repetitive("x".repeat(1000), 200), repetitive("x".repeat(1000), 800))
+        for at in 0..short.len() {
+            let (bytes, four_times) = (bytes_to_read(short[at], setting)?, bytes_to_read(long[at], setting)?)
+            assert "$at: ${four_times < 5 * bytes}" == "$at: true"
         }
     }
 }

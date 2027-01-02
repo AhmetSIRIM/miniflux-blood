@@ -19,32 +19,46 @@ priv struct Document {
     language: str = "",
 }
 
+@derive(std.Json)
 priv struct Item {
-    title: str = "",
-    dublin_core_title: str = "",
-    link: str = "",
-    description: str = "",
-    content: str = "",
-    creator: str = "",
-    date: str = "",
-    language: str = "",
+    @std.Json(omit_empty) title: str = "",
+    @std.Json(omit_empty) dublin_core_title: str = "",
+    @std.Json(omit_empty) link: str = "",
+    @std.Json(omit_empty) description: str = "",
+    @std.Json(omit_empty) content: str = "",
+    @std.Json(omit_empty) creator: str = "",
+    @std.Json(omit_empty) date: str = "",
+    @std.Json(omit_empty) language: str = "",
 }
 
-/// Reads the document twice, because an entry needs what the channel says, and that can come after it.
-pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting, mut batch: miniflux_blood.feed.Batch) -> miniflux_blood.feed.Feed fails { miniflux_blood.xml.Error } {
-    let document = read_document(data)?
-    let feed = document.feed(setting)
-    let channel_author = miniflux_blood.html.strip_tags(document.creator)
-    let d = reader_of(data)?
-    while batch.wants_more() && d.next_child()? is .Some(element) {
-        if element.name.local != "item" || batch.skips() { d.skip_to_end()?; continue }
-        let item = read_item(mut d)?
-        let entry = item.entry(feed, setting)
-        if item.creator == "" { entry.author = channel_author.clone() }
-        batch.add(move entry)
+pub fn parse(data: [u8], setting: miniflux_blood.feed.Setting) -> Source fails { miniflux_blood.xml.Error } {
+    let pile = miniflux_blood.feed.Pile.new()
+    let document = read_document(data, mut pile)?
+    Source { feed: document.feed(setting), author: miniflux_blood.html.strip_tags(document.creator), pile }
+}
+
+/// A document that was read, and its items.
+pub struct Source {
+    priv feed: miniflux_blood.feed.Feed,
+    /// For items that have none.
+    priv author: str,
+    priv pile: miniflux_blood.feed.Pile,
+}
+
+impl miniflux_blood.feed.Supply for Source {
+    fn feed(x: Self) -> miniflux_blood.feed.Feed { x.feed.clone() }
+    fn repeated(x: Self) -> miniflux_blood.feed.Repeated {
+        // An item without a link has the one of the site, also as its title.
+        miniflux_blood.feed.Repeated { entries: x.pile.len(), per_entry: x.author.len() + x.feed.language.len() + 2 * x.feed.site_url.len() }
     }
-    feed.entries = batch.take()
-    feed
+    fn is_done(x: Self) -> bool { x.pile.len() == 0 }
+    fn next(mut x: Self, setting: miniflux_blood.feed.Setting) -> Option<miniflux_blood.feed.Entry> fails { miniflux_blood.feed.Unreadable } {
+        let item: Option<Item> = x.pile.pop()?
+        let .Some(item) = item else { return .None }
+        let entry = item.entry(x.feed, setting)
+        if item.creator == "" { entry.author = x.author.clone() }
+        .Some(move entry)
+    }
 }
 
 /// Returns a reader that is behind the start of the outermost element.
@@ -55,14 +69,15 @@ priv fn reader_of(data: [u8]) -> miniflux_blood.xml.Decoder fails { miniflux_blo
     d
 }
 
-/// Reads everything but the items.
-priv fn read_document(data: [u8]) -> Document fails { miniflux_blood.xml.Error } {
+/// Reads the document, and puts its items on the pile.
+priv fn read_document(data: [u8], mut pile: miniflux_blood.feed.Pile) -> Document fails { miniflux_blood.xml.Error } {
     let d = reader_of(data)?
     let document = Document {}
     // As in Miniflux, most names count in every namespace.
     while d.next_child()? is .Some(element) {
         match element.name.local {
             "channel" => document.read_channel(mut d)?,
+            "item" => pile.push(read_item(mut d)?),
             _ => d.skip_to_end()?,
         }
     }

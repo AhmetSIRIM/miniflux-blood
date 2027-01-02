@@ -4,18 +4,20 @@
 
 namespace miniflux_blood.handler
 
-/// A document that is read in parts, so that not all of its entries are in the memory at once. They are changed for the user
-/// with the settings.
+/// A document whose entries are made in parts, so that not all of them are in the memory at once. They are changed for the
+/// user with the settings.
 priv struct Reading {
     user_id: i64,
+    /// Without its content after that was read.
     document: miniflux_blood.fetch.Document,
     settings: miniflux_blood.processor.Settings,
     /// What the work on the entries can still take.
     limits: miniflux_blood.processor.Limits,
-    zones: miniflux_blood.date.Zones,
-    /// The date of entries that have none.
-    now: miniflux_blood.date.Moment,
-    batch: miniflux_blood.feed.Batch,
+    setting: miniflux_blood.feed.Setting,
+    /// How many bytes a part can have.
+    part_bytes: u64 = MAX_PART_BYTES,
+    /// None before the first part.
+    source: Option<miniflux_blood.parser.Source> = .None,
 }
 
 /// How many bytes the entries of a part can have before they are changed. The entries of most feeds have less in all.
@@ -23,31 +25,34 @@ priv const MAX_PART_BYTES: u64 = 64 * 1024 * 1024
 
 pub fn Reading.new(move document: miniflux_blood.fetch.Document, user_id: i64, move settings: miniflux_blood.processor.Settings) -> Reading needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let zones = miniflux_blood.date.Zones.load() catch { _ => fail Error.Broken { reason: "cannot read the time zones of the system" } }
-    Reading {
-        user_id, document, limits: miniflux_blood.processor.Limits.new(settings), settings, zones, now: miniflux_blood.date.Moment.of(std.sys.Clock.wall()),
-        batch: miniflux_blood.feed.Batch.new(MAX_PART_BYTES),
-    }
+    let setting = miniflux_blood.feed.Setting { address: document.address.clone(), now: miniflux_blood.date.Moment.of(std.sys.Clock.wall()), zones }
+    Reading { user_id, document, limits: miniflux_blood.processor.Limits.new(settings), settings, setting }
 }
 
 /// Returns the feed with the last entries that were not there yet.
 pub fn Reading.next(mut r: Reading) -> miniflux_blood.feed.Feed needs { std.Log, std.sys.Clock } fails { Error } {
-    let feed = r.parsed()?
+    let source = match move std.mem.take(mut r.source) { .Some(source) => source, .None => r.read()? }
+    let feed = source.feed()
+    feed.entries = source.take_part(r.setting, r.part_bytes) catch { miniflux_blood.feed.Unreadable {} => fail Error.Broken { reason: miniflux_blood.feed.UNREADABLE } }
+    r.source = .Some(move source)
     // What the feed says about its own address does not count.
     feed.feed_url = r.document.address.clone()
     provide { WarningsToLog(r.user_id, miniflux_blood.url.redacted(r.document.address)) } { miniflux_blood.processor.process_part(mut feed, r.settings, mut r.limits) }
     feed
 }
 
-pub fn Reading.is_done(r: Reading) -> bool { r.batch.is_done() }
+pub fn Reading.is_done(r: Reading) -> bool { if r.source is .Some(source) { source.is_done() } else { false } }
 
-priv fn Reading.parsed(mut r: Reading) -> miniflux_blood.feed.Feed fails { Error } {
+priv fn Reading.read(mut r: Reading) -> miniflux_blood.parser.Source fails { Error } {
     let content = r.document.content
-    let setting = miniflux_blood.feed.Setting { address: r.document.address.clone(), now: r.now, zones: r.zones.clone() }
-    miniflux_blood.parser.parse(content, setting, mut r.batch) catch {
+    let source = miniflux_blood.parser.read(content, r.setting) catch {
         miniflux_blood.parser.UnknownFormat {} => fail Error.Refused { reason: "parser: unable to detect feed format" },
+        miniflux_blood.feed.TooRepetitive {} => fail Error.Refused { reason: "${source_of(content)}: ${miniflux_blood.feed.TOO_REPETITIVE}" },
         miniflux_blood.json.Error { message } => fail Error.Refused { reason: "${source_of(content)}: $message" },
         miniflux_blood.xml.Error { message, line } => fail Error.Refused { reason: "${source_of(content)}: line $line: $message" },
     }
+    r.document.content = []
+    source
 }
 
 /// What the message about a mistake in a document starts with.

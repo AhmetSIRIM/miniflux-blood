@@ -1,0 +1,111 @@
+namespace miniflux_blood.feed
+
+/// A document that was read, and gives its entries one by one.
+///
+/// A small document can have millions of entries, so they are only made when they are needed. The last one comes first,
+/// because the oldest entry of a feed is stored first.
+pub trait Supply {
+    /// What the document says about the feed, without its entries.
+    fn feed(x: Self) -> Feed
+    /// How much of the texts of the feed comes again in its entries.
+    fn repeated(x: Self) -> Repeated
+    fn is_done(x: Self) -> bool
+    /// Returns the last entry that was not taken yet.
+    fn next(mut x: Self, setting: Setting) -> Option<Entry> fails { Unreadable }
+}
+
+/// The texts of a feed that are also in its entries.
+@derive(Copy)
+pub struct Repeated {
+    /// How many entries the document has, and how many files all of them have together.
+    pub entries: u64 = 0,
+    pub files: u64 = 0,
+    /// How many bytes each of both can take from the feed.
+    pub per_entry: u64 = 0,
+    pub per_file: u64 = 0,
+}
+
+/// The entries of a feed would need far more memory than the document that they are in.
+@derive(Copy, Eq, Show)
+pub struct TooRepetitive {}
+
+pub const TOO_REPETITIVE: str = "the entries repeat too much of what the feed says about itself"
+
+/// How many bytes an entry or a file can take from its feed without any limit. Most feeds have less.
+priv const FREE_BYTES: u64 = 256
+
+/// How many bytes more than that all of them together can take. A document with a text of a million bytes and a million
+/// entries would need a million times as much memory as it has itself.
+priv const MAX_REPEATED_BYTES: u64 = 128 * 1024 * 1024
+
+/// Whether the entries of a feed would need far more memory than the document that they are in.
+pub fn Repeated.is_too_much(r: Repeated) -> bool {
+    let for_entries = std.u64.saturating_mul(r.entries, std.u64.saturating_sub(r.per_entry, FREE_BYTES))
+    let for_files = std.u64.saturating_mul(r.files, std.u64.saturating_sub(r.per_file, FREE_BYTES))
+    std.u64.saturating_add(for_entries, for_files) > MAX_REPEATED_BYTES
+}
+
+/// The feed with all its entries.
+pub fn whole<S: Supply>(move supply: S, setting: Setting) -> Feed fails { Unreadable } {
+    let feed = supply.feed()
+    feed.entries = take_part(mut supply, setting, std.u64.MAX)?
+    feed
+}
+
+/// How many bytes of the memory the names need.
+pub fn bytes_of(names: [str]) -> u64 {
+    let bytes: u64 = 0
+    for name in names { bytes += std.mem.size_of<str>() + name.len() }
+    bytes
+}
+
+/// Takes the last entries that were not taken yet, in the order of the document. They end with the one that makes them reach
+/// `limit`, which is a number of bytes.
+pub fn take_part<S: Supply>(mut supply: S, setting: Setting, limit: u64) -> Vec<Entry> fails { Unreadable } {
+    let entries: Vec<Entry> = []
+    let bytes: u64 = 0
+    while bytes < limit && supply.next(setting)? is .Some(entry) {
+        bytes += entry.bytes()
+        entries.push(move entry)
+    }
+    entries.reverse()
+    entries
+}
+
+/// How many bytes of the memory the entry needs.
+priv fn Entry.bytes(e: Entry) -> u64 {
+    let bytes = std.mem.size_of<Entry>() + e.hash.len() + e.title.len() + e.url.len() + e.comments_url.len() + e.language.len() + e.content.len() + e.author.len() + bytes_of(e.tags)
+    for file in e.enclosures { bytes += std.mem.size_of<Enclosure>() + file.url.len() + file.mime_type.len() }
+    bytes
+}
+
+/// An entry that was read once could not be read again.
+@derive(Copy)
+pub struct Unreadable {}
+
+pub const UNREADABLE: str = "an entry could not be read again"
+
+/// What a document says about its entries, in few bytes for each.
+pub struct Pile { priv text: Vec<u8> = [], priv starts: Vec<u64> = [] }
+
+pub fn Pile.new() -> Pile { Pile {} }
+
+pub fn Pile.len(p: Pile) -> u64 { p.starts.len() }
+
+pub fn Pile.push<T: std.Json>(mut p: Pile, x: T) {
+    p.starts.push(p.text.len())
+    let text = std.json.encode(x)
+    if text != NOTHING { p.text.append_copy(std.bytes.of_str(text)) }
+}
+
+/// Takes the last one.
+pub fn Pile.pop<T: std.Json>(mut p: Pile) -> Option<T> fails { Unreadable } {
+    let .Ok(start) = try p.starts.pop() else { return .None }
+    if start == p.text.len() { p.text.append_copy(std.bytes.of_str(NOTHING)) }
+    let x: T = std.json.decode_bytes(p.text.view_of()[start..p.text.len()]) catch { std.json.Bad { .. } => fail Unreadable {} }
+    p.text.truncate(start)
+    .Some(move x)
+}
+
+/// What stands for an entry about which the document says nothing.
+priv const NOTHING: str = "{}"
