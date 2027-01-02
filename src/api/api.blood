@@ -124,8 +124,8 @@ priv fn page_for(request: miniflux_blood.server.Request, body: [u8], site: minif
             return match page {
                 .Version => version(request, site),
                 .CurrentUser => free.with_permit(1) { current_user(request, user.id) },
-                .AllUsers => free.with_permit(1) { all_users(request, user) },
-                .OneUser => free.with_permit(1) { one_user(request, user) },
+                .AllUsers => all_users(request, user, free),
+                .OneUser => one_user(request, user, free),
                 // Those with a body read it, and can compute the hash of a password. Nobody should wait for a connection meanwhile.
                 .NewUser => new_user(request, body, site, user, free),
                 .ChangedUser => changed_user(request, body, site, user, free),

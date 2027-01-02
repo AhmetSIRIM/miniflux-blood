@@ -49,8 +49,8 @@ priv const DUMMY_HASH: str = "$$2a$$10$$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad
 
 pub fn user_by_id(id: i64) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } { fetch_user(BY_ID, sql.int(id))? }
 
-/// Returns the user with the time of the last login in the time zone.
-pub fn user_in_zone(id: i64, zone: str) -> Option<User> needs { sql.Db, sql.pg.Pg, std.sys.Fs } fails { Failure } {
+/// Returns the user with the time of the last login in the time zone, or in the one of the database without one.
+pub fn user_in_zone(id: i64, zone: Option<time.TimeZone>) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
     let .Some(user) = raw_user(BY_ID, sql.int(id))? else { return .None }
     user.settle_in(zone)?
     .Some(user)
@@ -202,15 +202,14 @@ priv fn User.settle(mut user: User) fails { Failure } {
     if user.last_login_at is .Some(at) { user.last_login_at = .Some(time_of(at)?) }
 }
 
-/// The same with the time of the last login in the time zone. One that the system does not know changes nothing.
-priv fn User.settle_in(mut user: User, zone: str) needs { std.sys.Fs } fails { Failure } {
+/// The same with the time of the last login in the time zone. Without one it stays as it is.
+priv fn User.settle_in(mut user: User, zone: Option<time.TimeZone>) fails { Failure } {
     let login = user.last_login_at.clone()
     user.settle()?
-    if login is .Some(at) {
+    if login is .Some(at) && zone is .Some(there) {
         // The shortest form of an offset is "+02", and the longest one has minutes and seconds too.
         let padded = "$at${":00:00"[0..9 - std.num.min(at.len() - offset_at(at), 9)]}"
-        let there = miniflux_blood.date.in_zone(padded, zone)
-        if there is .Some(_) { user.last_login_at = there }
+        if miniflux_blood.date.in_zone(padded, there) is .Some(local) { user.last_login_at = .Some(local) }
     }
 }
 
@@ -349,7 +348,7 @@ priv fn add_user(wanted: NewUser) -> User needs { sql.Db, sql.pg.Pg } fails { Fa
 }
 
 /// Returns all users, with the times of their last logins in the time zone.
-pub fn users(zone: str) -> Vec<User> needs { sql.Db, sql.pg.Pg, std.sys.Fs } fails { Failure } {
+pub fn users(zone: Option<time.TimeZone>) -> Vec<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
     let query = r"
 		SELECT
 			id,

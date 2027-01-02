@@ -122,15 +122,15 @@ test "the version has the fields of Miniflux in their order" {
 }
 
 /// A user as the database gives it.
-priv fn row_of_user(id: i64, is_admin: bool) -> sql.Rows {
+priv fn row_of_user(id: i64, is_admin: bool, zone: str = "UTC", login: sql.Val = sql.null()) -> sql.Rows {
     let (columns, items): (Vec<str>, Vec<sql.Val>) = ([], [])
     for name in [
         "username", "theme", "language", "timezone", "entry_direction", "gesture_nav", "stylesheet", "custom_js", "external_font_hosts", "google_id", "openid_connect_id", "display_mode", "entry_order", "default_home_page",
         "categories_sorting_order", "block_filter_entry_rules", "keep_filter_entry_rules",
-    ] { columns.push(name.clone()); items.push(sql.text(if name == "timezone" { "UTC" } else { "text" })) }
+    ] { columns.push(name.clone()); items.push(sql.text(if name == "timezone" { zone } else { "text" })) }
     for name in ["keyboard_shortcuts", "show_reading_time", "entry_swipe", "mark_read_on_view", "mark_read_on_media_player_completion", "always_open_external_links", "open_external_links_in_new_tab"] { columns.push(name.clone()); items.push(sql.bool(true)) }
     for name in ["entries_per_page", "default_reading_speed", "cjk_reading_speed"] { columns.push(name.clone()); items.push(sql.int(100)) }
-    for (name, value) in [("id", sql.int(id)), ("is_admin", sql.bool(is_admin)), ("media_playback_rate", sql.text("1")), ("last_login_at", sql.null())] { columns.push(name.clone()); items.push(value.clone()) }
+    for (name, value) in [("id", sql.int(id)), ("is_admin", sql.bool(is_admin)), ("media_playback_rate", sql.text("1")), ("last_login_at", login.clone())] { columns.push(name.clone()); items.push(value.clone()) }
     sql.Rows { columns, items: [sql.Record { vals: items }] }
 }
 
@@ -219,6 +219,36 @@ test "only pages that read a body refuse one that is too long" {
             for megabytes in ["1", "15"] { assert early_answer(asked, site([("HTTP_SERVER_MAX_BODY_SIZE", megabytes.clone())])) is .Some(_) == refuses }
             asked.body_length = 1_048_576
             assert early_answer(asked, site([])) is .None
+        }
+    }
+}
+
+/// Gives the file of a time zone once, and only while nobody holds the one connection to the database.
+priv layer SaboteurFs(free: std.sync.Semaphore, unread: std.sync.Semaphore): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path.ends_with("/Kathmandu") && (free.available_permits() == 0 || !unread.try_acquire_one()) { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.resolve(path)?
+    }
+    ..
+}
+
+/// The answer to an administrator in Kathmandu when the database then gives these users.
+priv fn users_with(path: str, move found: sql.Rows, free: view std.sync.Semaphore, unread: view std.sync.Semaphore) -> str needs { std.sys.Fs } {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed, SaboteurFs(free, unread) } {
+        sql.RecorderCtrl.push_rows(row_of_user(1, true, "Asia/Kathmandu"))
+        for _ in 0..2 { sql.RecorderCtrl.push_exec(1) }
+        sql.RecorderCtrl.push_rows(found)
+        miniflux_blood.text.from_bytes(answer(request("GET", path, [("X-Auth-Token", "key")]), [], site([]), free).body)
+    }
+}
+
+test "the time zone is read once, and nobody waits for a connection meanwhile" {
+    provide { std.sys.Host } {
+        for (path, count) in [("/v1/users", 3u64), ("/v1/users/2", 1)] {
+            let rows = row_of_user(2, false, "UTC", sql.text("2024-07-01 21:30:00+00"))
+            for _ in 1..count { rows.items.push(rows.items[0].clone()) }
+            let text = users_with(path, rows, std.sync.Semaphore.new(1), std.sync.Semaphore.new(1))
+            assert text.split("2024-07-02T03:15:00+05:45").len() == count + 1
         }
     }
 }

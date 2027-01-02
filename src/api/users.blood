@@ -31,19 +31,26 @@ priv fn current_user(request: miniflux_blood.server.Request, user_id: i64) -> mi
     user_reply(request, known_user(request, user_id))
 }
 
-priv fn all_users(request: miniflux_blood.server.Request, caller: miniflux_blood.storage.User) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Fs } {
+priv fn all_users(request: miniflux_blood.server.Request, caller: miniflux_blood.storage.User, free: std.sync.Semaphore) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Fs } {
     if !caller.is_admin { return miniflux_blood.server.forbidden(request) }
-    let users = match try miniflux_blood.storage.users(caller.timezone) { .Ok(users) => users, .Err(failure) => return miniflux_blood.server.server_error(request, failure.message) }
+    let zone = miniflux_blood.date.zone(caller.timezone)
+    let found = free.with_permit(1) { try miniflux_blood.storage.users(zone) }
+    let users = match move found { .Ok(users) => users, .Err(failure) => return miniflux_blood.server.server_error(request, failure.message) }
     miniflux_blood.server.json(request, 200, miniflux_blood.json_output.encode(users))
 }
 
 /// Finds a user by its id, or by its name if the path has no number there.
-priv fn one_user(request: miniflux_blood.server.Request, caller: miniflux_blood.storage.User) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Fs } {
+priv fn one_user(request: miniflux_blood.server.Request, caller: miniflux_blood.storage.User, free: std.sync.Semaphore) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Fs } {
     if !caller.is_admin { return miniflux_blood.server.forbidden(request) }
     let id = id_in(request)
-    // Miniflux leaves the time of the last login as it is for a user that it finds by name.
-    if id == 0 { return user_reply(request, found_user(request, try miniflux_blood.storage.user_by_name(part_of(request)))) }
-    user_reply(request, found_user(request, try miniflux_blood.storage.user_in_zone(id, caller.timezone)))
+    if id == 0 {
+        // Miniflux leaves the time of the last login as it is for a user that it finds by name.
+        let found = free.with_permit(1) { try miniflux_blood.storage.user_by_name(part_of(request)) }
+        return user_reply(request, found_user(request, move found))
+    }
+    let zone = miniflux_blood.date.zone(caller.timezone)
+    let found = free.with_permit(1) { try miniflux_blood.storage.user_in_zone(id, zone) }
+    user_reply(request, found_user(request, move found))
 }
 
 priv fn new_user(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, caller: miniflux_blood.storage.User, free: std.sync.Semaphore) -> miniflux_blood.server.Reply

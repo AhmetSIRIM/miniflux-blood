@@ -145,12 +145,14 @@ priv fn Moment.text_at(m: Moment, offset: i64) -> str {
     out
 }
 
+/// Reads the file of a time zone, or returns none if the system does not know it.
+pub fn zone(name: str) -> Option<time.TimeZone> needs { std.sys.Fs } { try time.load_system(name) }
+
 /// Writes a date such as "2024-07-01 21:30:00.25+02:00:00" in RFC 3339 as the time that it is in a time zone, or returns
-/// none if one of them is not known.
-pub fn in_zone(text: str, name: str) -> Option<str> needs { std.sys.Fs } {
+/// none if it is no date.
+pub fn in_zone(text: str, zone: time.TimeZone) -> Option<str> {
     let moment = parse_layout("2006-01-02 15:04:05-07:00:00", text)?.moment(text)?
-    let zone: Option<time.TimeZone> = try time.load_system(name)
-    .Some(moment.text_at(zone?.offset_at(moment.seconds).offset_secs.to_i64()))
+    .Some(moment.text_at(zone.offset_at(moment.seconds).offset_secs.to_i64()))
 }
 
 priv fn padded(number: i64, width: u64) -> str {
