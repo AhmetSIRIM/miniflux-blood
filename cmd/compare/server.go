@@ -62,6 +62,8 @@ type side struct {
 	log    *os.File
 	// read says how much of the log was looked at.
 	read int64
+	// created and started are the times of the database before it was filled, and before the requests of a setting.
+	created, started string
 	// token is the newest key that the program has made.
 	token string
 }
@@ -108,6 +110,9 @@ func compareServers(ours, theirs, database string, port int) error {
 	total, known, differences := 0, 0, 0
 	count := func(name, differs string, lines []string) {
 		total++
+		if others := unexplained(differs, lines); len(others) > 0 {
+			differs, lines = "", others
+		}
 		switch {
 		case differs != "" && len(lines) == 0:
 			differences++
@@ -139,6 +144,11 @@ func compareServers(ours, theirs, database string, port int) error {
 			}
 		}
 		count(setting.name+", start of the log", "", differencesInLog(sides, false))
+		for _, s := range sides {
+			if err := s.timeOfDatabase(&s.started); err != nil {
+				return err
+			}
+		}
 		for _, query := range setting.prepared {
 			for _, s := range sides {
 				if _, err := s.store.Exec(query); err != nil {
@@ -225,6 +235,9 @@ func (s *side) createDatabase(admin *sql.DB, database, name string) error {
 	if s.store, err = sql.Open("postgres", s.database); err != nil {
 		return err
 	}
+	if err := s.timeOfDatabase(&s.created); err != nil {
+		return err
+	}
 	// The first start fills the database, and the second one finds the user.
 	for range 2 {
 		if err := s.start([]string{"RUN_MIGRATIONS=1", "CREATE_ADMIN=1", "ADMIN_USERNAME=" + adminName, "ADMIN_PASSWORD=" + adminPassword}); err != nil {
@@ -252,6 +265,11 @@ func (s *side) createDatabase(admin *sql.DB, database, name string) error {
 		}
 	}
 	return nil
+}
+
+// timeOfDatabase asks the database, because it also decides the times in its rows.
+func (s *side) timeOfDatabase(now *string) error {
+	return s.store.QueryRow("SELECT now()::text").Scan(now)
 }
 
 // variables returns the environment of the program without the settings of whoever runs this command.
@@ -488,7 +506,8 @@ func compareAnswers(sides []*side, exchange exchange) ([]string, error) {
 	if expected.body != actual.body {
 		note("body", expected.body, actual.body)
 	}
-	lines = append(lines, differencesInLog(sides, exchange.differs != "")...)
+	_, isLimited := limits[exchange.differs]
+	lines = append(lines, differencesInLog(sides, exchange.differs != "" && !isLimited)...)
 	return lines, nil
 }
 
@@ -759,8 +778,8 @@ func compareWithBrokenDatabase(admin *sql.DB, sides []*side, count func(name, di
 		return err
 	}
 	if err := ask("without a column", []exchange{
-		{name: "key", request: get("/v1/me", byKey), differs: "the reason is only in the log"},
-		{name: "password", request: get("/v1/me", byPassword), differs: "the reason is only in the log"},
+		{name: "key", request: get("/v1/me", byKey), differs: serverError},
+		{name: "password", request: get("/v1/me", byPassword), differs: serverError},
 		{name: "healthcheck", request: get("/healthcheck")},
 	}); err != nil {
 		return err
@@ -787,7 +806,7 @@ func compareWithBrokenDatabase(admin *sql.DB, sides []*side, count func(name, di
 		{name: "readyz", request: get("/readyz")},
 		{name: "liveness", request: get("/liveness")},
 		{name: "password", request: get("/v1/me", byPassword)},
-		{name: "key", request: get("/v1/me", byKey), differs: "the reason is only in the log"},
+		{name: "key", request: get("/v1/me", byKey), differs: serverError},
 	}); err != nil {
 		return err
 	}
@@ -841,19 +860,25 @@ func differencesInLines(expected, actual []string) []string {
 	for at, line := range expected {
 		expected[at] = clientAddress.ReplaceAllString(line, `client_ip=""`)
 	}
+	var out []string
 	for at := range max(len(expected), len(actual)) {
-		if at >= len(expected) || at >= len(actual) || expected[at] != actual[at] {
-			line := func(lines []string) string {
-				if at < len(lines) {
-					return lines[at]
-				}
-				return "nothing"
+		line := func(lines []string) string {
+			if at < len(lines) {
+				return lines[at]
 			}
-			return []string{"Miniflux: " + line(expected), "ours:     " + line(actual)}
+			return "nothing"
+		}
+		if line(expected) != line(actual) {
+			out = append(out, inLogOfMiniflux+line(expected)+inOurLog+line(actual))
 		}
 	}
-	return nil
+	return out
 }
+
+const (
+	inLogOfMiniflux = "Miniflux: "
+	inOurLog        = "\n  ours:     "
+)
 
 // otherLines are about the readers of feeds of Miniflux, and about the one mistake here that only our program tells.
 var otherLines = regexp.MustCompile(`^level=DEBUG msg="(?:Starting background scheduler|Worker started|Worker pool shut down|Shutting down worker pool)|^level=ERROR msg="store: unable to fetch user: driver: bad connection"$`)

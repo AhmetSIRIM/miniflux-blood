@@ -281,6 +281,7 @@ func checkMemory(s *side) error {
 		return bare("POST", path, wrongKey, kind, "Transfer-Encoding: chunked") + strings.Repeat(piece, settingsSize/len(piece))
 	}
 	small, extended := "1\r\na\r\n", "1;"+strings.Repeat("x", 1000)+"\r\na\r\n"
+	large := "10000\r\n" + strings.Repeat("a", 1<<16) + "\r\n"
 	for _, asked := range []struct{ name, request string }{
 		{"no login", announced("/v1/me", bodySize, "X-Other: none")},
 		{"no login, page with a body", announced("/v1/users", bodySize, "X-Other: none")},
@@ -290,8 +291,16 @@ func checkMemory(s *side) error {
 		{"wrong key, body at the limit", announced("/v1/api-keys", settingsSize, wrongKey)},
 		{"wrong key, small pieces", inPieces("/v1/me", small)},
 		{"wrong key, pieces with extensions", inPieces("/v1/me", extended)},
+		{"wrong key, large pieces", inPieces("/v1/me", large)},
 		{"wrong key, page with a body, small pieces", inPieces("/v1/api-keys", small)},
 		{"wrong key, page with a body, pieces with extensions", inPieces("/v1/api-keys", extended)},
+		{"wrong key, page with a body, large pieces", inPieces("/v1/api-keys", large)},
+		{"wrong key, escaped page", announced("/v1/%6De", bodySize, wrongKey)},
+		{"wrong key, escaped page with a body", announced("/v1/api%2Dkeys", bodySize, wrongKey)},
+		{"wrong key, escaped page with a body at the limit", announced("/v1/api%2Dkeys", settingsSize, wrongKey)},
+		{"wrong key, escaped page with a body, small pieces", inPieces("/v1/%61pi-keys", small)},
+		{"wrong key, escaped page with a body, pieces with extensions", inPieces("/v1/%61pi-keys", extended)},
+		{"wrong key, escaped page with a body, large pieces", inPieces("/v1/%61pi-keys", large)},
 	} {
 		if err := s.start(nil); err != nil {
 			return err

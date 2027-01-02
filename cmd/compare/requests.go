@@ -1,6 +1,7 @@
 package main
 
 import (
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,14 +20,63 @@ const (
 	webPages    = "the web pages are not written yet"
 	longValue   = "a long value is cut in the log"
 	serverError = "the reason of an error in the server is only in the log"
+	oddBytes    = "a str of Blood only holds UTF-8, so the log has another character"
+	oddName     = "the reason of an error in the server is only in the log, which has another character for a byte that is no UTF-8"
 	cutBody     = "the HTTP server of Blood closes the connection when a body ends early"
 	smallBody   = "the pages for settings take at most 1 MiB, so that a wrong key cannot fill the memory with more"
 	smallPieces = "the sizes of the pieces of a body count too, and have 64 KiB more than the limit"
 	ownZone     = "a time zone that the system does not know changes nothing, and Miniflux uses the one of the computer"
+	numberZone  = "the driver of Miniflux takes the time of a database with such a time zone for another one"
 	patternSize = "the size of a pattern that is nearly too large is counted in another way"
 	wideNumber  = "a number that is too large for its column is compared with it, and is not a mistake"
+	unreadBody  = "a body that says that it is longer than what Go skips is refused before the login if no page reads it"
+	manyPieces  = "Go stops to read at the end of a piece, and Blood does not show the pieces"
 	tooLong     = "a body that says that it is too long is refused before it is read, and before the login"
 )
+
+// limits says what may differ for these reasons. For the others, that is everything.
+var limits = map[string]limit{
+	serverError: {parts: []string{"body"}},
+	redirected:  {parts: []string{"Content-Length"}},
+	numberZone:  {parts: []string{"body"}},
+	ownZone:     {parts: []string{"body"}},
+	manyPieces:  {parts: []string{"Connection"}},
+	oddBytes:    {line: isLineWithBytes},
+	oddName:     {parts: []string{"body"}, line: isLineWithBytes},
+	longValue: {line: func(expected, actual string) bool {
+		before, after, isCut := strings.Cut(actual, "...[cut]")
+		return isCut && strings.HasPrefix(expected, before) && strings.HasSuffix(expected, after)
+	}},
+}
+
+// limit has the names of the parts of an answer that may differ, and what may differ in a line of the log.
+type limit struct {
+	parts []string
+	line  func(expected, actual string) bool
+}
+
+var escapedByte = regexp.MustCompile(`\\x[89a-f][0-9a-f]`)
+
+func isLineWithBytes(expected, actual string) bool {
+	return escapedByte.ReplaceAllString(expected, "\uFFFD") == actual
+}
+
+// unexplained returns the differences that the reason is not about.
+func unexplained(reason string, lines []string) []string {
+	limit, isLimited := limits[reason]
+	if !isLimited {
+		return nil
+	}
+	var out []string
+	for _, line := range lines {
+		name, _, _ := strings.Cut(line, ": ")
+		expected, actual, isLog := strings.Cut(strings.TrimPrefix(line, inLogOfMiniflux), inOurLog)
+		if isLog && (limit.line == nil || !limit.line(expected, actual)) || !isLog && !slices.Contains(limit.parts, name) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
 
 var refusals = []refusedStart{
 	{variables: []string{"DATABASE_URL=postgres://nobody:x@127.0.0.1:1/none?sslmode=disable"}, differs: "a failed connection has other words"},
@@ -204,7 +254,7 @@ func settings() []setting {
 	add("HTTP/1.0", "GET /v1/me HTTP/1.0\r\n"+password+"\r\n\r\n")
 	add("chunked body", "POST /v1/me HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"+password+"\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
 	add("body that Go skips", withBody("POST", "/v1/me", 1<<18, password))
-	odd("body that Go does not skip", withBody("POST", "/v1/me", 1<<18+1, password), "the HTTP server of Blood refuses it before the login")
+	odd("body that Go does not skip", withBody("POST", "/v1/me", 1<<18+1, password), unreadBody)
 	add("body without a login", withBody("POST", "/v1/me", 1<<20))
 	odd("body without a login, connection kept", "POST /v1/me HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\na", "the HTTP server of Blood closes the connection when it answers before the body")
 	for name, request := range map[string]string{
@@ -241,8 +291,8 @@ func settings() []setting {
 	add("long header", get("/v1/me", password, "X-Long: "+strings.Repeat("a", 200_000)))
 	add("many headers", get("/v1/me", append([]string{password}, strings.Split(strings.Repeat("X-Many: a\n", 490)+"X-Last: a", "\n")...)...))
 	odd("too many headers", get("/v1/me", append([]string{password}, strings.Split(strings.Repeat("X-Many: a\n", 500)+"X-Last: a", "\n")...)...), transport)
-	odd("GET /v1/%FF", get("/v1/%FF", password), "a str of Blood only holds UTF-8, so the log has another character")
-	odd("login, bytes in a name", get("/v1/me", "Authorization: "+basic("admin\xff", adminPassword)), "a str of Blood only holds UTF-8, so the log has another character")
+	odd("GET /v1/%FF", get("/v1/%FF", password), oddBytes)
+	odd("login, bytes in a name", get("/v1/me", "Authorization: "+basic("admin\xff", adminPassword)), oddBytes)
 	add("login, zero in a name", get("/v1/me", "Authorization: "+basic("admin\x00", adminPassword)))
 	odd("no Host header", "GET /v1/me HTTP/1.1\r\nConnection: close\r\n"+password+"\r\n\r\n", transport)
 	odd("header without a colon", get("/v1/me", password, "broken"), transport)
@@ -277,10 +327,25 @@ func settings() []setting {
 			changesOfUsers())},
 		// A limit of 15 MiB, which our program lowers.
 		{name: "long settings", prepared: []string{
-			// Only Miniflux has made this key.
-			"DELETE FROM api_keys WHERE description = 'padded'",
 			"UPDATE users SET last_login_at = '2024-07-01 21:30:00+00' WHERE id = 4",
 		}, exchanges: longSettings()},
+		// The limit is 1 MiB for both, as in the setting "changes".
+		{name: "bodies", variables: []string{"HTTP_SERVER_MAX_BODY_SIZE=1"}, prepared: []string{
+			"INSERT INTO api_keys (user_id, token_hash, description) VALUES (4, sha256('key of slow'), 'slow')",
+		}, exchanges: bodies()},
+		// A program only notices this for its next connections.
+		{name: "before another time zone of the database", prepared: []string{
+			"DO $$BEGIN EXECUTE format('ALTER DATABASE %I SET timezone TO 5', current_database()); END$$",
+			// Only Miniflux has made this key.
+			"DELETE FROM api_keys WHERE description = 'padded'",
+		}},
+		{name: "a number as the time zone of the database", exchanges: []exchange{
+			{name: "user", request: get("/v1/users/4", key), differs: numberZone},
+			{name: "user by name", request: get("/v1/users/slow", key)},
+		}},
+		{name: "before the usual time zone of the database", prepared: []string{
+			"DO $$BEGIN EXECUTE format('ALTER DATABASE %I RESET timezone', current_database()); END$$",
+		}},
 		{name: "unknown time zone", variables: []string{"TZ=America/New_York"}, prepared: []string{"UPDATE users SET timezone = 'Nowhere/City' WHERE id = 1"}, exchanges: []exchange{
 			{name: "user", request: get("/v1/users/4", key), differs: ownZone},
 			{name: "a known one again", request: send("PUT", "/v1/users/1", `{"timezone":"Asia/Kathmandu"}`, key)},
@@ -296,6 +361,7 @@ func settings() []setting {
 			{name: "body", request: send("POST", "/mini/flux/v1/api-keys", `{"description":""}`, key)},
 			{name: "long body", request: send("POST", "/mini/flux/v1/api-keys", strings.Repeat(" ", 1<<20), key)},
 			{name: "long body for another base", request: send("POST", "/other/base/v1/api-keys", strings.Repeat(" ", 1<<20), key)},
+			{name: "long body for an escaped path", request: send("POST", "/mini/flux/v1/api%2Dkeys", strings.Repeat(" ", 1<<20), key)},
 			{name: "user by name", request: get("/mini/flux/v1/users/nobody", key)},
 			{name: "user by id", request: get("/mini/flux/v1/users/1", key)},
 			{name: "change of a user", request: send("PUT", "/mini/flux/v1/users/1", `{"theme":"light_serif"}`, key)},

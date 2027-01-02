@@ -9,17 +9,17 @@ import (
 )
 
 // tables are queries whose rows both databases have to agree on after each request that can change something. They name
-// what differs each time only by its kind.
+// what differs each time only by its kind. A time in braces is from before the database was filled, or from the start of the setting.
 var tables = []string{
 	`SELECT to_jsonb(u) || jsonb_build_object('password', CASE WHEN password LIKE '$2a$10$%' THEN 'hash of ' || length(password) ELSE password END,
-		'last_login_at', CASE WHEN last_login_at > now() - interval '5 minutes' THEN 'now' ELSE last_login_at::text END) FROM users u ORDER BY id`,
+		'last_login_at', CASE WHEN last_login_at >= '{started}' THEN 'now' WHEN last_login_at >= '{created}' THEN 'earlier' ELSE last_login_at::text END) FROM users u ORDER BY id`,
 	`SELECT to_jsonb(k) || jsonb_build_object('token_hash', length(token_hash),
-		'created_at', CASE WHEN created_at > now() - interval '5 minutes' THEN 'now' ELSE created_at::text END,
-		'last_used_at', CASE WHEN last_used_at > now() - interval '5 minutes' THEN 'now' ELSE last_used_at::text END) FROM api_keys k ORDER BY id`,
+		'created_at', CASE WHEN created_at >= '{started}' THEN 'now' WHEN created_at >= '{created}' THEN 'earlier' ELSE created_at::text END,
+		'last_used_at', CASE WHEN last_used_at >= '{started}' THEN 'now' WHEN last_used_at >= '{created}' THEN 'earlier' ELSE last_used_at::text END) FROM api_keys k ORDER BY id`,
 	`SELECT to_jsonb(c) FROM categories c ORDER BY id`,
 	`SELECT to_jsonb(i) FROM integrations i ORDER BY user_id`,
 	`SELECT to_jsonb(s) FROM web_sessions s WHERE user_id IS NOT NULL ORDER BY id`,
-	`SELECT to_jsonb(e) || jsonb_build_object('changed_at', CASE WHEN changed_at > now() - interval '5 minutes' THEN 'now' ELSE changed_at::text END) FROM entries e ORDER BY id`,
+	`SELECT to_jsonb(e) || jsonb_build_object('changed_at', CASE WHEN changed_at >= '{started}' THEN 'now' WHEN changed_at >= '{created}' THEN 'earlier' ELSE changed_at::text END) FROM entries e ORDER BY id`,
 	`SELECT jsonb_build_array(id, user_id, category_id, title) FROM feeds ORDER BY id`,
 }
 
@@ -43,8 +43,9 @@ var prepared = []string{
 // tableRows returns all rows of the tables as JSON.
 func (s *side) tableRows() ([]string, error) {
 	var out []string
+	times := strings.NewReplacer("{created}", s.created, "{started}", s.started)
 	for _, query := range tables {
-		rows, err := s.store.Query(query)
+		rows, err := s.store.Query(times.Replace(query))
 		if err != nil {
 			return nil, err
 		}
@@ -236,6 +237,13 @@ func longSettings() []exchange {
 	start := strings.Repeat("ab", 1000)
 	pattern("alternatives with the same start", "(?:"+start+"c|"+start+"d){1000}", patternSize)
 	pattern("alternatives with another start", "(?:c"+start+"|d"+start+"){1000}", "")
+	// Go puts each of these into the one before it: 500 of them are as deep as it allows.
+	nested := make([]string, 501)
+	for at := range nested {
+		nested[at] = strings.Repeat("a", at+1)
+	}
+	pattern("alternatives inside each other", strings.Join(nested[:500], "|"), "")
+	pattern("too many alternatives inside each other", strings.Join(nested, "|"), patternSize)
 	pattern("many classes", strings.Repeat(`\\pL`, 60000), patternSize)
 	return out
 }
@@ -280,8 +288,7 @@ func changesOfUsers() []exchange {
 		}
 		each("user "+id, func(key string) string { return get("/v1/users/"+id, key) }, why...)
 	}
-	odd("user with a zero", get("/v1/users/a%00b", admin), serverError)
-	odd("user with bytes", get("/v1/users/a%FFb", admin), serverError)
+	odd("user with a zero", get("/v1/users/a%00b", admin), oddPath)
 
 	// A name that is taken, and mistakes in the order in which they count.
 	for at, body := range []string{
@@ -386,8 +393,6 @@ func changesOfUsers() []exchange {
 	add("the key of a removed user", get("/v1/me", nobody))
 	add("a new user with the name of the removed one", send("POST", "/v1/users", `{"username":"nobody","password":"secret1"}`, admin))
 	add("users at the end", get("/v1/users", admin))
-	// This is the last one, because the databases are not the same after it.
-	odd("body that is too long after its first value", send("POST", "/v1/api-keys", `{"description":"padded"}`+strings.Repeat(" ", 1<<20), admin), tooLong)
 	return out
 }
 
