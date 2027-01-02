@@ -1,0 +1,117 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Reads and writes the categories of feeds. The queries are those of Miniflux, and each of them only finds what belongs to the user.
+namespace miniflux_blood.storage
+
+@derive(sql.Row, std.Json)
+pub struct Category { pub id: i64, pub title: str, pub user_id: i64, pub hide_globally: bool }
+
+@derive(sql.Row, std.Json)
+pub struct CountedCategory { pub id: i64, pub title: str, pub user_id: i64, pub hide_globally: bool, pub feed_count: i64, pub total_unread: i64 }
+
+/// Whether the user has a category with this title, in any case. Like Miniflux, this takes a failure for a no, and the
+/// query that follows fails too.
+pub fn has_category_title(user_id: i64, title: str) -> bool needs { sql.Db } {
+    let found = try sql.scalar_opt<bool>("SELECT true FROM categories WHERE user_id=$$1 AND lower(title)=lower($$2) LIMIT 1", [sql.int(user_id), sql.text(title)])
+    found is .Ok(.Some(_))
+}
+
+/// The same without the category that has this id.
+pub fn has_another_category(user_id: i64, id: i64, title: str) -> bool needs { sql.Db } {
+    let found = try sql.scalar_opt<bool>("SELECT true FROM categories WHERE user_id=$$1 AND id != $$2 AND lower(title)=lower($$3) LIMIT 1", [sql.int(user_id), sql.int(id), sql.text(title)])
+    found is .Ok(.Some(_))
+}
+
+pub fn has_category(user_id: i64, id: i64) -> bool needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "SELECT true FROM categories WHERE user_id=$$1 AND id=$$2 LIMIT 1"
+    let found = sql.scalar_opt<bool>(query, [sql.int(user_id), sql.int(id)]) catch { e => fail Failure { message: "store: unable to check if category exists: ${miniflux_blood.database.reason(e, query)}" } }
+    found is .Some(_)
+}
+
+pub fn category(user_id: i64, id: i64) -> Option<Category> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "SELECT id, user_id, title, hide_globally FROM categories WHERE user_id=$$1 AND id=$$2"
+    sql.query_opt<Category>(query, [sql.int(user_id), sql.int(id)]) catch { e => fail Failure { message: "store: unable to fetch category: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
+pub fn categories(user_id: i64) -> Vec<Category> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "SELECT id, user_id, title, hide_globally FROM categories WHERE user_id=$$1 ORDER BY title ASC"
+    sql.query_as<Category>(query, [sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to fetch categories: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
+/// The names of the last two columns are not in the query of Miniflux, which reads the columns by their place.
+priv const COUNTED: str = r"
+		SELECT
+			c.id,
+			c.user_id,
+			c.title,
+			c.hide_globally,
+			coalesce(fc.feed_count, 0) AS feed_count,
+			coalesce(uc.unread_count, 0) AS total_unread
+		FROM categories c
+		LEFT JOIN (
+			SELECT category_id, count(*) AS feed_count
+			FROM feeds
+			WHERE user_id = $2
+			GROUP BY category_id
+		) fc ON fc.category_id = c.id
+		LEFT JOIN (
+			SELECT f.category_id, count(*) AS unread_count
+			FROM entries e
+			INNER JOIN feeds f ON f.id = e.feed_id
+			WHERE e.user_id = $2 AND e.status = $1
+			GROUP BY f.category_id
+		) uc ON uc.category_id = c.id
+		WHERE
+			c.user_id=$2
+	"
+
+priv const BY_TITLE: str = r"
+			ORDER BY
+				c.title ASC
+		"
+
+priv const BY_UNREAD: str = r"
+			ORDER BY
+				coalesce(uc.unread_count, 0) DESC,
+				c.title ASC
+		"
+
+/// Returns the categories with the numbers of their feeds and unread entries, in the order that the user has chosen.
+pub fn counted_categories(user_id: i64, sorting_order: str) -> Vec<CountedCategory> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "$COUNTED${if sorting_order == "alphabetical" { BY_TITLE } else { BY_UNREAD }}"
+    sql.query_as<CountedCategory>(query, [sql.text("unread"), sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to fetch categories: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
+pub fn create_category(user_id: i64, title: str, hide_globally: bool) -> Category needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"
+		INSERT INTO categories
+			(user_id, title, hide_globally)
+		VALUES
+			($1, $2, $3)
+		RETURNING
+			id,
+			user_id,
+			title,
+			hide_globally
+	"
+    sql.query_one<Category>(query, [sql.int(user_id), sql.text(title), sql.bool(hide_globally)]) catch {
+        e => fail Failure { message: "store: unable to create category ${miniflux_blood.log.quoted(title)} for user ID $user_id: ${miniflux_blood.database.reason(e, query)}" },
+    }
+}
+
+/// Writes the title and the setting. Like Miniflux, this does not notice if the category is gone meanwhile.
+pub fn update_category(category: Category) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "UPDATE categories SET title=$$1, hide_globally=$$2 WHERE id=$$3 AND user_id=$$4"
+    let _ = sql.exec(query, [sql.text(category.title), sql.bool(category.hide_globally), sql.int(category.id), sql.int(category.user_id)]) catch {
+        e => fail Failure { message: "store: unable to update category: ${miniflux_blood.database.reason(e, query)}" },
+    }
+}
+
+/// Removes a category. The database removes its feeds and their entries.
+pub fn remove_category(user_id: i64, id: i64) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "DELETE FROM categories WHERE id = $$1 AND user_id = $$2"
+    let count = sql.exec(query, [sql.int(id), sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to remove this category: ${miniflux_blood.database.reason(e, query)}" } }
+    if count == 0 { fail Failure { message: "store: no category has been removed" } }
+}

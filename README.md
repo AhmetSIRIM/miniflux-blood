@@ -6,8 +6,8 @@ feeds, use the original.
 
 The reference is [Miniflux 2.3.7](https://github.com/miniflux/v2/tree/2.3.7). So far it reads one feed in RSS, Atom or
 JSON Feed, migrates the database, and serves the beginning of the REST API: the health checks, the login, the users, the
-API keys, whether a service for saved entries is on, and the version. Categories, feeds and entries are not there yet,
-and there are no web pages.
+API keys, the categories, whether a service for saved entries is on, and the version. Feeds and entries are not there
+yet, also not those of a category, and there are no web pages.
 
 ```sh
 blood pkg fetch

@@ -35,7 +35,7 @@ priv const LOGIN: (str, str) = ("Authorization", "Basic YWRtaW46cGFzc3dvcmQ=")
 
 priv fn outcome(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
     let keeps_open = true
-    provide { std.sys.Fs.Empty, std.sys.Random.Fixed } { early_answer(request, site) ?? answer(request, [], site, std.sync.Semaphore.new(1), mut keeps_open) }
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Random.Fixed } { early_answer(request, site) ?? answer(request, [], site, std.sync.Semaphore.new(1), mut keeps_open) }
 }
 
 test "a browser may ask from every website" {
@@ -145,7 +145,7 @@ priv fn outcome_of(method: str, path: str, body: str, is_admin: bool, move rows:
     for found in move rows { sql.RecorderCtrl.push_rows(found) }
     let asked = request(method, path, [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
     let keeps_open = true
-    provide { std.sys.Fs.Empty } { early_answer(asked, site([])) ?? answer(asked, std.bytes.of_str(body), site([]), std.sync.Semaphore.new(1), mut keeps_open) }
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } { early_answer(asked, site([])) ?? answer(asked, std.bytes.of_str(body), site([]), std.sync.Semaphore.new(1), mut keeps_open) }
 }
 
 test "a user without rights learns nothing about the others" {
@@ -185,7 +185,7 @@ priv layer SaboteurRandom(free: std.sync.Semaphore): std.sys.Random {
 
 /// The status after a request that needs a new hash. The database first gives the caller, and then these rows.
 priv fn status_with_hash(method: str, path: str, body: str, move found: sql.Rows, free: view std.sync.Semaphore) -> u16 {
-    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Fs.Empty, SaboteurRandom(free) } {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Clock.Fixed, std.sys.Fs.Empty, SaboteurRandom(free) } {
         sql.RecorderCtrl.push_rows(row_of_user(1, true))
         sql.RecorderCtrl.push_rows(found)
         sql.RecorderCtrl.push_begin(1)
@@ -205,7 +205,8 @@ test "nobody waits for a connection while a password is hashed" {
 }
 
 test "another method for a page is answered with those that it has" {
-    for (path, allowed) in [("/v1/users", "GET, HEAD, POST"), ("/v1/users/1", "DELETE, GET, HEAD, PUT"), ("/v1/users/1/mark-all-as-read", "PUT"), ("/v1/api-keys/1", "DELETE")] {
+    for (path, allowed) in [("/v1/users", "GET, HEAD, POST"), ("/v1/users/1", "DELETE, GET, HEAD, PUT"), ("/v1/users/1/mark-all-as-read", "PUT"), ("/v1/api-keys/1", "DELETE"),
+        ("/v1/categories", "GET, HEAD, POST"), ("/v1/categories/1", "DELETE, PUT"), ("/v1/categories/1/mark-all-as-read", "PUT")] {
         provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
             let reply = outcome_of("PATCH", path, "", true, [])
             assert reply.status == 405
@@ -215,7 +216,8 @@ test "another method for a page is answered with those that it has" {
 }
 
 test "only pages that read a body refuse one that is too long" {
-    for (method, path, refuses) in [("POST", "/v1/users", true), ("PUT", "/v1/users/1", true), ("POST", "/v1/api-keys", true), ("GET", "/v1/users", false), ("PUT", "/v1/users/1/mark-all-as-read", false)] {
+    for (method, path, refuses) in [("POST", "/v1/users", true), ("PUT", "/v1/users/1", true), ("POST", "/v1/api-keys", true), ("GET", "/v1/users", false), ("PUT", "/v1/users/1/mark-all-as-read", false),
+        ("POST", "/v1/categories", true), ("PUT", "/v1/categories/1", true), ("GET", "/v1/categories", false), ("DELETE", "/v1/categories/1", false), ("PUT", "/v1/categories/1/mark-all-as-read", false)] {
         provide { std.Log.Null } {
             let asked = request(method, path, [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
             asked.body_length = 1_048_577
@@ -228,7 +230,7 @@ test "only pages that read a body refuse one that is too long" {
 
 /// The answer to a body for a new key, and whether the connection stays open.
 priv fn outcome_of_body(body: str, is_announced: bool) -> (str, bool) {
-    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Fs.Empty, std.sys.Random.Fixed } {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Clock.Fixed, std.sys.Fs.Empty, std.sys.Random.Fixed } {
         sql.RecorderCtrl.push_rows(row_of_user(1, true))
         for _ in 0..2 { sql.RecorderCtrl.push_exec(1) }
         let asked = request("POST", "/v1/api-keys", [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
@@ -270,7 +272,7 @@ priv layer SaboteurFs(free: std.sync.Semaphore, unread: std.sync.Semaphore): std
 
 /// The answer to an administrator in Kathmandu when the database then gives these users.
 priv fn users_with(path: str, move found: sql.Rows, free: view std.sync.Semaphore, unread: view std.sync.Semaphore) -> str needs { std.sys.Fs } {
-    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed, SaboteurFs(free, unread) } {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Fixed, SaboteurFs(free, unread) } {
         sql.RecorderCtrl.push_rows(row_of_user(1, true, "Asia/Kathmandu"))
         for _ in 0..2 { sql.RecorderCtrl.push_exec(1) }
         sql.RecorderCtrl.push_rows(found)
@@ -293,6 +295,6 @@ test "the time zone is read once, and nobody waits for a connection meanwhile" {
 test "what computes a hash is known before the work starts" {
     for (method, path, header, needs) in [
         ("GET", "/v1/me", ("X-Auth-Token", "key"), false), ("GET", "/v1/me", LOGIN, true), ("POST", "/v1/users", ("X-Auth-Token", "key"), true), ("PUT", "/v1/users/1", ("X-Auth-Token", "key"), true),
-        ("POST", "/v1/api-keys", ("X-Auth-Token", "key"), false), ("GET", "/v1/users", ("X-Auth-Token", "key"), false),
+        ("POST", "/v1/api-keys", ("X-Auth-Token", "key"), false), ("PUT", "/v1/categories/1", ("X-Auth-Token", "key"), false), ("GET", "/v1/users", ("X-Auth-Token", "key"), false),
     ] { assert needs_hash(request(method, path, [header.clone()])) == needs }
 }

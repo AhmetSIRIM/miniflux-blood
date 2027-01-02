@@ -53,6 +53,12 @@ pub fn Url.host_name(url: Url) -> Vec<u8> {
 /// The path with its escapes read.
 pub fn Url.plain_path(url: Url) -> Vec<u8> { unescaped(url.path) catch { Malformed { .. } => std.bytes.of_str(url.path) } }
 
+/// Returns the first value of a parameter in a query, or nothing.
+pub fn parameter(query: str, name: str) -> Vec<u8> {
+    for parameter in parse_query(query) { if parameter.name == std.bytes.of_str(name) { return parameter.value.clone() } }
+    []
+}
+
 /// Leaves out the parameters that Go cannot read.
 priv fn parse_query(query: str) -> Vec<Parameter> {
     let parts = query.split("&")

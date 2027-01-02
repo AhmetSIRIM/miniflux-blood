@@ -191,6 +191,11 @@ func compareServers(ours, theirs, database string, port int) error {
 			}
 		}
 		count(setting.name+", end of the log", "", differencesInLog(sides, false))
+		if setting.name == "categories" {
+			if err := comparePairs(sides, count); err != nil {
+				return err
+			}
+		}
 	}
 	if err := compareLateAnswers(sides, count); err != nil {
 		return err
@@ -773,7 +778,7 @@ func (s *side) waitForLocks(expected int) error {
 	return fmt.Errorf("only %d connections wait for the lock", waiting)
 }
 
-// compareWithBrokenDatabase takes a column and then the whole database away, and gives both back.
+// compareWithBrokenDatabase takes parts of the tables and then the whole database away, and gives all of it back.
 func compareWithBrokenDatabase(admin *sql.DB, sides []*side, count func(name, differs string, lines []string)) error {
 	each := func(run func(*side) error) error {
 		for _, s := range sides {
@@ -813,6 +818,37 @@ func compareWithBrokenDatabase(admin *sql.DB, sides []*side, count func(name, di
 	}
 	if err := each(query("ALTER TABLE users RENAME COLUMN css TO stylesheet")); err != nil {
 		return err
+	}
+
+	all := []exchange{
+		{name: "categories", request: get("/v1/categories", byKey), differs: serverError},
+		{name: "counts", request: get("/v1/categories?counts=1", byKey), differs: serverError},
+		{name: "new category", request: send("POST", "/v1/categories", `{"title":"new"}`, byKey), differs: serverError},
+		{name: "change of a category", request: send("PUT", "/v1/categories/1", `{"title":"All"}`, byKey), differs: serverError},
+		{name: "category marked as read", request: bare("PUT", "/v1/categories/1/mark-all-as-read", byKey), differs: serverError},
+		{name: "category removed", request: bare("DELETE", "/v1/categories/1", byKey), differs: serverError},
+	}
+	// Each of these makes the requests fail, and at another place.
+	for _, part := range []struct {
+		name, away, back string
+		exchanges        []exchange
+	}{
+		{"without the titles of categories", "ALTER TABLE categories RENAME COLUMN title TO name", "ALTER TABLE categories RENAME COLUMN name TO title", all[:5]},
+		{"without categories", "ALTER TABLE categories RENAME TO groups", "ALTER TABLE groups RENAME TO categories", all},
+		{"without the categories of feeds", "ALTER TABLE feeds RENAME COLUMN category_id TO group_id", "ALTER TABLE feeds RENAME COLUMN group_id TO category_id", []exchange{all[1], all[4]}},
+		{"without changes of entries", "ALTER TABLE entries RENAME COLUMN changed_at TO edited_at", "ALTER TABLE entries RENAME COLUMN edited_at TO changed_at", all[4:5]},
+		{"with categories that stay", `CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'it stays'; END$$;
+			CREATE TRIGGER keep BEFORE INSERT OR UPDATE OR DELETE ON categories FOR EACH ROW EXECUTE FUNCTION keep()`, "DROP FUNCTION keep() CASCADE", []exchange{all[2], all[3], all[5]}},
+	} {
+		if err := each(query(part.away)); err != nil {
+			return err
+		}
+		if err := ask(part.name, part.exchanges); err != nil {
+			return err
+		}
+		if err := each(query(part.back)); err != nil {
+			return err
+		}
 	}
 
 	allow := func(answer string) func(*side) error {
@@ -873,6 +909,11 @@ func comparable(lines []string) []string {
 				line = match[1] + "known"
 			}
 		}
+		if match := timeBefore.FindStringSubmatch(line); match != nil {
+			if at, err := time.Parse(time.RFC3339, match[2]); err == nil && time.Since(at).Abs() < time.Hour {
+				line = match[1] + now + at.Format("Z07:00")
+			}
+		}
 		if !otherLines.MatchString(line) {
 			out = append(out, line)
 		}
@@ -913,6 +954,8 @@ var otherLines = regexp.MustCompile(`^level=DEBUG msg="(?:Starting background sc
 var clientAddress = regexp.MustCompile(`\bclient_ip=\S+`)
 
 var executionTime = regexp.MustCompile(`^(.* request\.execution_time=)(\S+)$`)
+
+var timeBefore = regexp.MustCompile(`^(.* before=)(\S+)$`)
 
 var databaseError = regexp.MustCompile(`^(.*) error="(?:store: unable to fetch user: )?(?:driver|pq|read|write|dial|EOF|unexpected)[^"]*`)
 

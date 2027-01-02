@@ -292,6 +292,7 @@ func checkMemory(s *side) error {
 	}{
 		{"no login", announced("/v1/me", bodySize, "X-Other: none"), nothingLimit},
 		{"no login, page with a body", announced("/v1/users", bodySize, "X-Other: none"), nothingLimit},
+		{"no login, page for categories", announced("/v1/categories", bodySize, "X-Other: none"), nothingLimit},
 		{"check of the database", announced("/readyz", bodySize, "X-Other: none"), nothingLimit},
 		{"check of the database, short body", announced("/readyz", skippedSize, "X-Other: none"), nothingLimit},
 		{"check of the database, large pieces", inPieces("/readyz", large), nothingLimit},
@@ -300,6 +301,8 @@ func checkMemory(s *side) error {
 		{"wrong key", announced("/v1/me", bodySize, wrongKey), loginLimit},
 		{"wrong key, page with a body", announced("/v1/api-keys", bodySize, wrongKey), loginLimit},
 		{"wrong key, body at the limit", announced("/v1/api-keys", settingsSize, wrongKey), loginLimit},
+		{"wrong key, page for categories", announced("/v1/categories", bodySize, wrongKey), loginLimit},
+		{"wrong key, page for categories, body at the limit", announced("/v1/categories", settingsSize, wrongKey), loginLimit},
 		{"wrong key, small pieces", inPieces("/v1/me", small), loginLimit},
 		{"wrong key, pieces with extensions", inPieces("/v1/me", extended), loginLimit},
 		{"wrong key, large pieces", inPieces("/v1/me", large), loginLimit},

@@ -7,10 +7,14 @@ set -euo pipefail
 readonly SOURCE=$1
 readonly PATCH=testdata/miniflux/server-tests.patch
 # The tests of what the server has so far. Others can pass as well, only because a missing page is a page not found.
-# TestMarkUserAsReadEndpoint is one that needs more: it starts with a new feed.
+# TestMarkUserAsReadEndpoint, TestMarkCategoryAsReadEndpoint and TestRefreshCategoryEndpoint need more: they start with a
+# new feed.
 TESTS="TestHealthcheckEndpoint|TestVersionEndpoint|TestInvalidCredentials|TestAPIKeysEndpoint|TestFetchIntegrationsStatusEndpoint"
 TESTS+="|TestGetMeEndpoint|TestGetUser.*|TestCreateUser.*|TestCannotCreateDuplicateUser|TestRemoveUser.*|TestUpdateUser.*"
 TESTS+="|TestRegularUsersCannotUpdateOtherUsers|TestCannotMarkUserAsReadAsOtherUser"
+TESTS+="|TestCreateCategory.*|TestCannotCreateDuplicatedCategory|TestUpdateCategory.*|TestUpdateNonexistentCategory"
+TESTS+="|TestDeleteCategoryEndpoint|TestCannotDeleteNonexistentCategory|TestCannotDeleteCategoryOfAnotherUser"
+TESTS+="|TestGetCategoriesEndpoint"
 readonly TESTS
 TEST_PROGRAM="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
 export TEST_PROGRAM

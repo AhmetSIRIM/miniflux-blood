@@ -82,3 +82,18 @@ test "a year of two digits and a fraction can have a sign" {
         assert read("2006-01-02 00:00:00.-5 15:04:05.0 -0700")? == "none"
     }
 }
+
+/// Has one time zone, or none.
+priv layer StubZone(offset: Option<i64>): std.sys.Clock needs { std.sys.Clock } {
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { offset ?? (fail std.sys.io(.Invalid, "")) }
+    ..
+}
+
+test "a moment of the clock is written in the time zone of the computer" {
+    let cases: Vec<(Option<i64>, str)> = [(.Some(20700), "2006-01-03T03:49:05+05:45"), (.Some(-12600), "2006-01-02T18:34:05-03:30"), (.Some(0), "2006-01-02T22:04:05Z"), (.None, "2006-01-02T22:04:05Z")]
+    for (offset, expected) in cases {
+        provide { std.sys.Clock.Fixed, StubZone(offset) } { assert local_second(std.time.Timestamp { ns: 1136239445_999999999 }) == expected }
+    }
+    assert Moment.of(std.time.Timestamp { ns: 1136239445_000001000 }).text() == "2006-01-02T22:04:05.000001Z"
+    assert Moment.of(std.time.Timestamp { ns: -1 }).text() == "1969-12-31T23:59:59.999999999Z"
+}
