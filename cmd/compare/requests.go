@@ -23,6 +23,9 @@ const (
 	longTitle    = "the reason of an error in the server is only in the log, which has the start of a long value"
 	oddBytes     = "a str of Blood only holds UTF-8, so the log has another character"
 	oddName      = "the reason of an error in the server is only in the log, which has another character for a byte that is no UTF-8"
+	resetContent = "the HTTP client of Blood takes no content with the status 205"
+	cutAnswer    = "the HTTP client of Blood does not say whether an answer had begun"
+	lostFailure  = "a failure that cannot be stored with its feed is in the log"
 	cutBody      = "the HTTP server of Blood closes the connection when a body ends early"
 	smallBody    = "the pages for settings take at most 1 MiB, so that a wrong key cannot fill the memory with more"
 	smallPieces  = "the sizes of the pieces of a body count too, and have 64 KiB more than the limit"
@@ -50,7 +53,7 @@ const (
 
 // limits says what may differ for these reasons. For the others, that is everything.
 var limits = map[string]limit{
-	serverError: {parts: []string{"body"}},
+	serverError: {parts: []string{"body"}, row: differInError("error: ")},
 	redirected:  {parts: []string{"Content-Length"}},
 	numberZone:  {parts: []string{"body"}},
 	ruleZone: {parts: []string{"body"}, line: func(expected, actual string) bool {
@@ -74,11 +77,12 @@ var limits = map[string]limit{
 	}},
 	earlyBody:    {parts: []string{"Continue"}},
 	oldProtocol:  {parts: []string{"Connection", "Protocol"}},
-	deadServer:   {parts: []string{"body"}, line: sameUntil(`\": `)},
-	needsProxy:   {parts: []string{"body"}, line: sameUntil("error=")},
+	deadServer:   {parts: []string{"body"}, line: sameUntil(`\": `), row: differInError(`": `)},
+	needsProxy:   {parts: []string{"body"}, line: sameUntil("error="), row: differInError("error: ")},
+	cutAnswer:    {parts: []string{"body"}, line: sameUntil(`\": `), row: differInError("")},
 	ownAuthority: {parts: []string{"body"}, line: sameUntil("error=")},
-	brokenBody:   {parts: []string{"body"}, line: sameUntil("unable to read response body: ")},
-	brokenFeed:   {parts: []string{"body"}, line: sameUntil(" feed: ")},
+	brokenBody:   {parts: []string{"body"}, line: sameUntil("unable to read response body: "), row: differInError("HTTP body: ")},
+	brokenFeed:   {parts: []string{"body"}, line: sameUntil(" feed: "), row: differInError(" feed: ")},
 	oddBytes:     {line: isLineWithBytes},
 	oddName:      {parts: []string{"body"}, line: isLineWithBytes},
 	longValue:    {line: isCutLine},
@@ -102,6 +106,8 @@ func isCutLine(expected, actual string) bool {
 type limit struct {
 	parts []string
 	line  func(expected, actual string) bool
+	// row is the same for the first row of a table that differs.
+	row func(expected, actual string) bool
 	// ours has parts that may only differ if they are this in our answer. A status among them has to differ.
 	ours map[string]string
 }
@@ -125,6 +131,12 @@ func unexplained(reason string, lines []string) []string {
 	for _, line := range lines {
 		name, _, _ := strings.Cut(line, ": ")
 		if part, isKnown := limit.ours[name]; isKnown && strings.HasSuffix(line, ", ours "+strconv.Quote(part)) {
+			continue
+		}
+		if expected, actual, isRow := strings.Cut(strings.TrimPrefix(line, rowOfMiniflux), ourRow); isRow {
+			if limit.row == nil || !limit.row(expected, actual) {
+				out = append(out, line)
+			}
 			continue
 		}
 		expected, actual, isLog := strings.Cut(strings.TrimPrefix(line, inLogOfMiniflux), inOurLog)
@@ -164,6 +176,21 @@ var refusals = []refusedStart{
 	{variables: []string{"BASE_URL=http://[::1"}, differs: "a mistake in an address has other words"},
 	{variables: []string{"YOUTUBE_EMBED_URL_OVERRIDE=https://videos.example/%zz", "DISABLE_LOCAL_AUTH=1"}, differs: "a mistake in an address has other words"},
 	{variables: []string{"YOUTUBE_EMBED_URL_OVERRIDE=https://videos.example/%zz", "BASE_URL=example.org/x"}},
+	{variables: []string{"BATCH_SIZE=0"}},
+	{variables: []string{"POLLING_FREQUENCY=x"}},
+	{variables: []string{"POLLING_SCHEDULER=none"}},
+	{variables: []string{"SCHEDULER_ROUND_ROBIN_MIN_INTERVAL=1441"}},
+	{variables: []string{"SCHEDULER_ROUND_ROBIN_MAX_INTERVAL=59"}},
+	{variables: []string{"SCHEDULER_ENTRY_FREQUENCY_MIN_INTERVAL=301", "SCHEDULER_ENTRY_FREQUENCY_MAX_INTERVAL=300"}},
+	{variables: []string{"SCHEDULER_ENTRY_FREQUENCY_MAX_INTERVAL=4", "SCHEDULER_ROUND_ROBIN_MAX_INTERVAL=59"}},
+	{variables: []string{"SCHEDULER_ROUND_ROBIN_MAX_INTERVAL=59", "DATABASE_MIN_CONNS=9", "DATABASE_MAX_CONNS=8"}},
+	{variables: []string{"SCHEDULER_ROUND_ROBIN_MAX_INTERVAL=59", "DISABLE_LOCAL_AUTH=1"}},
+	{variables: []string{"SCHEDULER_ROUND_ROBIN_MAX_INTERVAL=59", "BASE_URL=example.org/x"}},
+	{variables: []string{"SCHEDULER_ENTRY_FREQUENCY_FACTOR=0"}},
+	{variables: []string{"SCHEDULER_ENTRY_FREQUENCY_MAX_INTERVAL=0"}},
+	{variables: []string{"SCHEDULER_ENTRY_FREQUENCY_MIN_INTERVAL=-1"}},
+	{variables: []string{"SCHEDULER_ROUND_ROBIN_MAX_INTERVAL=1.5"}},
+	{variables: []string{"SCHEDULER_ROUND_ROBIN_MIN_INTERVAL=0"}},
 	{variables: []string{"PORT=-5"}},
 	{variables: []string{"PORT=+70000"}},
 	{variables: []string{"LISTEN_ADDR=127.0.0.1:-5"}},
@@ -492,5 +519,5 @@ func settings(server *feedServer) []setting {
 			{name: "wrong", request: get("/v1/me", "Authorization: "+basic("a b\"", "x"), agent)}, {name: "liveness", request: get("/liveness")},
 		}},
 	}
-	return append(all, server.settings()...)
+	return slices.Concat(all, server.settings(), server.refreshes())
 }

@@ -35,10 +35,15 @@ const contentFeed = `<rss><channel><title>Content</title><link>https://site.exam
 type feedServer struct {
 	plain, secure *httptest.Server
 	names         []string
+	// dropping ends every connection, in the way that drop says.
+	dropping net.Listener
+	drop     atomic.Int64
 	// connections counts who connects to one of the two.
 	connections atomic.Int64
 	// manyRead counts how often a program has read the feed with many entries.
 	manyRead atomic.Int64
+	// told is what the addresses answer whose content changes.
+	told atomic.Pointer[told]
 	// stop ends the answers that would never end.
 	stop chan struct{}
 }
@@ -47,6 +52,44 @@ func (f *feedServer) close() {
 	close(f.stop)
 	f.plain.Close()
 	f.secure.Close()
+	f.dropping.Close()
+}
+
+// Ways to end a connection.
+const (
+	dropAtOnce = iota
+	dropAfterRequest
+	// dropInRecord is in the middle of the start of an answer over TLS.
+	dropInRecord
+	dropByReset
+)
+
+func (f *feedServer) dropAll() {
+	for {
+		accepted, err := f.dropping.Accept()
+		if err != nil {
+			return
+		}
+		connection := accepted.(*net.TCPConn)
+		go func() {
+			defer connection.Close()
+			connection.SetDeadline(time.Now().Add(patience))
+			way := f.drop.Load()
+			if way != dropAtOnce {
+				connection.Read(make([]byte, 64*1024))
+			}
+			switch way {
+			case dropInRecord:
+				connection.Write([]byte{22, 3, 3})
+			case dropByReset:
+				connection.SetLinger(0)
+				return
+			}
+			// The client would get a reset, and not the end, if there were something from it that nobody reads.
+			connection.CloseWrite()
+			io.Copy(io.Discard, connection)
+		}()
+	}
 }
 
 // at returns the address of a path on the server.
@@ -59,6 +102,7 @@ func (f *feedServer) other(path string) string {
 
 const (
 	mebibyte     = 1 << 20
+	largestFeed  = 2 * mebibyte
 	feedPassword = "a b:c"
 	feedCookie   = "session=1; other=\"2\""
 )
@@ -87,8 +131,9 @@ func fullFeed() string {
 		`</channel></rss>`
 }
 
-// serveFeeds starts the server on this port, and one with a certificate that nobody knows on the other port.
-func serveFeeds(port, securePort int) (*feedServer, error) {
+// serveFeeds starts the server on this port, and one with a certificate that nobody knows on the next one. The one after that
+// has a server that ends every connection before it answers.
+func serveFeeds(port int) (*feedServer, error) {
 	f := &feedServer{stop: make(chan struct{})}
 	files, err := filesOfSamples()
 	if err != nil {
@@ -143,15 +188,22 @@ func serveFeeds(port, securePort int) (*feedServer, error) {
 	if f.plain, err = start(port, (*httptest.Server).Start); err != nil {
 		return nil, err
 	}
-	if f.secure, err = start(securePort, (*httptest.Server).StartTLS); err != nil {
+	if f.secure, err = start(port+1, (*httptest.Server).StartTLS); err != nil {
 		f.plain.Close()
 		return nil, err
 	}
+	if f.dropping, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port+2)); err != nil {
+		f.plain.Close()
+		f.secure.Close()
+		return nil, err
+	}
+	go f.dropAll()
 	return f, nil
 }
 
 func (f *feedServer) addPages(mux *http.ServeMux) {
 	page := func(path string, handler http.HandlerFunc) { mux.HandleFunc("/new/"+path, handler) }
+	page("told/", func(w http.ResponseWriter, r *http.Request) { f.told.Load().ServeHTTP(w, r) })
 	full := []byte(fullFeed())
 	page("full", func(w http.ResponseWriter, _ *http.Request) { w.Write(full) })
 	// Gives what the request says back as the title, which then is in the database.
@@ -223,6 +275,12 @@ func (f *feedServer) addPages(mux *http.ServeMux) {
 		w.WriteHeader(code)
 		w.Write([]byte(shortFeed))
 	})
+	page("half", func(w http.ResponseWriter, _ *http.Request) {
+		if connection, _, err := http.NewResponseController(w).Hijack(); err == nil {
+			connection.Write([]byte("HTTP/1.1 200 OK\r\nContent-"))
+			connection.Close()
+		}
+	})
 	page("text/{text...}", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(r.PathValue("text"))) })
 	// Answers only after every client has gone.
 	page("silent", func(_ http.ResponseWriter, r *http.Request) {
@@ -247,7 +305,7 @@ func (f *feedServer) addPages(mux *http.ServeMux) {
 			}
 		}
 	})
-	for _, size := range []int{mebibyte, mebibyte + 1} {
+	for _, size := range []int{largestFeed, largestFeed + 1} {
 		content := append([]byte(shortFeed), bytes.Repeat([]byte(" "), size-len(shortFeed))...)
 		page(fmt.Sprintf("plain/%d", size), func(w http.ResponseWriter, _ *http.Request) { w.Write(content) })
 		packed := compressed(content)
@@ -283,7 +341,7 @@ const adderKey, chooserKey, lonerKey = "X-Auth-Token: key of the adder", "X-Auth
 func (f *feedServer) settings() []setting {
 	environment := func(more ...string) []string {
 		return append([]string{
-			"LOG_LEVEL=debug", "FETCHER_ALLOW_PRIVATE_NETWORKS=1", "FETCHER_ALLOW_PRIVATE_FEED_PROXY=1", "HTTP_CLIENT_TIMEOUT=2", "HTTP_CLIENT_MAX_BODY_SIZE=1",
+			"LOG_LEVEL=debug", "FETCHER_ALLOW_PRIVATE_NETWORKS=1", "FETCHER_ALLOW_PRIVATE_FEED_PROXY=1", "HTTP_CLIENT_TIMEOUT=2", "HTTP_CLIENT_MAX_BODY_SIZE=2",
 			"HTTP_PROXY=" + f.plain.URL, "HTTPS_PROXY=" + f.plain.URL,
 		}, more...)
 	}
@@ -444,7 +502,7 @@ func (f *feedServer) newFeeds() []exchange {
 	for _, text := range []string{"no feed", "<html><body>no feed</body></html>", "  ", "<rss>", "<feed>", "{", "{}", "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"T\",\"items\":[]}", "<rss><channel></channel></rss>", "<feed version=\"0.3\"><title>T</title></feed>", "<feed version=\"0.3\"><title>T</feed>", "<?xml version=\"1.0\" encoding=\"nothing\"?><rss></rss>"} {
 		out = append(out, exchange{name: fmt.Sprintf("the text %q", text), request: send("POST", "/v1/feeds", with("/new/text/"+url.PathEscape(text), ""), adderKey), allows: brokenFeed})
 	}
-	for _, path := range []string{"/gzip", "/gzip-name", "/gzip-list", "/brotli", fmt.Sprintf("/new/plain/%d", mebibyte), fmt.Sprintf("/new/plain/%d", mebibyte+1), fmt.Sprintf("/new/gzip/%d", mebibyte), fmt.Sprintf("/new/gzip/%d", mebibyte+1), "/gzip-bomb", "/new/flood"} {
+	for _, path := range []string{"/gzip", "/gzip-name", "/gzip-list", "/brotli", fmt.Sprintf("/new/plain/%d", largestFeed), fmt.Sprintf("/new/plain/%d", largestFeed+1), fmt.Sprintf("/new/gzip/%d", largestFeed), fmt.Sprintf("/new/gzip/%d", largestFeed+1), "/gzip-bomb", "/new/flood"} {
 		add(path, with(path, ""))
 	}
 	for _, path := range []string{"/gzip-broken", "/brotli-broken", "/gzip-tail", "/brotli-tail", "/plain-as-gzip", "/cut-off"} {
@@ -716,23 +774,29 @@ func checkLongRequests(s *side, feeds *feedServer) error {
 	return checkStopWhileFetching(s, feeds)
 }
 
+// slowRules take long for each entry of the feed with many.
+func slowRules() string {
+	var rules strings.Builder
+	for number := range 4000 {
+		fmt.Fprintf(&rules, "EntryContent=x[xy ]{30}[ab][cd]|q%d\n", number)
+	}
+	return rules.String()
+}
+
 // checkLongCalculations lets one user send more feeds with many entries and rules than can be worked on at once. Somebody
 // else still gets a feed at once.
 func checkLongCalculations(s *side, feeds *feedServer) error {
 	if err := s.start([]string{"FETCHER_ALLOW_PRIVATE_NETWORKS=1"}); err != nil {
 		return err
 	}
-	var rules strings.Builder
-	for number := range 4000 {
-		fmt.Fprintf(&rules, "EntryContent=x[xy ]{30}[ab][cd]|q%d\n", number)
-	}
+	rules := slowRules()
 	// A quarter of the processors can do such work at once.
 	each := max(4, runtime.NumCPU()/4+1)
 	before := feeds.manyRead.Load()
 	done := make(chan error, each)
 	for number := range each {
 		go func() {
-			_, err := s.ask("POST", send("POST", "/v1/feeds", `{"feed_url":`+inJSON(feeds.at(fmt.Sprintf("/new/many?%d", number)))+`,"block_filter_entry_rules":`+inJSON(rules.String())+`}`, adderKey))
+			_, err := s.ask("POST", send("POST", "/v1/feeds", `{"feed_url":`+inJSON(feeds.at(fmt.Sprintf("/new/many?%d", number)))+`,"block_filter_entry_rules":`+inJSON(rules)+`}`, adderKey))
 			done <- err
 		}()
 	}

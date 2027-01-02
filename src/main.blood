@@ -56,7 +56,9 @@ fn start()
     let config = miniflux_blood.config.Config.from_environment() catch { miniflux_blood.config.Failure { message } => fail Failure { message } }
     provide { miniflux_blood.log.OpenFile(if config.logs_to_output { 1 } else { 2 }) } {
         provide { miniflux_blood.log.Lines(config.log_level) } {
-            let pool = connect() catch { miniflux_blood.database.Failure { message } => fail Failure { message } }
+            let settings = miniflux_blood.database.Settings.from_environment() catch { miniflux_blood.database.Failure { message } => fail Failure { message } }
+            config.polling.check() catch { miniflux_blood.config.Failure { message } => fail Failure { message } }
+            let pool = miniflux_blood.database.connect(settings) catch { miniflux_blood.database.Failure { message } => fail Failure { message } }
             defer pool.close()
             try { prepare(pool, config)? } catch { miniflux_blood.database.Failure { message } => fail Failure { message } }
             if config.creates_admin { create_admin(pool, config)? }

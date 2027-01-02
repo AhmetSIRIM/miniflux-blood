@@ -1,0 +1,19 @@
+namespace miniflux_blood.handler
+
+/// Who works on which feed, for all servers of this program.
+pub struct FeedWork {
+    /// For what needs a processor. The numbers are those of the users.
+    pub turns: Turns,
+    /// Keeps a feed from being refreshed twice at once. The numbers are those of the feeds.
+    pub feeds: Turns,
+}
+
+/// How many users have a turn at once is up to `turns`. `places` is how many requests can wait, and `patience` for how many
+/// nanoseconds.
+pub fn FeedWork.new(turns: u64, places: u64, patience: u64) -> FeedWork { FeedWork { turns: Turns.new(turns, places, patience), feeds: Turns.new(std.u64.MAX, places, patience) } }
+
+pub fn FeedWork.release(move work: FeedWork) {
+    let FeedWork { turns, feeds } = move work
+    turns.release()
+    feeds.release()
+}

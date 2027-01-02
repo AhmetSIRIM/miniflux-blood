@@ -62,8 +62,9 @@ pub fn process_part(mut feed: miniflux_blood.feed.Feed, settings: Settings, mut 
     // The rules can add what is harmful, so nothing may change the content after this.
     for entry in mut entries {
         entry.content = miniflux_blood.html.sanitize(entry.url, entry.content, mut limits.room, options) catch {
-            miniflux_blood.html.Unreadable { reason } => {
+            miniflux_blood.html.Unreadable { reason, is_limit } => {
                 std.sys.Stdio.eprintln("the content of ${std.json.encode(miniflux_blood.url.redacted(entry.url))} is left out: $reason")
+                if is_limit { entry.missing_content = .Some(reason.clone()) }
                 ""
             },
         }

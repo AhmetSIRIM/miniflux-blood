@@ -117,9 +117,9 @@ pub fn enter_page(move request: Request, body: [u8], site: Site, came_at: u64, f
 
 /// Answers a request of a user. It waits for a connection as `enter_page` does, and for a turn of the user
 /// before it works on a feed.
-pub fn answer_visit(move visit: Visit, body: [u8], site: Site, free: std.sync.Semaphore, turns: miniflux_blood.handler.Turns) -> Reply needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+pub fn answer_visit(move visit: Visit, body: [u8], site: Site, free: std.sync.Semaphore, work: miniflux_blood.handler.FeedWork) -> Reply needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let Visit { request, user, start, keeps_open } = move visit
-    let reply = miniflux_blood.api.answer(request, body, site, user, free, turns, mut keeps_open)
+    let reply = miniflux_blood.api.answer(request, body, site, user, free, work, mut keeps_open)
     closed_if(!keeps_open, finished(request, site, start, move reply))
 }
 

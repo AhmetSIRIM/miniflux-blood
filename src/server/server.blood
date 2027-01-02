@@ -81,10 +81,13 @@ priv fn run_all(
     needs { crypto.Crypto, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
 {
     let free = std.sync.Semaphore.new(pool.stats().max_size)
+    // Nobody waits here but the workers of the lines for feeds.
+    let work = miniflux_blood.handler.FeedWork.new(std.num.max(std.tasks.Tasks.width() / 4, 2), MAX_FETCHES * site.config.listen_addresses.len(), PATIENCE)
+    defer work.release()
     provide { miniflux_blood.log.QueuedLines(site.config.log_level, lines, waiting) } {
         scope {
             let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-            for address in site.config.listen_addresses { running.push(fork { run_or_exit(servers, address, pool, free, site, stop, waiting) }) }
+            for address in site.config.listen_addresses { running.push(fork { run_or_exit(servers, address, pool, free, work, site, stop, waiting) }) }
             warn_about_files()
             wait_for_stop(signals)
             std.Log.debug("Shutting down the process")
@@ -160,13 +163,13 @@ priv fn settings(config: miniflux_blood.config.Config) -> http.ServerConfig {
 }
 
 /// Runs one of the servers. The program does not go on without it, and the others would never tell.
-priv fn run_or_exit(servers: std.sync.Channel<http.BoundServer>, address: str, pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site, stop: Stop, waiting: std.sync.Mutex<miniflux_blood.log.Waiting>)
+priv fn run_or_exit(servers: std.sync.Channel<http.BoundServer>, address: str, pool: sql.pg.Pool, free: std.sync.Semaphore, work: miniflux_blood.handler.FeedWork, site: Site, stop: Stop, waiting: std.sync.Mutex<miniflux_blood.log.Waiting>)
     needs { crypto.Crypto, std.Log, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
 {
-    try { run(servers, address, pool, free, site, stop, waiting)? } catch { Failure { message } => { std.Log.error(message); end(waiting, 1) } }
+    try { run(servers, address, pool, free, work, site, stop, waiting)? } catch { Failure { message } => { std.Log.error(message); end(waiting, 1) } }
 }
 
-priv fn run(servers: std.sync.Channel<http.BoundServer>, address: str, pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site, stop: Stop, waiting: std.sync.Mutex<miniflux_blood.log.Waiting>)
+priv fn run(servers: std.sync.Channel<http.BoundServer>, address: str, pool: sql.pg.Pool, free: std.sync.Semaphore, work: miniflux_blood.handler.FeedWork, site: Site, stop: Stop, waiting: std.sync.Mutex<miniflux_blood.log.Waiting>)
     needs { crypto.Crypto, std.Log, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
     fails { Failure }
 {
@@ -176,7 +179,7 @@ priv fn run(servers: std.sync.Channel<http.BoundServer>, address: str, pool: sql
     defer answers.close_drain { move _answer => () }
     let wake = std.sync.Mutex.new(http.OffloadWake.none())
     defer wake.into_inner().release()
-    run_crew(servers, address, pool, free, site, stop, waiting, crew, answers, wake)?
+    run_crew(servers, address, pool, free, work, site, stop, waiting, crew, answers, wake)?
 }
 
 /// The workers of one server.
@@ -188,21 +191,16 @@ priv struct Crew {
     /// Servers that are slow need no processor, and checks nothing else. So one of these must not wait for the other.
     priv feeds: Line,
     priv checks: Line,
-    /// For the work on new feeds before and after they are fetched.
-    priv turns: miniflux_blood.handler.Turns,
 }
 
 priv fn Crew.new(limit: u64, connections: u64) -> Crew needs { std.tasks.Tasks } fails { Failure } {
-    let processors = std.tasks.Tasks.width()
-    let counts = worker_counts(limit, connections, processors)
+    let counts = worker_counts(limit, connections, std.tasks.Tasks.width())
     let pages = workers(counts.pages)?
     errdefer pages.release()
     let passwords = workers(counts.passwords)?
     errdefer passwords.release()
     Crew {
         probes: workers(counts.probes)?, pages, passwords, feeds: Line.new(line_limits(counts.fetches, 4)), checks: Line.new(line_limits(counts.checks, 2)),
-        // Nobody waits for a turn but the workers of the line for feeds.
-        turns: miniflux_blood.handler.Turns.new(std.num.max(processors / 4, 2), counts.fetches, PATIENCE),
     }
 }
 
@@ -215,20 +213,19 @@ priv fn Crew.close(crew: Crew) {
 }
 
 priv fn Crew.release(move crew: Crew) {
-    let Crew { pages, passwords, probes, feeds, checks, turns } = move crew
+    let Crew { pages, passwords, probes, feeds, checks } = move crew
     pages.release()
     passwords.release()
     probes.release()
     feeds.release()
     checks.release()
-    turns.release()
 }
 
 /// How many requests have no answer yet.
 priv fn Crew.in_flight(crew: Crew) -> u64 { crew.pages.in_flight() + crew.passwords.in_flight() + crew.probes.in_flight() + crew.feeds.in_flight() + crew.checks.in_flight() }
 
 priv fn run_crew(
-    servers: std.sync.Channel<http.BoundServer>, address: str, pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site, stop: Stop, waiting: std.sync.Mutex<miniflux_blood.log.Waiting>, crew: Crew,
+    servers: std.sync.Channel<http.BoundServer>, address: str, pool: sql.pg.Pool, free: std.sync.Semaphore, work: miniflux_blood.handler.FeedWork, site: Site, stop: Stop, waiting: std.sync.Mutex<miniflux_blood.log.Waiting>, crew: Crew,
     answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>,
 )
     needs { crypto.Crypto, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
@@ -240,13 +237,13 @@ priv fn run_crew(
         http.SseHub.None, http.DnsLookup, miniflux_blood.fetch.PublicLookup(allow_private_ips),
         http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips, max_idle_per_host: 0 }),
     } {
-        provide { Work(pool, free, site, crew) } {
+        provide { Work(pool, free, work, site, crew) } {
             scope {
                 let working = fork { crew.pages.run() }
                 let comparing = fork { crew.passwords.run() }
                 let probing = fork { crew.probes.run() }
-                let fetching = fork { run_line(crew.feeds, pool, free, crew.turns, site, answers, wake) }
-                let checking = fork { run_line(crew.checks, pool, free, crew.turns, site, answers, wake) }
+                let fetching = fork { run_line(crew.feeds, pool, free, work, site, answers, wake) }
+                let checking = fork { run_line(crew.checks, pool, free, work, site, answers, wake) }
                 let mistake = take_requests(move server, crew, answers, wake, site)
                 crew.close()
                 if mistake != "" { std.Log.error("HTTP server stopped: $mistake"); end(waiting, 1) }
@@ -270,26 +267,26 @@ priv fn run_crew(
 }
 
 /// Answers the requests of a line with all its workers until its end.
-priv fn run_line(line: Line, pool: sql.pg.Pool, free: std.sync.Semaphore, turns: miniflux_blood.handler.Turns, site: Site, answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>)
+priv fn run_line(line: Line, pool: sql.pg.Pool, free: std.sync.Semaphore, work: miniflux_blood.handler.FeedWork, site: Site, answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>)
     needs { crypto.Crypto, http.Client, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
 {
     scope {
         let leaving = fork { send_late_away(line, site, answers, wake) }
         let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..line.limits.workers { running.push(fork { work_on(line, pool, free, turns, site, answers, wake) }) }
+        for _ in 0..line.limits.workers { running.push(fork { work_on(line, pool, free, work, site, answers, wake) }) }
         for task in move running { task.join_ok() }
         leaving.join_ok()
     }
 }
 
-priv fn work_on(line: Line, pool: sql.pg.Pool, free: std.sync.Semaphore, turns: miniflux_blood.handler.Turns, site: Site, answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>)
+priv fn work_on(line: Line, pool: sql.pg.Pool, free: std.sync.Semaphore, work: miniflux_blood.handler.FeedWork, site: Site, answers: std.sync.Channel<http.OffloadResult<http.Outcome>>, wake: std.sync.Mutex<http.OffloadWake>)
     needs { crypto.Crypto, http.Client, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
 {
     while line.next() is .Some(job) {
         let Job { visit, body, connection, came_at } = move job
         let user_id = visit.user.id
         provide { miniflux_blood.database.LoggedDns, miniflux_blood.database.LoggedNet, miniflux_blood.database.LoggedTls } {
-            let reply = provide { sql.pg.Pooled(pool) } { answer_visit(move visit, body, site, free, turns) }
+            let reply = provide { sql.pg.Pooled(pool) } { answer_visit(move visit, body, site, free, work) }
             send(answers, wake, connection, in_time(move reply, came_at, site))
         }
         line.finish(user_id)
@@ -428,7 +425,7 @@ priv layer Front(site: Site): http.Exchange needs { std.Log, std.sys.Clock } {
     }
 }
 
-priv layer Work(pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site, crew: Crew): http.WorkerHandler
+priv layer Work(pool: sql.pg.Pool, free: std.sync.Semaphore, work: miniflux_blood.handler.FeedWork, site: Site, crew: Crew): http.WorkerHandler
     needs { crypto.Crypto, http.Client, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls }
 {
     fn handle(meta: http.RequestMeta, mut request: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -448,7 +445,7 @@ priv layer Work(pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site, crew: C
             let entrance = provide { sql.pg.Pooled(pool) } { enter_page(move asked, body, site, meta.start_ns, free) }
             let visit = match move entrance { .Answered(reply) => return in_time(move reply, meta.start_ns, site), .In(visit) => visit }
             let .Some(work) = miniflux_blood.api.long_work(visit.request, body.len) else {
-                let reply = provide { sql.pg.Pooled(pool) } { answer_visit(move visit, body, site, free, crew.turns) }
+                let reply = provide { sql.pg.Pooled(pool) } { answer_visit(move visit, body, site, free, work) }
                 return in_time(move reply, meta.start_ns, site)
             }
             let job = Job { visit, body: body.to_vec(), connection: meta.conn_id, came_at: meta.start_ns }

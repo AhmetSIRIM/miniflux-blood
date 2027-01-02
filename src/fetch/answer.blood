@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.fetch
+
+/// The start of an answer. Its content is still on the way.
+pub linear struct Answer {
+    /// The address that it came from in the end, after all redirects.
+    pub address: str,
+    priv status: u16,
+    priv headers: http.ClientHeaders,
+    priv body: http.BodyHandle,
+}
+
+pub fn Answer.close(move answer: Answer) needs { http.Client } {
+    let Answer { body, .. } = move answer
+    http.Client.close_body_quiet(move body)
+}
+
+/// Reads the content, and returns it without its compression.
+pub fn Answer.read(move answer: Answer, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { Error } {
+    let Answer { headers, body, .. } = move answer
+    let packed = read_all(move body, max_bytes)?
+    if packed.len() == 0 { fail Error.Empty }
+    let content = unpacked(move packed, first_value(headers, "Content-Encoding"), max_bytes)?
+    if content.len() == 0 { fail Error.Empty }
+    content
+}
+
+/// Returns what is wrong with the answer as far as its start tells it.
+pub fn Answer.mistake(answer: Answer) -> Option<Error> {
+    if answer.status >= 400 { return .Some(if answer.status == 403 && is_challenge(answer.headers) { .Challenge } else { .Status { status: answer.status } }) }
+    // The status 204 has no content, also without the header.
+    if answer.status == 204 || (answer.status != 304 && has_no_content(answer.headers)) { .Some(.Empty) } else { .None }
+}
+
+/// Whether the server says that no content follows. The client refuses an answer that has pieces and a length as well.
+priv fn has_no_content(headers: http.ClientHeaders) -> bool {
+    let length: Option<u64> = try std.num.parse_u64(miniflux_blood.text.trim(first_value(headers, "Content-Length")))
+    length == .Some(0)
+}
+
+/// Whether the answer only wants to find out if a person asks.
+priv fn is_challenge(headers: http.ClientHeaders) -> bool {
+    std.text.eq_ignore_ascii_case(first_value(headers, "cf-mitigated"), "challenge") && miniflux_blood.text.lower(first_value(headers, "Content-Type")).starts_with("text/html")
+}
+
+/// What the server wants to hear in the next request, as it sent it.
+pub fn Answer.etag(answer: Answer) -> Vec<u8> { answer.lasting("ETag") }
+
+pub fn Answer.last_modified(answer: Answer) -> Vec<u8> { answer.lasting("Last-Modified") }
+
+/// Returns the header unless the server says that the document is old at once.
+priv fn Answer.lasting(answer: Answer, name: str) -> Vec<u8> { if first_value(answer.headers, "Expires") == "0" { [] } else { first_bytes(answer.headers, name) } }
+
+/// Whether the content can be another one than in the answer with these values.
+pub fn Answer.is_modified(answer: Answer, etag: str, last_modified: str) -> bool {
+    if answer.status == 304 { return false }
+    for (now, before) in [(answer.etag(), etag.clone()), (answer.last_modified(), last_modified.clone())] { if now.len() > 0 { return now != std.bytes.of_str(before) } }
+    true
+}
+
+/// Whether the server gets too many requests.
+pub fn Answer.is_rate_limited(answer: Answer) -> bool { answer.status == 429 }
+
+priv const SECOND_NS: i64 = 1_000_000_000
+priv const MINUTE_NS: i64 = 60_000_000_000
+
+/// How many nanoseconds the server wants to have no request, or 0.
+pub fn Answer.retry_delay(answer: Answer, local: miniflux_blood.date.LocalZone) -> i64 needs { std.sys.Clock } {
+    let value = first_value(answer.headers, "Retry-After")
+    if miniflux_blood.text.integer(value) is .Some(seconds) { return seconds.wrapping_mul(SECOND_NS) }
+    let .Some(end) = miniflux_blood.date.in_header(value, local) else { return 0 }
+    let rest = end.since(miniflux_blood.date.Moment.of(std.sys.Clock.wall()))
+    rest - rest % SECOND_NS
+}
+
+/// How many nanoseconds the content stays new by the header Cache-Control, or 0.
+pub fn Answer.max_age(answer: Answer) -> i64 {
+    for directive in first_value(answer.headers, "Cache-Control").split(",") {
+        let text = miniflux_blood.text.trim(directive)
+        if text.starts_with("max-age=") && miniflux_blood.text.integer(text["max-age=".len..text.len()]) is .Some(seconds) { return seconds.wrapping_mul(SECOND_NS) }
+    }
+    0
+}
+
+/// The same by the header Expires, in full minutes with the one that has begun.
+pub fn Answer.expires_in(answer: Answer, local: miniflux_blood.date.LocalZone) -> i64 needs { std.sys.Clock } {
+    let .Some(end) = miniflux_blood.date.in_header(first_value(answer.headers, "Expires"), local) else { return 0 }
+    let rest = end.since(miniflux_blood.date.Moment.of(std.sys.Clock.wall()))
+    (rest - rest % MINUTE_NS).wrapping_add(MINUTE_NS)
+}

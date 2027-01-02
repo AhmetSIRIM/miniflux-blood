@@ -1,0 +1,50 @@
+namespace miniflux_blood.date
+
+priv fn zone_of(name: Option<str>) -> LocalZone needs { std.sys.Fs } {
+    provide { std.sys.Env.Test } {
+        if name is .Some(zone) { std.sys.Env.Test.set("TZ", zone) }
+        LocalZone.load()
+    }
+}
+
+test "a name counts in the date of a header as the time zone of the computer has it" {
+    provide { std.sys.Host } {
+        for (zone, date, expected) in [
+            ("America/New_York", "Thu, 01 Jan 2026 12:00:00 EST", "2026-01-01T17:00:00Z"), ("America/New_York", "Wed, 01 Jul 2026 12:00:00 EDT", "2026-07-01T16:00:00Z"),
+            // Names that the zone does not use at that time still have their offset.
+            ("America/New_York", "Thu, 01 Jan 2026 12:00:00 EDT", "2026-01-01T16:00:00Z"), ("America/New_York", "Thu, 01 Jan 2026 12:00:00 PST", "2026-01-01T12:00:00Z"),
+            (":America/New_York", "Thu, 01 Jan 2026 12:00:00 EST", "2026-01-01T17:00:00Z"), ("/usr/share/zoneinfo/America/New_York", "Thu, 01 Jan 2026 12:00:00 EST", "2026-01-01T17:00:00Z"),
+            ("Europe/Istanbul", "Thu, 01 Jan 2026 12:00:00 +03", "2026-01-01T09:00:00Z"), ("Europe/Istanbul", "Thu, 01 Jan 2026 12:00:00 EEST", "2026-01-01T09:00:00Z"), ("Europe/Istanbul", "Thu, 01 Jan 2026 12:00:00 +05", "2026-01-01T12:00:00Z"),
+            // One name for two offsets: this zone had them one after the other.
+            ("Asia/Shanghai", "Thu, 01 Jan 2026 12:00:00 CST", "2026-01-01T04:00:00Z"), ("Europe/London", "Wed, 01 Jul 1970 12:00:00 BST", "1970-07-01T11:00:00Z"),
+            ("America/New_York", "Thu, 01 Jan 2026 12:00:00 GMT", "2026-01-01T12:00:00Z"), ("America/New_York", "Thu, 01 Jan 2026 12:00:00 UTC", "2026-01-01T12:00:00Z"), ("UTC", "Thu, 01 Jan 2026 12:00:00 EST", "2026-01-01T12:00:00Z"),
+            ("America/New_York", "Thu, 01 Jan 2026 12:00:00 GMT+3", "2026-01-01T12:00:00Z"), ("", "Thu, 01 Jan 2026 12:00:00 GMT-10", "2026-01-01T12:00:00Z"), ("Nowhere/City", "Thu, 01 Jan 2026 12:00:00 EST", "2026-01-01T12:00:00Z"),
+        ] {
+            let .Some(moment) = in_header(date, zone_of(.Some(zone.clone()))) else { assert false; return }
+            assert "$zone $date: ${moment.text()}" == "$zone $date: $expected"
+        }
+    }
+}
+
+test "without TZ, the time zone is that of the computer" {
+    provide { std.sys.Host } {
+        let file: Option<Vec<u8>> = try std.sys.Fs.read("/etc/localtime")
+        let expected = match file { .Some(file) => LocalZone.read(file) ?? LocalZone.utc(), .None => LocalZone.utc() }
+        assert zone_of(.None).names == expected.names
+        assert zone_of(.Some("")).names.len() == 0
+    }
+}
+
+test "a broken file of a time zone is none" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("/usr/share/zoneinfo/America/New_York")?
+        assert LocalZone.read(file) is .Some(_)
+        for size in 0..file.len() { let _ = LocalZone.read(file[0..size]) }
+        for at in 0..file.len() {
+            let broken = file.clone()
+            broken[at] = 255
+            let _ = LocalZone.read(broken)
+        }
+        for size in [0u64, 4, 44, 200] { assert LocalZone.read(file[0..size]) is .None }
+    }
+}

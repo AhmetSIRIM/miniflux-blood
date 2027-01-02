@@ -24,6 +24,8 @@ pub struct Entry {
     pub language: str,
     pub published_at: miniflux_blood.date.Moment,
     pub content: str,
+    /// Why one of our limits has left the content out. An entry that is known already keeps the content that it has.
+    @std.Json(omit_empty) pub missing_content: Option<str> = .None,
     pub author: str,
     /// In minutes.
     pub reading_time: i64,

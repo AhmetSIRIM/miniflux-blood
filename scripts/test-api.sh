@@ -18,7 +18,7 @@ TESTS+="|TestDeleteCategoryEndpoint|TestCannotDeleteNonexistentCategory|TestCann
 TESTS+="|TestGetCategoriesEndpoint"
 TESTS+="|TestCreateFeed.*|TestCannotCreateDuplicatedFeed|TestCreateDisabledFeed|TestUpdateFeed.*"
 TESTS+="|TestCannotHaveDuplicateFeedWhenUpdatingFeed|TestFeedRuleValidation|TestFetchCountersEndpoint|TestDeleteFeedEndpoint"
-TESTS+="|TestGetFeedEndpoint|TestGetFeedsEndpoint|TestGetCategoryFeedsEndpoint"
+TESTS+="|TestRefreshFeedEndpoint|TestGetFeedEndpoint|TestGetFeedsEndpoint|TestGetCategoryFeedsEndpoint"
 TESTS+="|TestGetFeedIconWithNonexistentFeedID|TestGetIconWithNonexistentIconID"
 readonly TESTS
 TEST_PROGRAM="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"

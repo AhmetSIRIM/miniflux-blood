@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// The names that the time zone of the computer has for its times.
+namespace miniflux_blood.date
+
+/// The time zone that the variable TZ or the system names, or UTC if there is none that can be read, as for Go. Without it,
+/// no name of a time has an offset.
+pub struct LocalZone {
+    priv zone: Option<time.TimeZone> = .None,
+    /// The names with their offsets from UTC in seconds, in the order of the file.
+    priv names: Vec<(str, i64)> = [],
+}
+
+/// One whose times have no names.
+pub fn LocalZone.utc() -> LocalZone { LocalZone {} }
+
+priv const FOLDERS: [str; 4] = ["/usr/share/zoneinfo", "/usr/share/lib/zoneinfo", "/usr/lib/locale/TZ", "/etc/zoneinfo"]
+
+pub fn LocalZone.load() -> LocalZone needs { std.sys.Env, std.sys.Fs } {
+    let .Some(variable) = std.sys.Env.var("TZ") else { return LocalZone.in_files(["/etc/localtime"]) }
+    let name = (std.text.strip_prefix(variable, ":") ?? variable).clone()
+    if name == "" || name == "UTC" { LocalZone {} } else if name.starts_with("/") { LocalZone.in_files([name]) } else { LocalZone.in_files(["$folder/$name" for folder in FOLDERS]) }
+}
+
+/// Takes the first of the files that has a time zone.
+priv fn LocalZone.in_files(paths: [str]) -> LocalZone needs { std.sys.Fs } {
+    for path in paths {
+        let content: Option<Vec<u8>> = try std.sys.Fs.read(path)
+        if content is .Some(content) && LocalZone.read(content) is .Some(zone) { return zone }
+    }
+    LocalZone {}
+}
+
+/// Reads a file in the format of RFC 9636.
+pub fn LocalZone.read(file: [u8]) -> Option<LocalZone> {
+    let .Ok(zone) = try time.TimeZone.parse(file) else { return .None }
+    let start: u64 = 0
+    let counts = counts_at(file, start)?
+    let time_bytes: u64 = 4
+    if file[4] >= '2' {
+        // The same again with times of 64 bits.
+        start = HEADER_BYTES + counts.times * 5 + counts.zones * 6 + counts.letters + counts.leaps * 8 + counts.standard + counts.utc
+        counts = counts_at(file, start)?
+        time_bytes = 8
+    }
+    let zones = start + HEADER_BYTES + counts.times * (time_bytes + 1)
+    let letters = zones + counts.zones * 6
+    if letters + counts.letters > file.len() { return .None }
+    let names: Vec<(str, i64)> = []
+    for number in 0..counts.zones {
+        let at = zones + number * 6
+        let from = letters + file[at + 5].to_u64()
+        let end = from
+        while end < letters + counts.letters && file[end] != 0 { end += 1 }
+        if from >= letters + counts.letters { return .None }
+        names.push((miniflux_blood.text.from_bytes(file[from..end]), signed(number_at(file, at))))
+    }
+    .Some(LocalZone { zone: .Some(move zone), names })
+}
+
+priv const HEADER_BYTES: u64 = 44
+
+/// How many of each part a file has, in the order of the header.
+@derive(Copy)
+priv struct Counts { utc: u64, standard: u64, leaps: u64, times: u64, zones: u64, letters: u64 }
+
+priv fn counts_at(file: [u8], start: u64) -> Option<Counts> {
+    if start + HEADER_BYTES > file.len() { return .None }
+    let at = start + 20
+    .Some(Counts { utc: number_at(file, at), standard: number_at(file, at + 4), leaps: number_at(file, at + 8), times: number_at(file, at + 12), zones: number_at(file, at + 16), letters: number_at(file, at + 20) })
+}
+
+/// The value of 32 bits as a number that can be negative.
+priv fn signed(bits: u64) -> i64 { if bits < 1 << 31 { bits.to_i64() } else { bits.to_i64() - (1 << 32) } }
+
+priv fn number_at(file: [u8], at: u64) -> u64 {
+    let number: u64 = 0
+    for byte in file[at..at + 4] { number = number * 256 + byte.to_u64() }
+    number
+}
+
+/// Returns the offset in seconds of a name that the zone has. `clock` is the time as if it were in UTC.
+pub fn LocalZone.offset_of(local: LocalZone, name: str, clock: i64) -> Option<i64> {
+    let zone = local.zone?
+    // A name can have two offsets, so the one that counts at that time comes first.
+    for (known, offset) in local.names { if known == name && zone.offset_at(clock - offset).abbrev == name { return .Some(zone.offset_at(clock - offset).offset_secs.to_i64()) } }
+    for (known, offset) in local.names { if known == name { return .Some(offset) } }
+    .None
+}

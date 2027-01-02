@@ -5,7 +5,7 @@
 /// Brings a feed from its server into the database.
 namespace miniflux_blood.handler
 
-/// Why a feed was not created.
+/// Why a feed was not created or refreshed.
 @derive(Eq, Show)
 pub enum Error {
     /// What the feed or its server did. It has no secrets, so the user can read it.
@@ -37,30 +37,37 @@ pub fn create_feed(user: miniflux_blood.storage.User, feed_url: str, settings: m
     let is_known = free.with_permit(1) { miniflux_blood.storage.has_feed_url(user.id, document.address) }
     if is_known { fail Error.Refused { reason: "fetcher: duplicated feed" } }
     let cache = miniflux_blood.storage.CacheHeaders { etag: document.etag.clone(), last_modified: document.last_modified.clone() }
-    let reading = Reading.new(move document, user.id, processing_of(user, settings, videos))?
-    let worked = turns.with_turn(user.id) { try reading.next() }
-    let feed = match move worked { .Some(.Ok(feed)) => feed, .Some(.Err(failure)) => fail failure, .None => fail Error.Busy }
-    let stored = free.with_permit(1) { try miniflux_blood.storage.create_feed(user.id, feed, settings, cache) }
+    let reading = Reading.new(move document, user.id, processing_of(user, settings, videos), .None)?
+    let patience = turns.patience
+    let feed = reading.next_in_turn(turns, mut patience)?
+    let stored = free.with_permit(1) { try miniflux_blood.storage.create_feed(user.id, feed, settings, cache, reading.is_done()) }
     let id = match stored { .Ok(id) => id, .Err(failure) => fail Error.Broken { reason: failure.message } }
-    store_entries(user.id, id, feed.entries, free)?
-    store_rest(mut reading, user.id, id, free, turns)?
+    store_entries(user.id, id, feed.entries, false, free)?
+    if !reading.is_done() {
+        if store_rest(mut reading, id, free, turns, mut patience)? {
+            let completed = free.with_permit(1) { try miniflux_blood.storage.complete_feed(user.id, id, feed.feed_url, cache) }
+            if completed is .Err(failure) { fail Error.Broken { reason: failure.message } }
+        } else {
+            std.Log.warn("The next refresh of the feed brings its last entries, because others were worked on for too long", [.Int("user_id", user.id), .Int("feed_id", id)])
+        }
+    }
     std.Log.debug("Created feed", [.Int("user_id", user.id), .Int("feed_id", id), .Str("feed_url", miniflux_blood.url.redacted(feed.feed_url))])
     id
 }
 
-/// Stores the entries that the first part of the document does not have. The feed is there already, so this waits for a turn
-/// for as long as it takes.
-priv fn store_rest(mut reading: Reading, user_id: i64, feed_id: i64, free: std.sync.Semaphore, turns: Turns) needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock } fails { Error } {
+/// Stores the entries that the first part of the document does not have. Returns whether all turns for that came in time.
+priv fn store_rest(mut reading: Reading, feed_id: i64, free: std.sync.Semaphore, turns: Turns, mut patience: u64) -> bool needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock } fails { Error } {
     while !reading.is_done() {
-        let worked = turns.with_turn(user_id) { try reading.next() }
-        match move worked { .Some(.Ok(part)) => store_entries(user_id, feed_id, part.entries, free)?, .Some(.Err(failure)) => fail failure, .None => () }
+        let part = reading.next_in_turn(turns, mut patience) catch { Error.Busy => return false, failure => fail failure.clone() }
+        store_entries(reading.user_id, feed_id, part.entries, false, free)?
     }
+    true
 }
 
-/// Stores those of the entries that are new, each on its own. As in Miniflux, those before a failure stay.
-priv fn store_entries(user_id: i64, feed_id: i64, entries: [miniflux_blood.feed.Entry], free: std.sync.Semaphore) needs { sql.Db, sql.pg.Pg } fails { Error } {
+/// Stores the entries, each on its own. As in Miniflux, those before a failure stay.
+priv fn store_entries(user_id: i64, feed_id: i64, entries: [miniflux_blood.feed.Entry], updates_known: bool, free: std.sync.Semaphore) needs { sql.Db, sql.pg.Pg } fails { Error } {
     for entry in entries {
-        let outcome = free.with_permit(1) { try miniflux_blood.storage.add_entry(user_id, feed_id, entry) }
+        let outcome = free.with_permit(1) { try miniflux_blood.storage.store_entry(user_id, feed_id, entry, updates_known) }
         if outcome is .Err(failure) { fail Error.Broken { reason: failure.message } }
     }
 }

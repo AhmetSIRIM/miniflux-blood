@@ -1,0 +1,96 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.storage
+
+/// Which feed was refreshed, and when. What came out of it only counts while the feed has the same address, because the
+/// user can change the feed meanwhile.
+pub struct Refreshed {
+    pub user_id: i64,
+    pub feed_id: i64,
+    pub feed_url: str,
+    pub checked_at: miniflux_blood.date.Moment,
+    pub next_check_at: miniflux_blood.date.Moment,
+}
+
+/// Returns how many entries the feed would have in a week, by the time between those of the last week, or 0 if there are
+/// less than two.
+pub fn weekly_entries(user_id: i64, feed_id: i64) -> i64 needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"
+		SELECT
+			COALESCE(CAST(CEIL(
+				(EXTRACT(epoch from interval '1 week'))	/
+				NULLIF((EXTRACT(epoch from (max(published_at)-min(published_at))/NULLIF((count(*)-1), 0) )), 0)
+			) AS BIGINT), 0)
+		FROM
+			entries
+		WHERE
+			entries.user_id=$1 AND
+			entries.feed_id=$2 AND
+			entries.published_at >= now() - interval '1 week';
+	"
+    sql.scalar<i64>(query, [sql.int(user_id), sql.int(feed_id)]) catch { e => fail Failure { message: "store: unable to fetch weekly count for feed #$feed_id: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
+/// Writes what the feed has after it was refreshed. Without a language, it keeps the one that it has.
+pub fn save_refresh(refreshed: Refreshed, cache: CacheHeaders, language: Option<str>) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"
+		UPDATE
+			feeds
+		SET
+			site_url=CASE WHEN site_url='' THEN feed_url ELSE site_url END,
+			etag_header=$1,
+			last_modified_header=$2,
+			language=COALESCE($3, language),
+			checked_at=$4,
+			next_check_at=$5,
+			parsing_error_msg='',
+			parsing_error_count=0
+		WHERE
+			id=$6 AND user_id=$7 AND feed_url=$8
+	"
+    let etag = text_of(cache.etag) catch { e => fail not_updated(refreshed, e, DECODE) }
+    let last_modified = text_of(cache.last_modified) catch { e => fail not_updated(refreshed, e, DECODE) }
+    let arguments: Vec<sql.Val> = [sql.text(etag), sql.text(last_modified), match language { .Some(found) => sql.text(found), .None => sql.Val.Null }]
+    arguments.append_move(refreshed.arguments())
+    let _ = sql.exec(query, arguments) catch { e => fail not_updated(refreshed, e, query) }
+}
+
+/// Forgets which document the entries of the feed come from, so the next refresh gets all of it, also if it has not changed.
+pub fn forget_document(refreshed: Refreshed) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"UPDATE feeds SET etag_header='', last_modified_header='' WHERE id=$1 AND user_id=$2 AND feed_url=$3"
+    let _ = sql.exec(query, [sql.int(refreshed.feed_id), sql.int(refreshed.user_id), sql.text(refreshed.feed_url)]) catch { e => fail not_updated(refreshed, e, query) }
+}
+
+/// Writes why the feed could not be refreshed, and how often that has happened since the last time that it worked.
+pub fn save_failed_refresh(refreshed: Refreshed, message: str, count: i64) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"
+		UPDATE
+			feeds
+		SET
+			parsing_error_msg=$1,
+			parsing_error_count=$2,
+			checked_at=$3,
+			next_check_at=$4
+		WHERE
+			id=$5 AND user_id=$6 AND feed_url=$7
+	"
+    let arguments: Vec<sql.Val> = [sql.text(message), sql.int(count)]
+    arguments.append_move(refreshed.arguments())
+    let _ = sql.exec(query, arguments) catch {
+        e => fail Failure { message: "store: unable to update feed error #${refreshed.feed_id} (${miniflux_blood.url.redacted(refreshed.feed_url)}): ${miniflux_blood.database.reason(e, query)}" },
+    }
+}
+
+/// The last arguments of both.
+priv fn Refreshed.arguments(refreshed: Refreshed) -> Vec<sql.Val> {
+    [
+        sql.text(miniflux_blood.date.ZonedMoment.of(refreshed.checked_at).for_database()), sql.text(miniflux_blood.date.ZonedMoment.of(refreshed.next_check_at).for_database()),
+        sql.int(refreshed.feed_id), sql.int(refreshed.user_id), sql.text(refreshed.feed_url),
+    ]
+}
+
+priv fn not_updated(refreshed: Refreshed, e: sql.Error, query: str) -> Failure needs { sql.pg.Pg } {
+    Failure { message: "store: unable to update feed #${refreshed.feed_id} (${miniflux_blood.url.redacted(refreshed.feed_url)}): ${miniflux_blood.database.reason(e, query)}" }
+}

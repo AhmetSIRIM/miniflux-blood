@@ -17,16 +17,16 @@ priv fn known_category(request: miniflux_blood.server.Request, user_id: i64) -> 
 }
 
 priv fn all_categories(request: miniflux_blood.server.Request, user_id: i64) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
-    let encoded = if wants_counts(request) {
+    let encoded = if has_flag(request, "counts") {
         let user = match known_user(request, user_id) { .Ok(user) => user, .Err(reply) => return reply }
         try { miniflux_blood.json_output.encode(miniflux_blood.storage.counted_categories(user.id, user.categories_sorting_order)?) }
     } else { try { miniflux_blood.json_output.encode(miniflux_blood.storage.categories(user_id)?) } }
     match encoded { .Ok(text) => miniflux_blood.server.json(request, 200, text), .Err(failure) => miniflux_blood.server.server_error(request, failure.message) }
 }
 
-/// Go takes these words for true. Any other text counts as false.
-priv fn wants_counts(request: miniflux_blood.server.Request) -> bool {
-    match miniflux_blood.text.from_bytes(miniflux_blood.url.parameter(request.query, "counts")) { "1" | "t" | "T" | "true" | "TRUE" | "True" => true, _ => false }
+/// Whether the query has this parameter with one of the words that Go takes for true. Any other text counts as false.
+priv fn has_flag(request: miniflux_blood.server.Request, name: str) -> bool {
+    match miniflux_blood.text.from_bytes(miniflux_blood.url.parameter(request.query, name)) { "1" | "t" | "T" | "true" | "TRUE" | "True" => true, _ => false }
 }
 
 priv fn new_category(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user_id: i64, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply

@@ -362,17 +362,31 @@ pub struct FeedSettings {
     pub disable_http2: bool = false,
 }
 
+/// Returns what the user says about a feed.
+pub fn Feed.settings(feed: Feed) -> FeedSettings {
+    let values: view FeedValues = feed.values
+    FeedSettings {
+        category_id: feed.category.id, user_agent: values.user_agent.clone(), cookie: values.cookie.clone(), username: values.username.clone(), password: values.password.clone(),
+        proxy_url: values.proxy_url.clone(), scraper_rules: values.scraper_rules.clone(), rewrite_rules: values.rewrite_rules.clone(), urlrewrite_rules: values.urlrewrite_rules.clone(),
+        blocklist_rules: values.blocklist_rules.clone(), keeplist_rules: values.keeplist_rules.clone(), block_filter_entry_rules: values.block_filter_entry_rules.clone(),
+        keep_filter_entry_rules: values.keep_filter_entry_rules.clone(), crawler: values.crawler, disabled: values.disabled, no_media_player: values.no_media_player,
+        ignore_entry_updates: values.ignore_entry_updates, ignore_http_cache: values.ignore_http_cache, allow_self_signed_certificates: values.allow_self_signed_certificates,
+        fetch_via_proxy: values.fetch_via_proxy, hide_globally: values.hide_globally, disable_http2: values.disable_http2,
+    }
+}
+
 /// What the server of a feed wants to hear in the next request. A feed is not created if the database cannot hold it, because
 /// it is no UTF-8.
 pub struct CacheHeaders { pub etag: Vec<u8>, pub last_modified: Vec<u8> }
 
-/// Creates a feed without its entries, and returns its id.
-pub fn create_feed(user_id: i64, feed: miniflux_blood.feed.Feed, settings: FeedSettings, cache: CacheHeaders) -> i64 needs { sql.Db, sql.pg.Pg } fails { Failure } {
-    let etag = text_of(cache.etag, feed.feed_url)?
-    let last_modified = text_of(cache.last_modified, feed.feed_url)?
+/// Creates a feed without its entries, and returns its id. Unless the document is `is_whole`, which means that no entries come
+/// later, the feed does not have the `cache` yet, and its server will be asked for all of it again.
+pub fn create_feed(user_id: i64, feed: miniflux_blood.feed.Feed, settings: FeedSettings, cache: CacheHeaders, is_whole: bool) -> i64 needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let etag = text_of(cache.etag) catch { e => fail not_created(feed.feed_url, e, DECODE) }
+    let last_modified = text_of(cache.last_modified) catch { e => fail not_created(feed.feed_url, e, DECODE) }
     let arguments = [
         sql.text(feed.feed_url), sql.text(feed.site_url), sql.text(feed.title), sql.int(settings.category_id), sql.int(user_id),
-        sql.text(etag), sql.text(last_modified), sql.bool(settings.crawler), sql.text(settings.user_agent),
+        sql.text(if is_whole { etag } else { "" }), sql.text(if is_whole { last_modified } else { "" }), sql.bool(settings.crawler), sql.text(settings.user_agent),
         sql.text(settings.cookie), sql.text(settings.username), sql.text(settings.password), sql.bool(settings.disabled),
         sql.text(settings.scraper_rules), sql.text(settings.rewrite_rules), sql.text(settings.blocklist_rules),
         sql.text(settings.keeplist_rules), sql.text(settings.block_filter_entry_rules), sql.text(settings.keep_filter_entry_rules),
@@ -388,14 +402,22 @@ pub fn create_feed(user_id: i64, feed: miniflux_blood.feed.Feed, settings: FeedS
     }
 }
 
+/// Stores what `create_feed` left out, now that all entries are there. It only counts while the feed has the same address.
+pub fn complete_feed(user_id: i64, feed_id: i64, feed_url: str, cache: CacheHeaders) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "UPDATE feeds SET etag_header=$1, last_modified_header=$2 WHERE id=$3 AND user_id=$4 AND feed_url=$5"
+    try {
+        let _ = sql.exec(query, [sql.text(text_of(cache.etag)?), sql.text(text_of(cache.last_modified)?), sql.int(feed_id), sql.int(user_id), sql.text(feed_url)])?
+    } catch { e => fail Failure { message: "store: unable to update feed #$feed_id: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
 priv fn not_created(feed_url: str, e: sql.Error, query: str) -> Failure needs { sql.pg.Pg } {
     Failure { message: "store: unable to create feed ${miniflux_blood.log.quoted(miniflux_blood.url.redacted(feed_url))}: ${miniflux_blood.database.reason(e, query)}" }
 }
 
 /// Returns the value as a text. One that is no UTF-8 goes to the database, which says what is wrong with it.
-priv fn text_of(value: [u8], feed_url: str) -> str needs { sql.Db, sql.pg.Pg } fails { Failure } {
+priv fn text_of(value: [u8]) -> str needs { sql.Db } fails { sql.Error } {
     if std.bytes.is_valid_utf8(value) { return std.text.from_utf8_lossy(value) }
-    sql.scalar<str>(DECODE, [sql.bytes(value)]) catch { e => fail not_created(feed_url, e, DECODE) }
+    sql.scalar<str>(DECODE, [sql.bytes(value)])?
 }
 
 priv const DECODE: str = "SELECT convert_from($1, 'UTF8')"

@@ -41,6 +41,9 @@ type exchange struct {
 	differs string
 	// allows is one of the limits for what may differ. The programs can also agree then.
 	allows string
+	// before runs before the request, and query in both databases after that.
+	before func()
+	query  string
 	// hasTies says that the answer is a list with feeds that can be in any order among each other.
 	hasTies bool
 }
@@ -67,6 +70,8 @@ type side struct {
 	// exited gets the result of the program when it ends.
 	exited chan error
 	log    *os.File
+	// asked is when the last request began.
+	asked time.Time
 	// read says how much of the log was looked at.
 	read int64
 	// created and started are the times of the database before it was filled, and before the requests of a setting.
@@ -117,7 +122,7 @@ func compareServers(ours, theirs, database string, port int) error {
 	if err := checkParts(); err != nil {
 		return err
 	}
-	feeds, err := serveFeeds(port+2, port+3)
+	feeds, err := serveFeeds(port + 2)
 	if err != nil {
 		return err
 	}
@@ -173,6 +178,16 @@ func compareServers(ours, theirs, database string, port int) error {
 			}
 		}
 		for _, exchange := range setting.exchanges {
+			if exchange.before != nil {
+				exchange.before()
+			}
+			if exchange.query != "" {
+				for _, s := range sides {
+					if _, err := s.store.Exec(exchange.query); err != nil {
+						return fmt.Errorf("%s, %s: %w", setting.name, exchange.name, err)
+					}
+				}
+			}
 			lines, err := compareAnswers(sides, exchange)
 			if err != nil {
 				return fmt.Errorf("%s, %s: %w", setting.name, exchange.name, err)
@@ -183,6 +198,14 @@ func compareServers(ours, theirs, database string, port int) error {
 					return fmt.Errorf("%s, %s: %w", setting.name, exchange.name, err)
 				}
 				lines = append(lines, rows...)
+				if len(rows) > 0 && exchange.allows != "" {
+					// The next comparison would find the same again.
+					for _, s := range sides {
+						if _, err := s.store.Exec("UPDATE feeds SET parsing_error_msg = 'known' WHERE parsing_error_msg <> ''"); err != nil {
+							return err
+						}
+					}
+				}
 			}
 			differs := exchange.differs
 			if exchange.allows != "" && len(lines) > 0 {
@@ -233,6 +256,9 @@ func compareServers(ours, theirs, database string, port int) error {
 		return err
 	}
 	if err := checkNewFeeds(sides[1], feeds); err != nil {
+		return err
+	}
+	if err := checkRefreshes(sides[1], feeds); err != nil {
 		return err
 	}
 	for _, check := range []func(*side) error{checkClients, checkLogins, checkSlowReader, checkMissingReader} {
@@ -402,7 +428,15 @@ func (s *side) lines() []string {
 		return []string{err.Error()}
 	}
 	s.read += int64(len(content))
-	return strings.FieldsFunc(strings.ReplaceAll(string(content), s.address, "ADDRESS"), func(char rune) bool { return char == '\n' })
+	lines := strings.FieldsFunc(strings.ReplaceAll(string(content), s.address, "ADDRESS"), func(char rune) bool { return char == '\n' })
+	for number, line := range lines {
+		if match := nextCheck.FindStringSubmatch(line); match != nil {
+			if at, err := time.Parse("2006-01-02T15:04:05.000Z07:00", match[2]); err == nil && len(match[2]) == len(at.Format("2006-01-02T15:04:05.000Z07:00")) {
+				lines[number] = match[1] + fmt.Sprintf("in %.0f minutes", at.Sub(s.asked).Minutes()) + at.Format("Z07:00")
+			}
+		}
+	}
+	return lines
 }
 
 // checkTimes makes sure that the program stored when the user logged in and when the key was used.
@@ -432,6 +466,7 @@ func (s *side) ask(method, request string) (answer, error) {
 
 // askAndEnd also sends the rest of the request, and closes its side of the connection if the request ends.
 func (s *side) askAndEnd(method string, exchange exchange) (answer, error) {
+	s.asked = time.Now()
 	connection, err := net.DialTimeout("tcp", s.address, patience)
 	if err != nil {
 		return answer{}, err
@@ -1008,6 +1043,9 @@ func differencesInLines(expected, actual []string) []string {
 	for at, line := range expected {
 		expected[at] = failedChange.ReplaceAllString(clientAddress.ReplaceAllString(line, `client_ip=""`), "$1:")
 	}
+	for at, line := range actual {
+		actual[at] = failedChange.ReplaceAllString(line, "$1:")
+	}
 	var out []string
 	for at := range max(len(expected), len(actual)) {
 		line := func(lines []string) string {
@@ -1037,12 +1075,14 @@ var otherLines = regexp.MustCompile(`^level=DEBUG msg="(?:Starting background sc
 
 var clientAddress = regexp.MustCompile(`\bclient_ip=\S+`)
 
-// Our line about a feed that could not be changed has its number, and not its address as well.
+// Only some of our lines about a feed that could not be changed have its address as well as its number.
 var failedChange = regexp.MustCompile(`(unable to update feed #\d+) \([^ ]*\):`)
 
 var executionTime = regexp.MustCompile(`^(.* request\.execution_time=)(\S+)$`)
 
 var timeBefore = regexp.MustCompile(`^(.* before=)(\S+)$`)
+
+var nextCheck = regexp.MustCompile(`^(.* new_next_check_at=)(\S+)$`)
 
 var databaseError = regexp.MustCompile(`^(.*) error="(?:store: unable to fetch user: )?(?:driver|pq|read|write|dial|EOF|unexpected)[^"]*`)
 

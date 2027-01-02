@@ -9,7 +9,11 @@ namespace miniflux_blood.html
 
 /// HTML that gives no tree.
 @derive(Eq, Show)
-pub struct Unreadable { pub reason: str }
+pub struct Unreadable {
+    pub reason: str,
+    /// Whether only a limit of our own is in the way.
+    pub is_limit: bool = false,
+}
 
 @derive(Copy, Eq)
 priv enum NodeKind { Document, Element, Text, Comment, Doctype }
@@ -181,11 +185,11 @@ priv fn Builder.read_all(mut b: Builder, mut room: Room) fails { Unreadable } {
         let added = b.tree.nodes.len() - count
         if added > room.nodes_left {
             room.nodes_left = 0
-            fail Unreadable { reason: "the trees of the feed have too many nodes" }
+            fail Unreadable { reason: "the trees of the feed have too many nodes", is_limit: true }
         }
         room.nodes_left -= added
         if b.tree.nodes.len() - own > MAX_NODES_OF_ENTRY {
-            fail Unreadable { reason: "its tree has more than $MAX_NODES_OF_ENTRY nodes" }
+            fail Unreadable { reason: "its tree has more than $MAX_NODES_OF_ENTRY nodes", is_limit: true }
         }
         if kind == .End { break }
     }

@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.handler
+
+/// Why a feed could not be refreshed.
+priv struct Mistake {
+    priv error: Error,
+    /// The name of the message that the user finds in the feed, or "" if there is none, and what it says more.
+    priv message: str = "",
+    priv value: str = "",
+    /// Says that only the last step failed, so the failures before this refresh do not count any more.
+    priv is_first: bool = false,
+}
+
+/// Fetches a feed that is there already, and stores what is new in it. With `is_forced`, this takes the whole document, also
+/// if the server says that nothing has changed, and brings all known entries up to date. What goes wrong is stored with the
+/// feed.
+///
+/// Like `create_feed`, this keeps no connection to the database while it waits for the other server or works on the entries.
+/// What it has learned about the document is only stored after all entries, and what is known about the one from before is
+/// forgotten if they come in parts. So after a refresh that ends between two parts, the next one gets the whole document. It
+/// brings known entries up to date only if the settings of the feed let it.
+pub fn refresh_feed(user: miniflux_blood.storage.User, feed_id: i64, is_forced: bool, config: miniflux_blood.config.Config, free: std.sync.Semaphore, turns: Turns)
+    needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs } fails { Error }
+{
+    std.Log.debug("Begin feed refresh process", [.Int("user_id", user.id), .Int("feed_id", feed_id), .Bool("force_refresh", is_forced)])
+    let found = free.with_permit(1) { try miniflux_blood.storage.feed(user.id, feed_id) }
+    let stored = match move found { .Ok(stored) => stored, .Err(failure) => fail Error.Broken { reason: failure.message } }
+    let feeds = miniflux_blood.storage.in_zone_of_user(move stored)
+    let .Some(feed) = (try feeds.pop()).ok() else { fail Error.Refused { reason: "fetcher: feed not found" } }
+    let weekly_entries: i64 = 0
+    if config.polling.follows_entries {
+        let counted = free.with_permit(1) { try miniflux_blood.storage.weekly_entries(user.id, feed_id) }
+        weekly_entries = match counted { .Ok(count) => count, .Err(failure) => fail Error.Broken { reason: failure.message } }
+    }
+    let now = miniflux_blood.date.Moment.of(std.sys.Clock.wall())
+    let refreshed = miniflux_blood.storage.Refreshed {
+        user_id: user.id, feed_id, feed_url: feed.values.feed_url.clone(), checked_at: now, next_check_at: now.after(interval(config.polling, weekly_entries, 0)),
+    }
+    try { refresh(user, feed, is_forced, weekly_entries, config, free, turns, mut refreshed)? } catch {
+        mistake => {
+            if mistake.message != "" {
+                let message = miniflux_blood.locale.message(user.language, mistake.message, mistake.value)
+                let noted = free.with_permit(1) { try miniflux_blood.storage.save_failed_refresh(refreshed, message, if mistake.is_first { 1 } else { feed.values.parsing_error_count + 1 }) }
+                if noted is .Err(failure) { std.Log.error("Unable to store why a feed cannot be refreshed", [.Int("user_id", user.id), .Int("feed_id", feed_id), .Str("error", failure.message)]) }
+            }
+            fail mistake.error.clone()
+        },
+    }
+}
+
+/// Does the work, and keeps the time of the next refresh in `refreshed` up to date, also if it fails.
+priv fn refresh(
+    user: miniflux_blood.storage.User, feed: miniflux_blood.storage.Feed, is_forced: bool, weekly_entries: i64, config: miniflux_blood.config.Config, free: std.sync.Semaphore, turns: Turns,
+    mut refreshed: miniflux_blood.storage.Refreshed,
+) needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs } fails { Mistake } {
+    let address = miniflux_blood.url.redacted(refreshed.feed_url)
+    let (user_id, feed_id) = (refreshed.user_id, refreshed.feed_id)
+    let settings = feed.settings()
+    let options = options_of(settings)
+    let ignores_cache = is_forced || settings.ignore_http_cache
+    if !ignores_cache {
+        options.etag = feed.values.etag_header.clone()
+        options.last_modified = feed.values.last_modified_header.clone()
+    }
+    let answer = miniflux_blood.fetch.open(refreshed.feed_url, options, config.fetching) catch { e => { warn_about_answer(refreshed, e); fail mistake_of(e) } }
+    if answer.is_rate_limited() {
+        let delay = answer.retry_delay(config.local_zone)
+        let wait = interval(config.polling, weekly_entries, delay)
+        refreshed.next_check_at = miniflux_blood.date.Moment.of(std.sys.Clock.wall()).after(wait)
+        std.Log.warn("Feed is rate limited", [
+            .Str("feed_url", address), .Int("retry_delay_in_seconds", delay / SECOND_NS), .Int("calculated_next_check_interval_in_minutes", wait / MINUTE_NS),
+            .Str("new_next_check_at", miniflux_blood.date.local_millisecond(refreshed.next_check_at)),
+        ])
+    }
+    if answer.mistake() is .Some(mistake) {
+        answer.close()
+        warn_about_answer(refreshed, mistake)
+        fail mistake_of(mistake)
+    }
+    let is_taken = free.with_permit(1) { miniflux_blood.storage.has_another_feed(user_id, feed_id, answer.address) }
+    if is_taken { answer.close(); fail Mistake { error: .Refused { reason: "fetcher: duplicated feed" }, message: "error.duplicated_feed" } }
+    let cache = miniflux_blood.storage.CacheHeaders { etag: std.bytes.of_str(feed.values.etag_header), last_modified: std.bytes.of_str(feed.values.last_modified_header) }
+    let language: Option<str> = .None
+    if ignores_cache || answer.is_modified(feed.values.etag_header, feed.values.last_modified_header) {
+        std.Log.debug("Feed modified", [.Int("user_id", user_id), .Int("feed_id", feed_id), .Str("etag_header", feed.values.etag_header), .Str("last_modified_header", feed.values.last_modified_header)])
+        cache = miniflux_blood.storage.CacheHeaders { etag: answer.etag(), last_modified: answer.last_modified() }
+        let (max_age, expires_in) = (answer.max_age(), answer.expires_in(config.local_zone))
+        let document = miniflux_blood.fetch.Document { address: answer.address.clone(), etag: [], last_modified: [], content: answer.read(config.fetching.max_bytes) catch { e => { std.Log.warn("Unable to fetch feed", [.Str("feed_url", address), .Str("error", e.describe())]); fail mistake_of(e) } } }
+        let known = Addresses { feed_url: refreshed.feed_url.clone(), site_url: if feed.values.site_url == "" { refreshed.feed_url.clone() } else { feed.values.site_url.clone() } }
+        let reading = Reading.new(move document, user_id, processing_of(user, settings, config.videos), .Some(known)) catch { e => fail Mistake { error: e } }
+        // The crawler only looks at entries that are not known, so it has nothing for the others.
+        let updates_known = is_forced || (!settings.crawler && !settings.ignore_entry_updates)
+        let patience = turns.patience
+        while language is .None || !reading.is_done() {
+            // Without a turn, the entries from before stay, and the next refresh brings the others.
+            let part = reading.next_in_turn(turns, mut patience) catch { failure => fail reading.mistake_of(failure) }
+            if language is .None {
+                language = .Some(part.language.clone())
+                let delay = std.num.max(part.ttl_minutes.wrapping_mul(MINUTE_NS), std.num.max(max_age, expires_in))
+                let wait = interval(config.polling, weekly_entries, delay)
+                refreshed.next_check_at = miniflux_blood.date.Moment.of(std.sys.Clock.wall()).after(wait)
+                std.Log.debug("Updated next check date", [
+                    .Int("user_id", user_id), .Int("feed_id", feed_id), .Str("feed_url", address), .Int("feed_ttl_minutes", part.ttl_minutes),
+                    .Int("cache_control_max_age_in_minutes", max_age / MINUTE_NS), .Int("expires_in_minutes", expires_in / MINUTE_NS), .Int("refresh_delay_in_minutes", delay / MINUTE_NS),
+                    .Int("calculated_next_check_interval_in_minutes", wait / MINUTE_NS), .Str("new_next_check_at", miniflux_blood.date.local_millisecond(refreshed.next_check_at)),
+                ])
+                if !reading.is_done() {
+                    let forgotten = free.with_permit(1) { try miniflux_blood.storage.forget_document(refreshed) }
+                    if forgotten is .Err(failure) { fail database_mistake(.Broken { reason: failure.message }) }
+                }
+            }
+            store_entries(user_id, feed_id, part.entries, updates_known, free) catch { e => fail database_mistake(e) }
+        }
+    } else {
+        std.Log.debug("Feed not modified", [.Int("user_id", user_id), .Int("feed_id", feed_id)])
+        let last_modified = answer.last_modified()
+        if last_modified.len() > 0 { cache.last_modified = last_modified }
+        answer.close()
+    }
+    let saved = free.with_permit(1) { try miniflux_blood.storage.save_refresh(refreshed, cache, language) }
+    if saved is .Err(failure) { fail Mistake { is_first: true, ..database_mistake(.Broken { reason: failure.message }) } }
+}
+
+priv fn warn_about_answer(refreshed: miniflux_blood.storage.Refreshed, e: miniflux_blood.fetch.Error) needs { std.Log } {
+    std.Log.warn("Unable to fetch feed", [
+        .Int("user_id", refreshed.user_id), .Int("feed_id", refreshed.feed_id), .Str("feed_url", miniflux_blood.url.redacted(refreshed.feed_url)), .Str("error", e.describe()),
+    ])
+}
+
+priv fn mistake_of(e: miniflux_blood.fetch.Error) -> Mistake {
+    let error = Error.Refused { reason: e.describe() }
+    let (message, value) = match e {
+        .Status { status } => match status {
+            401 => ("error.http_not_authorized", ""),
+            403 => ("error.http_forbidden", ""),
+            404 | 410 => ("error.http_resource_not_found", ""),
+            429 => ("error.http_too_many_requests", ""),
+            500 => ("error.http_internal_server_error", ""),
+            502 => ("error.http_bad_gateway", ""),
+            503 => ("error.http_service_unavailable", ""),
+            504 => ("error.http_gateway_timeout", ""),
+            _ => ("error.http_unexpected_status_code", "$status"),
+        },
+        .Challenge => ("error.http_cloudflare_challenge", ""),
+        .Empty => ("error.http_empty_response_body", ""),
+        .TooLarge { .. } => ("error.http_response_too_large", ""),
+        .NoAnswer { cause: .Silent, .. } => ("error.http_empty_response", ""),
+        .NoAnswer { cause: .Certificate, .. } => ("error.tls_error", without_source(e)),
+        .NoAnswer { cause: .Late, .. } => ("error.network_timeout", without_source(e)),
+        .NoAnswer { cause: .Other, .. } => ("error.network_operation", without_source(e)),
+        .Unreadable { reason } => ("error.http_body_read", reason.clone()),
+    }
+    Mistake { error, message, value }
+}
+
+priv fn without_source(e: miniflux_blood.fetch.Error) -> str {
+    let text = e.describe()
+    if text.starts_with("fetcher: ") { text["fetcher: ".len..text.len()].clone() } else { text }
+}
+
+priv fn Reading.mistake_of(r: Reading, error: Error) -> Mistake {
+    let message = if miniflux_blood.parser.format_of(r.document.content) is .Unknown { "error.feed_format_not_detected" } else { "error.unable_to_parse_feed" }
+    match error { .Refused { reason } => Mistake { error: .Refused { reason: reason.clone() }, message, value: reason.clone() }, _ => Mistake { error: error.clone() } }
+}
+
+priv fn database_mistake(error: Error) -> Mistake {
+    let value = match error { .Broken { reason } | .Refused { reason } => reason.clone(), .Busy => "" }
+    Mistake { error: error.clone(), message: "error.database_error", value }
+}

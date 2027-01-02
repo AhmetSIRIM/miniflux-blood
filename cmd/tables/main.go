@@ -5,10 +5,14 @@
 // encoding/xml has them. Which characters can be printed, and which are letters or numbers, is what the packages strconv
 // and unicode say, and the names of the character groups of Unicode those that regexp finds. Miniflux uses the same
 // packages.
+//
+// With -translations, it also writes the messages about feeds in all languages, from that folder in the source of
+// Miniflux: internal/locale/translations.
 package main
 
 import (
 	"encoding/xml"
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/build"
@@ -34,14 +38,20 @@ const lineWidth = 118
 
 func main() {
 	log.SetFlags(0)
-	for path, text := range map[string]string{
+	translations := flag.String("translations", "", "the folder with the translations of Miniflux")
+	flag.Parse()
+	files := map[string]string{
 		"src/charset/tables.blood":      charsetTables(),
 		"src/charset/wide_tables.blood": wideTables(),
 		"src/charset/sums_tests.blood":  wideSums(),
 		"src/text/tables.blood":         textTables(),
 		"src/unicode/tables.blood":      unicodeTables(),
 		"src/xml/tables.blood":          xmlTables(),
-	} {
+	}
+	if *translations != "" {
+		files["src/locale/messages.blood"] = messageTable(*translations)
+	}
+	for path, text := range files {
 		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
 			log.Fatal(err)
 		}
