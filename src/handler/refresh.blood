@@ -20,7 +20,8 @@ priv struct Mistake {
 ///
 /// Like `create_feed`, this keeps no connection to the database while it waits for the other server or works on the entries.
 /// What it has learned about the document is only stored after all entries, and what is known about the one from before is
-/// forgotten if they come in parts. So a refresh that ends in between is made up for by the next one.
+/// forgotten if they come in parts. So after a refresh that ends between two parts, the next one gets the whole document. It
+/// brings known entries up to date only if the settings of the feed let it.
 pub fn refresh_feed(user: miniflux_blood.storage.User, feed_id: i64, is_forced: bool, config: miniflux_blood.config.Config, free: std.sync.Semaphore, turns: Turns)
     needs { http.Client, sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs } fails { Error }
 {
