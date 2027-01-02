@@ -51,3 +51,7 @@ test "a decimal number is read as Go does it" {
     ] { assert decimal(text) == .Some(number) }
     for text in ["", "e1", "1e", "1e+", "1e1.5", "1e1e1", "1 ", "x"] { assert decimal(text) is .None }
 }
+
+test "words are counted between spaces" {
+    for (text, count) in [("", 0u64), ("  ", 0), ("one", 1), (" one\ttwo\u{a0}three\n", 3), ("日本\u{3000}語", 2), ("a\u{200b}b", 1)] { assert count_words(text) == count && words(text).len() == count }
+}

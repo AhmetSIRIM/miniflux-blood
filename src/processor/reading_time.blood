@@ -1,0 +1,32 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.processor
+
+/// How many letters decide about the language of a text.
+priv const LETTERS: u64 = 100
+
+/// Estimates how many minutes it takes to read HTML. `speed` is in words per minute, and `cjk_speed` in characters, for
+/// Chinese, Japanese and Korean. Both have to be above zero.
+pub fn reading_time(content: str, speed: i64, cjk_speed: i64) -> i64 {
+    let text = miniflux_blood.html.strip_tags(content)
+    if is_cjk(text, LETTERS) { rounded_up(std.text.char_count(text), cjk_speed) } else { rounded_up(miniflux_blood.text.count_words(text), speed) }
+}
+
+priv fn rounded_up(amount: u64, speed: i64) -> i64 { (amount.to_i64() + speed - 1) / speed }
+
+/// Whether more than half of the first letters are Chinese, Japanese or Korean. The last one only counts as a letter.
+priv fn is_cjk(text: str, limit: u64) -> bool {
+    let groups = [group for name in ["Han", "Hangul", "Hiragana", "Katakana", "Yi", "Bopomofo"] if miniflux_blood.unicode.group_named(name) is .Some(group)]
+    let .Some(letter) = miniflux_blood.unicode.group_named("L") else { return false }
+    let letters: u64 = 0
+    let found: u64 = 0
+    for char in text.chars() {
+        if !letter.has(char) { continue }
+        letters += 1
+        if letters == limit { break }
+        for group in groups { if group.has(char) { found += 1 } }
+    }
+    found > letters / 2
+}

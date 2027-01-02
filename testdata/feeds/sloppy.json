@@ -2,19 +2,6 @@
   "description": "",
   "entries": [
     {
-      "author": "someone@sloppy.example",
-      "comments_url": "",
-      "content": "",
-      "enclosures": [],
-      "hash": "5c58ea0a95234326866821e4c1a67bad39fb388a8fa6280eb606c712af6e27a9",
-      "language": "",
-      "published_at": "2006-01-02T15:04:00Z",
-      "reading_time": 0,
-      "tags": [],
-      "title": "A & B   © &unknown;",
-      "url": "https://sloppy.example/a%20b"
-    },
-    {
       "author": "",
       "comments_url": "",
       "content": "",
@@ -26,6 +13,19 @@
       "tags": [],
       "title": "https://sloppy.example",
       "url": "https://sloppy.example"
+    },
+    {
+      "author": "someone@sloppy.example",
+      "comments_url": "",
+      "content": "",
+      "enclosures": [],
+      "hash": "5c58ea0a95234326866821e4c1a67bad39fb388a8fa6280eb606c712af6e27a9",
+      "language": "",
+      "published_at": "2006-01-02T15:04:00Z",
+      "reading_time": 0,
+      "tags": [],
+      "title": "A & B   © &unknown;",
+      "url": "https://sloppy.example/a%20b"
     }
   ],
   "feed_url": "http://127.0.0.1:18080/feeds/sloppy.xml",

@@ -1,0 +1,80 @@
+// SPDX-FileCopyrightText: Copyright 2011 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.pattern
+
+/// The characters that a part of a pattern stands for, as ranges in any order. Each has its first and its last character.
+priv struct Class {
+    ranges: Vec<(u32, u32)> = [],
+    /// The groups that are in it already, and whether they are negated.
+    groups: Vec<(miniflux_blood.unicode.Group, bool)> = [],
+}
+
+/// Adds characters to a class, or all others. The ranges have to be joined.
+fn Parser.add_ranges(mut p: Parser, mut class: Class, ranges: Vec<(u32, u32)>, is_negated: bool) fails { Invalid } {
+    if ranges.len() + 1 > p.ranges_left { fail Invalid {} }
+    p.ranges_left -= ranges.len() + 1
+    if !is_negated { class.ranges.append_copy(ranges); return }
+    // The class gets the other cases at its end, but what is negated needs them before.
+    let all = if p.flags.ignores_case { miniflux_blood.unicode.with_other_cases(ranges) } else { ranges.clone() }
+    class.ranges.append_copy(miniflux_blood.unicode.others(all))
+}
+
+fn Parser.add_unicode_group(mut p: Parser, mut class: Class, group: miniflux_blood.unicode.Group, is_negated: bool) fails { Invalid } {
+    if class.groups.contains((group, is_negated)) { return }
+    class.groups.push((group, is_negated))
+    for (known, ranges) in p.known_groups { if known == group { return p.add_ranges(mut class, ranges.clone(), is_negated)? } }
+    let ranges = group.ranges()
+    p.known_groups.push((group, ranges.clone()))
+    p.add_ranges(mut class, ranges, is_negated)?
+}
+
+/// Adds a part that stands for one character of the class, or for one that is not in it.
+fn Parser.add_class(mut p: Parser, class: Class, is_negated: bool) fails { Invalid } {
+    let ranges = miniflux_blood.unicode.joined(class.ranges.clone())
+    if p.flags.ignores_case { ranges = miniflux_blood.unicode.with_other_cases(ranges) }
+    if is_negated { ranges = miniflux_blood.unicode.others(ranges) }
+    let is_text = ranges.len() == 1 && ranges[0].0 == ranges[0].1
+    p.add(if is_text { Part { shape: .Literal, runes: 1 } } else { Part { shape: .Class, runes: 2 * ranges.len().to_i64() } })?
+    p.write(text_of(ranges))?
+}
+
+fn Parser.literal(mut p: Parser, character: u32) fails { Invalid } {
+    p.add(Part { shape: .Literal, runes: 1, ignores_case: p.flags.ignores_case })?
+    if p.flags.ignores_case { return p.write(text_of(miniflux_blood.unicode.with_other_cases([(character, character)])))? }
+    p.write(if is_surrogate(character) { text_of([(character, character)]) } else { character_text(character) })?
+}
+
+priv fn is_surrogate(character: u32) -> bool { character >= 0xd800 && character <= 0xdfff }
+
+/// Writes a class. Text never has a surrogate, and the package `regex` refuses them.
+priv fn text_of(ranges: [(u32, u32)]) -> str {
+    let out = ""
+    for (low, high) in ranges {
+        let parts: [(u32, u32); 2] = [(low, std.num.min(high, 0xd7ff)), (std.num.max(low, 0xe000), high)]
+        for (from, to) in parts {
+            if from > to { continue }
+            out.push(character_text(from))
+            if from < to { out.push("-"); out.push(character_text(to)) }
+        }
+    }
+    if out == "" { r"[^\x{0}-\x{10ffff}]" } else { "[$out]" }
+}
+
+/// The printable characters of ASCII that have a meaning in a pattern or in a class.
+priv const SPECIAL: str = r"\^$.|?*+()[]{}-&~#"
+
+/// Writes a character so that it has no special meaning, and as short as possible because a pattern can only have so many bytes.
+priv fn character_text(character: u32) -> str {
+    let out = ""
+    if character < ' ' || (character >= 0x7f && character < 0xa0) {
+        out.push(r"\x{")
+        out.push(std.text.fmt_hex_u64(character.to_u64(), 1))
+        out.push("}")
+        return out
+    }
+    if character < 0x80 && std.bytes.find_byte(SPECIAL, 0, SPECIAL.len(), character.to_u8()) < SPECIAL.len() { out.push("\\") }
+    out.push_scalar(character)
+    out
+}

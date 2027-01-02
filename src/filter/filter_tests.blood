@@ -1,0 +1,170 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.filter
+
+priv const HOUR: i64 = 3_600_000_000_000
+
+priv fn now() -> miniflux_blood.date.Moment { miniflux_blood.date.Moment { seconds: 1_700_000_000, nanos: 5 } }
+
+priv fn test_entry() -> miniflux_blood.feed.Entry {
+    miniflux_blood.feed.Entry {
+        hash: "", title: "Test Entry Title", url: "https://example.com/test-entry", comments_url: "https://example.com/test-entry/comments", language: "",
+        published_at: now(), content: "This is the test entry content", author: "Test Author", reading_time: 0, enclosures: [], tags: ["golang", "testing", "miniflux"],
+    }
+}
+
+priv fn blocks(texts: RuleTexts) -> bool needs { std.sys.Stdio } { texts.blocked([test_entry()], now())[0] }
+
+priv fn fits(text: str, entry: miniflux_blood.feed.Entry) -> bool needs { std.sys.Stdio } {
+    RuleTexts { user_block: text.clone() }.blocked([entry.clone()], now())[0]
+}
+
+test "each line with an equals sign is a rule" {
+    provide { std.sys.Host } {
+        for (text, count) in [
+            ("", 0u64), ("EntryTitle=test\nEntryAuthor=author", 2), ("EntryTitle=test\ninvalid_rule\nEntryAuthor=author", 2),
+            ("EntryTitle=test\r\nEntryAuthor=author\r\n", 2), ("  EntryTitle  =  test  \n  EntryAuthor  =  author  ", 2), ("\n\n\n", 0),
+            ("   \n   \t   \n", 0),
+            ("EntryTitle=", 1), ("=value", 1),
+        ] {
+            assert rules_in([text.clone()]).len() == count
+            assert rules_in([text.clone(), "EntryURL=a"]).len() == count + 1
+        }
+    }
+    assert parts_of("  EntryTitle  =  test  ") == .Some(("EntryTitle", "test"))
+    assert parts_of("EntryTitle=test\r") == .Some(("EntryTitle", "test"))
+    assert parts_of("EntryTitle=test=value") == .Some(("EntryTitle", "test=value"))
+    assert parts_of("EntryTitle") is .None
+}
+
+test "what blocks an entry counts before what keeps it" {
+    provide { std.sys.Host } {
+        for (block, keep, expected) in [
+            ("", "", false), ("EntryTitle=Test", "", true), ("EntryTitle=Test", "EntryTitle=Test", true), ("EntryTitle=NonMatching", "", false),
+            ("", "EntryTitle=Test", false), ("", "EntryTitle=NonMatching", true), ("", "EntryTitle=NonMatching\nEntryAuthor=Test", false),
+            ("", "EntryTitle=NonMatching1\nEntryAuthor=NonMatching2", true), ("EntryTitle=Test", "EntryTitle=NonMatching", true),
+            ("EntryTitle=NonMatching", "EntryTitle=NonMatching", true), ("", "EntryTitle=[", true), ("", "Unknown=Test", true),
+            ("", "not a rule", false),
+        ] {
+            assert blocks(RuleTexts { user_block: block.clone(), user_keep: keep.clone() }) == expected
+            assert blocks(RuleTexts { feed_block: block.clone(), feed_keep: keep.clone() }) == expected
+        }
+    }
+}
+
+test "every entry gets its own answer" {
+    let other = test_entry()
+    other.title = "Other"
+    other.author = "Nobody"
+    let entries = [test_entry(), other, test_entry()]
+    provide { std.sys.Host } {
+        for (texts, expected) in [
+            (RuleTexts { user_block: "EntryTitle=Other" }, [false, true, false]), (RuleTexts { feed_keep: "EntryTitle=Other" }, [true, false, true]),
+            (RuleTexts { blocklist: "Nobody" }, [false, true, false]), (RuleTexts { keeplist: "Nobody" }, [true, false, true]),
+            (RuleTexts { blocklist: "Nobody", keeplist: "Nobody" }, [true, true, true]), (RuleTexts { user_keep: "EntryTitle=Other", keeplist: "Author" }, [true, false, true]),
+            (RuleTexts { user_block: "EntryTitle=Other", feed_block: "EntryAuthor=Test" }, [true, true, true]), (RuleTexts {}, [false, false, false]),
+        ] { let answers = texts.blocked(entries, now()); for i in 0..3u64 { assert answers[i] == expected[i] } }
+        assert RuleTexts { user_block: "EntryTitle=Other" }.blocked([], now()).len() == 0
+    }
+}
+
+test "only some patterns are ready at the same time" {
+    let patterns = ReadyPatterns {}
+    provide { std.sys.Host } {
+        for i in 0..MAX_READY * 2 + 10 {
+            for text in ["Test", "T${i}|Test"] {
+                let marks: Vec<bool> = [false]
+                assert patterns.mark(text, mut marks, [test_entry()], is_anywhere) && marks[0]
+            }
+            // Also where all had to go, the pattern that every round uses comes back.
+            assert patterns.known.len() <= MAX_READY && (i + 2 > MAX_READY || patterns.known.len() == i + 2)
+        }
+    }
+}
+
+test "a pattern that no entry needs is not made ready" {
+    let patterns = ReadyPatterns {}
+    provide { std.sys.Host } {
+        let marks: Vec<bool> = [true]
+        assert patterns.mark("Test", mut marks, [test_entry()], is_anywhere) && patterns.known.len() == 0
+        assert patterns.mark("Test", mut [], [], is_anywhere) && patterns.known.len() == 0
+    }
+}
+
+test "the old lists look at the title, the address, the author and the tags" {
+    provide { std.sys.Host } {
+        for (pattern, is_there) in [("Test.*Title", true), (r"example\.com", true), ("Test.*Author", true), ("golang", true), ("NonMatching", false), ("This is the", false), ("comments", false)] {
+            assert blocks(RuleTexts { blocklist: pattern.clone() }) == is_there
+            assert blocks(RuleTexts { keeplist: pattern.clone() }) == !is_there
+            assert blocks(RuleTexts { blocklist: pattern.clone(), keeplist: "Title" }) == is_there
+        }
+        for pattern in ["[invalid", "(unclosed", "*invalid"] { assert !blocks(RuleTexts { blocklist: pattern.clone() }) && !blocks(RuleTexts { keeplist: pattern.clone() }) }
+        let all = RuleTexts { user_block: "EntryAuthor=Test.*Author", user_keep: "EntryTitle=Test.*Title", blocklist: "golang", keeplist: "testing" }
+        assert blocks(all)
+        all.user_block = ""
+        assert blocks(all)
+        all.blocklist = ""
+        assert !blocks(all)
+        // Rules that keep entries make the old list useless.
+        all.keeplist = "NonMatching"
+        assert !blocks(all)
+        all.user_keep = "EntryTitle=NonMatching"
+        all.keeplist = "testing"
+        assert blocks(all)
+        all.user_keep = ""
+        assert !blocks(all)
+    }
+}
+
+test "a rule looks at its own field only" {
+    provide { std.sys.Host } {
+        for (rule, expected) in [
+            ("EntryTitle=Test", true), ("EntryTitle=Author", false), (r"EntryURL=example\.com", true), ("EntryURL=comments", false),
+            ("EntryCommentsURL=comments", true), ("EntryContent=test.*content", true), ("EntryContent=Title", false),
+            ("EntryAuthor=Test.*Author", true), ("EntryAuthor=Title", false),
+            ("EntryTag=golang", true), ("EntryTag=python", false), ("UnknownType=test", false), ("entrytitle=Test", false), ("EntryTitle=[", false),
+            ("EntryDate=future", false),
+        ] { assert fits(rule, test_entry()) == expected }
+        let odd = test_entry()
+        odd.title = "Test [Special] (Characters) & Symbols!"
+        odd.content = "Content with <html> tags and $$pecial characters"
+        odd.tags = ["c++", "c#", ".net"]
+        for rule in [r"EntryTitle=\[Special\]", r"EntryTitle=\(Characters\)", "EntryContent=<html>", r"EntryTag=c\+\+", "EntryTag=^c#$"] { assert fits(rule, odd) }
+        odd.title = ""
+        odd.tags = []
+        assert fits("EntryTitle=^$", odd) && fits("EntryTitle=", odd) && !fits("EntryTag=.*", odd)
+    }
+}
+
+test "rules for dates" {
+    let day = miniflux_blood.date.day("2023-06-15") ?? now()
+    let second: i64 = 1_000_000_000
+    for (rule, date, expected) in [
+        ("future", now().after(1), true), ("future", now(), false), ("before:2023-07-01", day, true), ("before:2023-06-01", day, false),
+        ("before:2023-06-15", day, false), ("before:2023-06-15", day.after(-second), true), ("after:2023-06-01", day, true),
+        ("after:2023-07-01", day, false),
+        ("after:2023-06-15", day, false), ("after:2023-06-15", day.after(1), true), ("between:2023-06-01,2023-07-01", day, true),
+        ("between:2023-07-01,2023-08-01", day, false), ("between:2023-06-15,2023-06-16", day, false), ("between:2023-06-14,2023-06-15", day, false),
+        ("between:2023-06-15,2023-06-15", day, false),
+        ("max-age:1d", now().after(-48 * HOUR), true), ("max-age:3d", now().after(-48 * HOUR), false),
+        ("max-age:24h", now().after(-24 * HOUR), false), ("max-age:24h", now().after(-24 * HOUR - 1), true), ("max-age:-1h", now(), true),
+        ("max-age:d", now(), false),
+    ] {
+        let .Some(known) = date_rule(rule) else { assert false; return }
+        assert fits_date(known, date, now()) == expected
+    }
+    for text in ["before:invalid-date", "after:", "between:2023-06-01", "between:invalid,2023-07-01", "between:2023-06-01,invalid", "between:2023-06-01,2023-07-01,2023-08-01", "max-age:invalid", "max-age:", "max-age:1.5d", "invalid-pattern", "unknown:value", "", "Future"] { assert date_rule(text) is .None }
+}
+
+test "ages are durations of Go or days" {
+    for (text, expected) in [
+        ("1d", 24 * HOUR), ("30d", 720 * HOUR), ("0d", 0), ("d", 0), ("-2d", -48 * HOUR), ("999d", 999 * 24 * HOUR), ("24h", 24 * HOUR),
+        ("60m", HOUR), ("30s", 30_000_000_000), ("500ms", 500_000_000), ("1000us", 1_000_000), ("1000ns", 1000), ("1h30m", 90 * 60_000_000_000),
+        ("1.5h", 90 * 60_000_000_000), ("-1h", -HOUR), ("0", 0),
+        // What does not fit wraps around, as it does in Go.
+        ("106752d", -9_223_371_273_709_551_616),
+    ] { assert age(text) == .Some(expected) }
+    for text in ["invalid_d", "invalid", "", "9223372036854775808d"] { assert age(text) is .None }
+}

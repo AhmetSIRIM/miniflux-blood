@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Changes entries with the rules of their feed.
+namespace miniflux_blood.rewrite
+
+/// Our own limit on the address of an entry that a rule changes, and on the result, in bytes.
+priv const MAX_BYTES: u64 = 64 * 1024
+
+/// A rule that gives entries another address.
+pub struct AddressRule { priv replacement: Option<miniflux_blood.pattern.Replacement> }
+
+/// Whether the text is a rule such as `rewrite("^http:"|"https:")` with a valid pattern, or blank for no rule.
+pub fn is_address_rule(text: str) -> bool {
+    if miniflux_blood.text.trim(text) == "" { return true }
+    let .Some((pattern, replacement)) = parts_of(text) else { return false }
+    let found: Option<miniflux_blood.pattern.Replacement> = try miniflux_blood.pattern.Replacement.parse(pattern, replacement)
+    found is .Some(_)
+}
+
+/// Reads the rule once for all entries. A text that is no rule changes nothing, with a warning if it has a broken pattern.
+pub fn AddressRule.parse(text: str) -> AddressRule needs { std.sys.Stdio } {
+    let .Some((pattern, replacement)) = parts_of(text) else { return AddressRule { replacement: .None } }
+    let found: Option<miniflux_blood.pattern.Replacement> = try miniflux_blood.pattern.Replacement.parse(pattern, replacement)
+    if found is .None { std.sys.Stdio.eprintln("the addresses of entries stay as they are, because the pattern is not valid: ${std.json.encode(pattern)}") }
+    AddressRule { replacement: found }
+}
+
+/// The pattern and the replacement in `rewrite("..."|"...")`. Neither can be empty or have a quotation mark.
+priv fn parts_of(text: str) -> Option<(str, str)> {
+    let .Ok(behind) = try std.text.strip_prefix(text, "rewrite(\"") else { return .None }
+    let .Ok(inside) = try std.text.strip_suffix(behind, "\")") else { return .None }
+    let parts = inside.split("\"")
+    if parts.len() != 3 || parts[0] == "" || parts[1] != "|" || parts[2] == "" { return .None }
+    .Some((parts[0].clone(), parts[2].clone()))
+}
+
+/// Returns the new address of an entry. One that is too long stays as it is, with a warning.
+pub fn AddressRule.apply(r: AddressRule, address: str) -> str needs { std.sys.Stdio } {
+    let .Some(replacement) = r.replacement else { return address.clone() }
+    if address.len() <= MAX_BYTES && replacement.replace_all(address, MAX_BYTES) is .Some(result) { return result }
+    std.sys.Stdio.eprintln("the address of an entry stays as it is, because it has more than $MAX_BYTES bytes or would get them")
+    address.clone()
+}

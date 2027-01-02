@@ -1,0 +1,119 @@
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.pattern
+
+/// The groups that a replacement names.
+priv struct Wanted {
+    numbers: std.Set<u64> = std.Set.new(),
+    names: std.Set<str> = std.Set.new(),
+}
+
+priv enum Piece {
+    Text(str),
+    Number(u64),
+    Name(str),
+}
+
+/// A pattern, and the text that comes in place of what it finds.
+pub struct Replacement {
+    priv matcher: regex.Matcher,
+    priv pieces: Vec<Piece>,
+    /// The groups that the matcher has, as their numbers in the pattern and their names.
+    priv groups: Vec<(u64, str)>,
+}
+
+/// Reads the pattern and the replacement. In it, `$1` stands for the text of the first group, `${name}` for that of a group
+/// with a name, and `$$` for a dollar sign. The name is as long as it can be, so `$1x` is the group "1x".
+pub fn Replacement.parse(pattern: str, replacement: str) -> Replacement fails { Invalid } {
+    let p = Parser { text: pattern.clone() }
+    let pieces = pieces_of(replacement)
+    for piece in pieces {
+        match piece {
+            .Number(number) => { p.wanted.numbers.insert(number) },
+            .Name(name) => { p.wanted.names.insert(name.clone()) },
+            .Text(_) => {},
+        }
+    }
+    p.parse()?
+    Replacement { matcher: p.matcher()?, pieces, groups: p.found.clone() }
+}
+
+priv fn pieces_of(template: str) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let text = ""
+    let at: u64 = 0
+    while at < template.len() {
+        let dollar = std.bytes.find_byte(template, at, template.len(), '$')
+        text.push(template[at..dollar])
+        if dollar == template.len() { break }
+        at = dollar + 1
+        if at < template.len() && template.byte(at) == '$' { text.push("$"); at += 1; continue }
+        let has_brace = at < template.len() && template.byte(at) == '{'
+        let start = if has_brace { at + 1 } else { at }
+        let end = start
+        while end < template.len() && is_in_name(std.text.scalar_at(template, end)) { end += std.text.scalar_len(template.byte(end)) }
+        if end == start || (has_brace && (end == template.len() || template.byte(end) != '}')) { text.push("$"); continue }
+        if text != "" { pieces.push(.Text(text.clone())); text = "" }
+        let name = template[start..end].clone()
+        pieces.push(if number_of(name) is .Some(number) { .Number(number) } else { .Name(name) })
+        at = if has_brace { end + 1 } else { end }
+    }
+    if text != "" { pieces.push(.Text(text)) }
+    pieces
+}
+
+priv fn is_in_name(char: u32) -> bool {
+    if char < 0x80 { return char == '_' || std.text.is_ascii_alnum(char.to_u8()) }
+    for name in ["L", "Nd"] { if miniflux_blood.unicode.group_named(name) is .Some(group) && group.has(char) { return true } }
+    false
+}
+
+/// The number that a name is, unless it starts with a zero or Go takes it for too large.
+priv fn number_of(name: str) -> Option<u64> {
+    if name.len() > 9 || (name.byte(0) == '0' && name.len() > 1) { return .None }
+    let number: u64 = 0
+    for i in 0..name.len() {
+        if !is_digit(name.byte(i)) { return .None }
+        number = number * 10 + (name.byte(i) - '0').to_u64()
+    }
+    .Some(number)
+}
+
+/// Replaces everything that the pattern finds in the text, or returns none if the result has more than `limit` bytes.
+pub fn Replacement.replace_all(r: Replacement, text: str, limit: u64) -> Option<str> {
+    let out = ""
+    let last: u64 = 0
+    let at: u64 = 0
+    while at <= text.len() {
+        let .Some(captures) = r.matcher.captures_at(text, at) else { break }
+        let .Some(all) = captures.get(0) else { break }
+        out.push(text[last..all.lo])
+        // What is empty and right behind the match before it is no match.
+        if all.hi > last || all.lo == 0 { r.expand(captures, text, limit, mut out)? }
+        last = all.hi
+        let width: u64 = if at < text.len() { std.text.scalar_len(text.byte(at)) } else { 1 }
+        at = std.num.max(at + width, all.hi)
+    }
+    out.push(text[last..])
+    if out.len() > limit { .None } else { .Some(out) }
+}
+
+priv fn Replacement.expand(r: Replacement, captures: regex.Captures, text: str, limit: u64, mut out: str) -> Option<()> {
+    for piece in r.pieces {
+        match piece {
+            .Text(between) => out.push(between),
+            .Number(number) => if number == 0 { if captures.get(0) is .Some(all) { out.push(text[all.lo..all.hi]) } } else {
+                let found = r.groups.view_of().partition_point(|group| group.0 < number)
+                if found < r.groups.len() && r.groups[found].0 == number && captures.get(found + 1) is .Some(part) { out.push(text[part.lo..part.hi]) }
+            },
+            // Groups can share a name, and the first one that took part counts.
+            .Name(name) => for i in 0..r.groups.len() {
+                if r.groups[i].1 == name && captures.get(i + 1) is .Some(part) { out.push(text[part.lo..part.hi]); break }
+            },
+        }
+        if out.len() > limit { return .None }
+    }
+    .Some(())
+}

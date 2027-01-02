@@ -116,9 +116,17 @@ priv fn with_long_offset(value: str) -> str {
 }
 
 /// Whether the text is a day such as "2025-01-31".
-pub fn is_day(text: str) -> bool {
-    let .Some(fields) = parse_layout("2006-01-02", text) else { return false }
-    fields.moment(text) is .Some(_)
+pub fn is_day(text: str) -> bool { day(text) is .Some(_) }
+
+/// Reads a day such as "2025-01-31", and returns its start in UTC.
+pub fn day(text: str) -> Option<Moment> { parse_layout("2006-01-02", text)?.moment(text) }
+
+pub fn Moment.is_before(m: Moment, other: Moment) -> bool { m.seconds < other.seconds || (m.seconds == other.seconds && m.nanos < other.nanos) }
+
+/// Returns the time that is this many nanoseconds later.
+pub fn Moment.after(m: Moment, nanoseconds: i64) -> Moment {
+    let nanos = m.nanos.to_i64() + nanoseconds.rem_floor(1_000_000_000)
+    Moment { seconds: m.seconds + nanoseconds.div_floor(1_000_000_000) + nanos / 1_000_000_000, nanos: (nanos % 1_000_000_000).to_u32() }
 }
 
 /// The days in the 400 years after which the calendar repeats itself.

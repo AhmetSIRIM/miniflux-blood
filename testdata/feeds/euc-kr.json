@@ -4,28 +4,28 @@
     {
       "author": "",
       "comments_url": "",
-      "content": "<p>오늘은 산에 눈이 내렸습니다.</p>",
-      "enclosures": [],
-      "hash": "5a5766e178b97be06fcf46def0199c6d3a09cd2c5479d0e36937eb8cf755fe19",
-      "language": "",
-      "published_at": "2006-01-01T15:04:05Z",
-      "reading_time": 0,
-      "tags": [],
-      "title": "똠방각하와 펲시",
-      "url": "https://mountain.example/1"
-    },
-    {
-      "author": "",
-      "comments_url": "",
       "content": "<p>다음 글은 잘 보입니다.</p>",
       "enclosures": [],
       "hash": "46e0fbef80cb1e306a9871f37fa10e45d646d78e8f2b0a8df25b1b66975f0667",
       "language": "",
       "published_at": "2006-01-02T15:04:05Z",
-      "reading_time": 0,
+      "reading_time": 1,
       "tags": [],
       "title": "깨진A 글자",
       "url": "https://mountain.example/2"
+    },
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "<p>오늘은 산에 눈이 내렸습니다.</p>",
+      "enclosures": [],
+      "hash": "5a5766e178b97be06fcf46def0199c6d3a09cd2c5479d0e36937eb8cf755fe19",
+      "language": "",
+      "published_at": "2006-01-01T15:04:05Z",
+      "reading_time": 1,
+      "tags": [],
+      "title": "똠방각하와 펲시",
+      "url": "https://mountain.example/1"
     }
   ],
   "feed_url": "http://127.0.0.1:18080/feeds/euc-kr.xml",

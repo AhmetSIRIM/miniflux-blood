@@ -4,28 +4,28 @@
     {
       "author": "",
       "comments_url": "",
-      "content": "<p>窓から海が見えます。</p>",
-      "enclosures": [],
-      "hash": "983913a391484aaf6477c3c86f0f79ebb5dbb3e276b08bf809bc1e52be4cd265",
-      "language": "",
-      "published_at": "2006-01-01T15:04:05Z",
-      "reading_time": 0,
-      "tags": [],
-      "title": "海沿いの駅",
-      "url": "https://train.example/1"
-    },
-    {
-      "author": "",
-      "comments_url": "",
       "content": "<p>続きは読めます。</p>",
       "enclosures": [],
       "hash": "d4f40cb548a69c71e880ec65d44fd64476fce6e75d0ce222109ce59893d4234d",
       "language": "",
       "published_at": "2006-01-02T15:04:05Z",
-      "reading_time": 0,
+      "reading_time": 1,
       "tags": [],
       "title": "壊れたｶﾅ文字",
       "url": "https://train.example/2"
+    },
+    {
+      "author": "",
+      "comments_url": "",
+      "content": "<p>窓から海が見えます。</p>",
+      "enclosures": [],
+      "hash": "983913a391484aaf6477c3c86f0f79ebb5dbb3e276b08bf809bc1e52be4cd265",
+      "language": "",
+      "published_at": "2006-01-01T15:04:05Z",
+      "reading_time": 1,
+      "tags": [],
+      "title": "海沿いの駅",
+      "url": "https://train.example/1"
     }
   ],
   "feed_url": "http://127.0.0.1:18080/feeds/iso-2022-jp.xml",

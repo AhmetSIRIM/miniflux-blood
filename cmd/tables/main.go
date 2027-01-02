@@ -20,7 +20,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,8 +38,8 @@ func main() {
 		"src/charset/tables.blood":      charsetTables(),
 		"src/charset/wide_tables.blood": wideTables(),
 		"src/charset/sums_tests.blood":  wideSums(),
-		"src/pattern/tables.blood":      patternTables(),
 		"src/text/tables.blood":         textTables(),
+		"src/unicode/tables.blood":      unicodeTables(),
 		"src/xml/tables.blood":          xmlTables(),
 	} {
 		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
@@ -163,34 +162,6 @@ priv const PRINTABLE: [(u32, u32); %d] = [
 priv const LETTERS_AND_NUMBERS: [(u32, u32); %d] = [
 %s]
 `, len(printable), lines(printable), len(letters), lines(letters))
-}
-
-// patternTables writes the names in the form that regexp looks for: without spaces, hyphens and underscores, and with a
-// capital first.
-func patternTables() string {
-	names := []string{"Any", "Assigned", "ASCII"}
-	names = slices.AppendSeq(names, maps.Keys(unicode.Categories))
-	names = slices.AppendSeq(names, maps.Keys(unicode.CategoryAliases))
-	names = slices.AppendSeq(names, maps.Keys(unicode.Scripts))
-	var groups []string
-	for _, name := range names {
-		if _, err := regexp.Compile(`\p{` + name + `}`); err != nil {
-			log.Fatal(err)
-		}
-		name = strings.NewReplacer("_", "", "-", "", " ", "").Replace(name)
-		groups = append(groups, strconv.Quote(strings.ToUpper(name[:1])+strings.ToLower(name[1:])))
-	}
-	slices.Sort(groups)
-	groups = slices.Compact(groups)
-	return fmt.Sprintf(`// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
-// SPDX-License-Identifier: BSD-3-Clause
-// Written by cmd/tables from the tables of Go.
-namespace miniflux_blood.pattern
-
-/// The names of categories and scripts in \p{...}, in order.
-priv const UNICODE_GROUPS: [str; %d] = [
-%s]
-`, len(groups), lines(groups))
 }
 
 // rangesOf returns the characters that have a property.

@@ -37,8 +37,33 @@ test "the entries of a feed share the limit on the size of their content" {
     provide { std.sys.Host } {
         let feed = feed_with("https://site.example/a", "some words")
         feed.entries.push(feed.entries[0].clone())
-        process(mut feed, miniflux_blood.html.Room { left: 15 })
+        process(mut feed, Settings {}, miniflux_blood.html.Room { left: 15 })
         assert feed.entries[0].content == "some words"
         assert feed.entries[1].content == ""
+    }
+}
+
+test "rules see the entries before anything changes them, and the oldest entry comes first" {
+    provide { std.sys.Host } {
+        let feed = feed_with("https://site.example/b?utm_source=x", "<script>secret</script>two words")
+        let first = feed.entries[0].clone()
+        first.url = "https://site.example/a?utm_source=x"
+        feed.entries.push(move first)
+        process(mut feed, Settings { rules: miniflux_blood.filter.RuleTexts { user_keep: "EntryURL=utm_source\nEntryContent=nothing" }, address_rule: "rewrite(\"(.)$\"|\"$1/full\")", reading_speed: 1, opens_new_tab: false })
+        assert [entry.url.clone() for entry in feed.entries] == ["https://site.example/a/full", "https://site.example/b/full"]
+        assert feed.entries[0].content == "two words" && feed.entries[0].reading_time == 2
+        process(mut feed, Settings { rules: miniflux_blood.filter.RuleTexts { feed_block: "EntryURL=/a/" } })
+        assert [entry.url.clone() for entry in feed.entries] == ["https://site.example/b/full"]
+    }
+}
+
+test "the reading time is only estimated if the user wants it and the feed has none" {
+    provide { std.sys.Host } {
+        let feed = feed_with("https://site.example/a", "two words")
+        process(mut feed, Settings { shows_reading_time: false })
+        assert feed.entries[0].reading_time == 0
+        feed.entries[0].reading_time = 7
+        process(mut feed)
+        assert feed.entries[0].reading_time == 7
     }
 }
