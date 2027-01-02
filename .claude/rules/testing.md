@@ -19,6 +19,7 @@
 | Tests in `src` | single parts, and the samples against stored results of Miniflux | every pull request | `blood test` |
 | Damaged input | that broken documents never crash the program | every pull request | `blood test -k damaged --seeds 2000` |
 | Comparison | that both programs give the same for samples, damaged copies, redirects and failing servers | every pull request | see below |
+| Comparison of the rules | that the rules for entries do the same in both programs, and that patterns find what they find in Go | every pull request | see below |
 | Comparison of the servers | that both answer the same requests alike, with the same lines in their logs | every pull request | see below |
 | API tests of Miniflux | that our server passes them for what it has | every pull request | see below |
 | Database comparison | that both programs migrate every older version alike, also when a migration fails, is stopped, or runs twice at once, and read `DATABASE_URL` alike | every pull request | see below |
@@ -29,6 +30,13 @@ The comparison needs Go. The source of Miniflux goes to a folder outside of this
 scripts/build-miniflux.sh /tmp/miniflux build/miniflux
 blood build -o build/miniflux_blood
 go run ./cmd/compare -ours build/miniflux_blood -theirs build/miniflux -damaged 200
+```
+
+With `-rules`, `cmd/compare` makes up patterns, texts, rules and entries. `src/comparison` is a program for this only, which applies our rules to them:
+
+```sh
+blood build miniflux_blood.comparison.main -o build/comparison
+go run ./cmd/compare -ours build/comparison -theirs build/miniflux -rules
 ```
 
 The database comparison needs the same two programs, `psql`, `pg_dump`, and a PostgreSQL server on which it may create databases. Their names start with `compare_database_`:

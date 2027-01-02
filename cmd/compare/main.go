@@ -9,6 +9,9 @@
 // it creates on that PostgreSQL server and removes again. Their names start with
 // w_srv_compare_. A difference that is known has its reason next to the request in
 // requests.go, and the command also fails if it is gone.
+//
+// With -rules it compares what the rules of users do to entries that are made up. Our
+// program is then the one of src/comparison.
 package main
 
 import (
@@ -58,6 +61,7 @@ func main() {
 	seed := flag.Uint64("seed", 1, "decides how the copies are damaged")
 	database := flag.String("database", "", "the address of a PostgreSQL server: compare the programs as servers there, and not the feeds")
 	port := flag.Int("port", 18081, "the first of the two ports for the servers")
+	rules := flag.Bool("rules", false, "compare the rules for entries, and not the feeds")
 	update := flag.Bool("update", false, "store what Miniflux reads from the samples as the expected results")
 	flag.Parse()
 	if *ours == "" || *theirs == "" {
@@ -65,6 +69,12 @@ func main() {
 	}
 	if *database != "" {
 		if err := compareServers(*ours, *theirs, *database, *port); err != nil {
+			log.Fatal("compare: ", err)
+		}
+		return
+	}
+	if *rules {
+		if err := compareRules(*ours, *theirs, *seed); err != nil {
 			log.Fatal("compare: ", err)
 		}
 		return

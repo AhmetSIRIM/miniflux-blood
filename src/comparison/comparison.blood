@@ -1,0 +1,112 @@
+/// A program for the command `compare` and not for users: it applies rules to patterns and entries that are made up. Each
+/// line of the standard input is a case in JSON, and each line of the output is its result.
+namespace miniflux_blood.comparison
+
+/// A pattern, what to put in its place, and texts to look at.
+@derive(std.Json)
+priv struct PatternCase { pattern: str, replacement: str, texts: Vec<str> }
+
+/// The texts after the replacement, or none for those without the pattern.
+@derive(std.Json)
+priv struct PatternResult { is_valid: bool, texts: Vec<Option<str>> }
+
+/// Entries of a feed, and the settings of its user under the names that they have in Miniflux.
+@derive(std.Json)
+priv struct EntryCase {
+    user_block_filter_entry_rules: str,
+    user_keep_filter_entry_rules: str,
+    block_filter_entry_rules: str,
+    keep_filter_entry_rules: str,
+    blocklist_rules: str,
+    keeplist_rules: str,
+    url_rewrite_rules: str,
+    show_reading_time: bool,
+    default_reading_speed: i64,
+    cjk_reading_speed: i64,
+    open_external_links_in_new_tab: bool,
+    feed_url: str,
+    site_url: str,
+    entries: Vec<CaseEntry>,
+}
+
+/// An entry with its date in seconds and nanoseconds since the start of 1970.
+@derive(std.Json)
+priv struct CaseEntry {
+    title: str,
+    url: str,
+    comments_url: str,
+    content: str,
+    author: str,
+    tags: Vec<str>,
+    seconds: i64,
+    nanos: u32,
+    reading_time: i64,
+}
+
+@derive(std.Json)
+priv struct EntryResult { is_valid_url_rewrite: bool, entries: Vec<CaseEntry> }
+
+priv const MAX_INPUT: u64 = 1_000_000_000
+
+priv struct Failure { message: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { answer()?; 0 } catch { Failure { message } => { std.sys.Stdio.eprintln(message); 1 } }
+    }
+}
+
+priv fn answer() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Failure } {
+    let arguments = std.os.args()
+    if arguments.len() != 1 { fail Failure { message: "usage: comparison patterns|entries" } }
+    let bytes = std.sys.Stdio.read_all_bytes(MAX_INPUT) catch { std.sys.IoError { .. } => fail Failure { message: "cannot read the cases" } }
+    let input = bytes.to_str() catch { std.Malformed { .. } => fail Failure { message: "the cases are no text" } }
+    for line in std.text.lines(input) {
+        let result = match arguments[0] {
+            "patterns" => std.json.encode(apply_pattern(std.json.decode<PatternCase>(line) catch { std.json.Bad { .. } => fail Failure { message: "no case: $line" } })),
+            "entries" => std.json.encode(apply_rules(std.json.decode<EntryCase>(line) catch { std.json.Bad { .. } => fail Failure { message: "no case: $line" } })),
+            other => fail Failure { message: "unknown kind of cases: $other" },
+        }
+        std.sys.Stdio.write_out("$result\n") catch { std.sys.IoError { .. } => fail Failure { message: "cannot write a result" } }
+    }
+}
+
+priv fn apply_pattern(case: PatternCase) -> PatternResult {
+    let pattern: Option<miniflux_blood.pattern.Pattern> = try miniflux_blood.pattern.Pattern.parse(case.pattern)
+    let replacement: Option<miniflux_blood.pattern.Replacement> = try miniflux_blood.pattern.Replacement.parse(case.pattern, case.replacement)
+    if pattern is .Some(pattern) && replacement is .Some(replacement) {
+        let texts: Vec<Option<str>> = [if pattern.is_in(text) { replacement.replace_all(text, std.u64.MAX) } else { .None } for text in case.texts]
+        return PatternResult { is_valid: true, texts }
+    }
+    PatternResult { is_valid: false, texts: [] }
+}
+
+priv fn apply_rules(case: EntryCase) -> EntryResult needs { std.sys.Clock, std.sys.Stdio } {
+    let feed = miniflux_blood.feed.Feed {
+        title: "", feed_url: case.feed_url.clone(), site_url: case.site_url.clone(), description: "", language: "", icon_url: "", ttl_minutes: 0,
+        entries: [
+            miniflux_blood.feed.Entry {
+                hash: "", title: e.title.clone(), url: e.url.clone(), comments_url: e.comments_url.clone(), language: "",
+                published_at: miniflux_blood.date.Moment { seconds: e.seconds, nanos: e.nanos }, content: e.content.clone(), author: e.author.clone(),
+                reading_time: e.reading_time, enclosures: [], tags: e.tags.clone(),
+            } for e in case.entries
+        ],
+    }
+    miniflux_blood.processor.process(mut feed, miniflux_blood.processor.Settings {
+        rules: miniflux_blood.filter.RuleTexts {
+            user_block: case.user_block_filter_entry_rules.clone(), feed_block: case.block_filter_entry_rules.clone(),
+            user_keep: case.user_keep_filter_entry_rules.clone(), feed_keep: case.keep_filter_entry_rules.clone(),
+            blocklist: case.blocklist_rules.clone(), keeplist: case.keeplist_rules.clone(),
+        },
+        address_rule: case.url_rewrite_rules.clone(),
+        opens_new_tab: case.open_external_links_in_new_tab, shows_reading_time: case.show_reading_time,
+        reading_speed: case.default_reading_speed, cjk_reading_speed: case.cjk_reading_speed,
+    })
+    let entries = [
+        CaseEntry {
+            title: e.title.clone(), url: e.url.clone(), comments_url: e.comments_url.clone(), content: e.content.clone(), author: e.author.clone(),
+            tags: e.tags.clone(), seconds: e.published_at.seconds, nanos: e.published_at.nanos, reading_time: e.reading_time,
+        } for e in feed.entries
+    ]
+    EntryResult { is_valid_url_rewrite: miniflux_blood.rewrite.is_address_rule(case.url_rewrite_rules), entries }
+}

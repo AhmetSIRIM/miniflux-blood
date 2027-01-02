@@ -62,6 +62,8 @@ jobs:
       - run: blood build -o build/miniflux_blood
       - run: scripts/build-miniflux.sh "${RUNNER_TEMP}/miniflux" build/miniflux
       - run: go run ./cmd/compare -ours build/miniflux_blood -theirs build/miniflux -damaged 200 "${RUNNER_TEMP}/miniflux/internal/reader/parser/testdata/large_rss.xml"
+      - run: blood build miniflux_blood.comparison.main -o build/comparison
+      - run: go run ./cmd/compare -ours build/comparison -theirs build/miniflux -rules
       - run: scripts/start-postgres.sh >> "${GITHUB_ENV}"
       - run: go run ./cmd/compare-database -ours build/miniflux_blood -theirs build/miniflux
       - run: go run ./cmd/compare -ours build/miniflux_blood -theirs build/miniflux -database "${DATABASE_URL}"
