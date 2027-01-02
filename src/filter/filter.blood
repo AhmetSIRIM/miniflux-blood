@@ -50,17 +50,12 @@ pub fn RuleTexts.blocked(t: RuleTexts, entries: [miniflux_blood.feed.Entry], now
     let patterns = ReadyPatterns {}
     let blocked: Vec<bool> = [false for _ in entries]
     for rule in rules_in([t.user_block.clone(), t.feed_block.clone()]) { rule.mark(mut blocked, entries, now, mut patterns) }
+    if t.blocklist != "" { let _ = patterns.mark(t.blocklist, mut blocked, entries, is_anywhere) }
     let kept = blocked.clone()
     let keeping = rules_in([t.user_keep.clone(), t.feed_keep.clone()])
     for rule in keeping { rule.mark(mut kept, entries, now, mut patterns) }
-    let kept_by_list = blocked.clone()
-    if t.blocklist != "" { let _ = patterns.mark(t.blocklist, mut blocked, entries, is_anywhere) }
-    let has_keeplist = keeping.len() == 0 && t.keeplist != "" && patterns.mark(t.keeplist, mut kept_by_list, entries, is_anywhere)
-    if keeping.len() == 0 {
-        // A list that is missing or has a mistake keeps everything.
-        if !has_keeplist { return blocked }
-        kept = kept_by_list
-    }
+    // Without such rules, the old list counts. If it is missing or has a mistake, it keeps everything.
+    if keeping.len() == 0 && !(t.keeplist != "" && patterns.mark(t.keeplist, mut kept, entries, is_anywhere)) { return blocked }
     for i in 0..entries.len() { blocked[i] = blocked[i] || !kept[i] }
     blocked
 }
