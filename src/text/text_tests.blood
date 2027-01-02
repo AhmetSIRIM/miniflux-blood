@@ -66,7 +66,20 @@ priv fn sum_over_all(change: std.text.Char -> u32) -> u64 {
     sum
 }
 
+priv fn first_of_lower(char: std.text.Char) -> u32 {
+    let text = ""
+    text.push_char(char)
+    let first: u32 = 0
+    for small in lower(text).chars() { let code: u32 = small; first = code; break }
+    first
+}
+
 test "every character has the case for titles that Go knows, and no newer one" {
     // The sum is that of unicode.ToTitle.
     assert sum_over_all(|char| title_char(char)) == 470_905
+}
+
+test "every character has the lower case that Go knows, and no newer one" {
+    // The sum is that of unicode.ToLower.
+    assert sum_over_all(|char| first_of_lower(char)) == 636_402
 }

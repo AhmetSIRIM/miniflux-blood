@@ -100,7 +100,7 @@ pub fn decimal(text: str) -> Option<f64> {
 /// Returns the text in lower case, character by character as Go does it.
 pub fn lower(text: str) -> str {
     let out = ""
-    for char in text.chars() { if char == '\u{130}' { out.push("i") } else { out.push_char(std.text.lower_char(char)) } }
+    for char in text.chars() { if char == '\u{130}' { out.push("i") } else { out.push_char(case_known(char, std.text.lower_char(char))) } }
     out
 }
 
