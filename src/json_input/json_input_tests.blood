@@ -8,7 +8,7 @@ priv fn sample(body: [u8]) -> Fields fails { Refused } {
 }
 
 /// Why the body is refused.
-priv fn reason(body: [u8]) -> str { try { let _ = sample(body)?; "" } catch { Refused { message } => message } }
+priv fn reason(body: [u8]) -> str { try { let _ = sample(body)?; "" } catch { Refused { message, .. } => message } }
 
 test "a field keeps the last value, and its name has no case" {
     let fields = sample(r#" {"NAME": "a", "na\u006de": "b", "other": [{"name": [1]}], "count": -7, "Speed": 15e-1, "is_on": true} and more"#)?
@@ -71,6 +71,13 @@ test "a message only has what Go has read" {
     let spaces = " ".repeat(63)
     assert reason("$spaces\u{e9}") == r"invalid character '\xc3' looking for beginning of value"
     assert reason("${" ".repeat(59)}\"\\u1\"  ") == "invalid escape sequence `\\u1\"` in string"
+}
+
+test "Go reads on until it knows where the value ends" {
+    for (body, needed) in [
+        ("", 1u64), ("  ", 3), ("{} ", 2), (" \"a\" x", 4), ("null1", 4), ("12", 3), ("12 3", 3), ("{\"a\": [1", 9), ("x  ", 1), ("{\"a\": tru}", 10), ("\"\\x\"  ", 3), ("\"\\u12x4\"  ", 7), ("\"a\nb\"", 3),
+    ] { assert bytes_needed(body) == needed }
+    for (count, room) in [(1u64, 64u64), (64, 64), (65, 128), (1_048_576, 1_048_576), (1_048_577, 2_097_152)] { assert room_for(count) == room }
 }
 
 test "brackets can be 10000 deep" {

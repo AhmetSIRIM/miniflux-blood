@@ -78,14 +78,17 @@ priv fn finished(request: Request, site: Site, start: u64, move reply: Reply) ->
 /// The pool could also wait for one, but nothing can end that.
 pub fn answer(move request: Request, body: [u8], site: Site, came_at: u64, free: std.sync.Semaphore) -> Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     let start = std.sys.Clock.now()
-    match begin(mut request, site) {
+    let keeps_open = request.can_skip(body.len)
+    let reply = match begin(mut request, site) {
         .Nothing(reply) => reply,
-        .Page | .Password => finished(request, site, start, miniflux_blood.api.answer(request, body, site, free)),
+        .Page | .Password => finished(request, site, start, miniflux_blood.api.answer(request, body, site, free, mut keeps_open)),
         .Check => {
             let reply = readiness(came_at, free)
             if route_of(request.escaped_path) == "/healthcheck" { finished(request, site, start, move reply) } else { reply }
         },
     }
+    if !keeps_open { reply.set("Connection", "close") }
+    reply
 }
 
 /// Answers what needs nothing but the path: a path that has to be written in another way, or none for the others.

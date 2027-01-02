@@ -40,6 +40,15 @@ pub fn Request.of(request: http.Request) -> Request {
     }
 }
 
+/// How much of a body the server of Go still reads after the answer, to take the next request.
+priv const SKIPPED_BODY: u64 = 262_144
+
+/// Whether the next request can follow over the same connection after this much of the body that no page reads.
+pub fn Request.can_skip(request: Request, rest: u64) -> bool {
+    // Go counts the last byte only if it knows how long the body is.
+    rest < SKIPPED_BODY || rest == SKIPPED_BODY && request.body_length == 0
+}
+
 priv fn method_name(method: http.Method) -> str {
     match method {
         .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Delete => "DELETE", .Patch => "PATCH",

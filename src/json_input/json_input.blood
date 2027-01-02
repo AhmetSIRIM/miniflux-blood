@@ -22,7 +22,11 @@ pub struct Fields { priv values: Map<str, Value> }
 
 /// Why the JSON cannot be read, in the words of Go.
 @derive(Eq, Show)
-pub struct Refused { pub message: str }
+pub struct Refused {
+    pub message: str,
+    /// Where Go has found a mistake in the syntax.
+    pub at: u64 = 0,
+}
 
 pub fn Fields.text(fields: Fields, name: str) -> Option<str> { match fields.values.lookup(name) { .Some(.Text(text)) => .Some(text.clone()), _ => .None } }
 pub fn Fields.flag(fields: Fields, name: str) -> Option<bool> { match fields.values.lookup(name) { .Some(.Flag(flag)) => .Some(flag), _ => .None } }

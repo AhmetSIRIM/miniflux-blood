@@ -53,7 +53,7 @@ priv fn one_user(request: miniflux_blood.server.Request, caller: miniflux_blood.
     user_reply(request, found_user(request, move found))
 }
 
-priv fn new_user(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, caller: miniflux_blood.storage.User, free: std.sync.Semaphore) -> miniflux_blood.server.Reply
+priv fn new_user(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, caller: miniflux_blood.storage.User, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply
     needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Random }
 {
     if !caller.is_admin { return miniflux_blood.server.forbidden(request) }
@@ -61,7 +61,7 @@ priv fn new_user(request: miniflux_blood.server.Request, body: [u8], site: minif
         miniflux_blood.json_input.Field { name: "username", kind: .Text }, miniflux_blood.json_input.Field { name: "password", kind: .Text },
         miniflux_blood.json_input.Field { name: "is_admin", kind: .Flag }, miniflux_blood.json_input.Field { name: "google_id", kind: .Text },
         miniflux_blood.json_input.Field { name: "openid_connect_id", kind: .Text },
-    ]) { .Ok(fields) => fields, .Err(reply) => return reply }
+    ], mut keeps_open) { .Ok(fields) => fields, .Err(reply) => return reply }
     let username = fields.text("username") ?? ""
     let password = fields.text("password") ?? ""
     if username == "" { return miniflux_blood.server.bad_request(request, "The username is mandatory.") }
@@ -100,12 +100,12 @@ priv fn changeable() -> Vec<miniflux_blood.json_input.Field> {
     fields
 }
 
-priv fn changed_user(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, caller: miniflux_blood.storage.User, free: std.sync.Semaphore) -> miniflux_blood.server.Reply
+priv fn changed_user(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, caller: miniflux_blood.storage.User, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply
     needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Random }
 {
     let id = id_in(request)
     if id == 0 { return miniflux_blood.server.bad_request(request, "invalid user ID") }
-    let changes = match fields_of(request, body, site, "UserModificationRequest", changeable()) { .Ok(fields) => fields, .Err(reply) => return reply }
+    let changes = match fields_of(request, body, site, "UserModificationRequest", changeable(), mut keeps_open) { .Ok(fields) => fields, .Err(reply) => return reply }
     let user = match allowed_change(request, site, caller, id, changes, free) { .Ok(user) => user, .Err(reply) => return reply }
     user.change(changes)
     let outcome = try {

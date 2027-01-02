@@ -12,10 +12,10 @@ priv fn api_keys(request: miniflux_blood.server.Request, user_id: i64) -> minifl
     }
 }
 
-priv fn new_api_key(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user_id: i64, free: std.sync.Semaphore) -> miniflux_blood.server.Reply
+priv fn new_api_key(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, user_id: i64, free: std.sync.Semaphore, mut keeps_open: bool) -> miniflux_blood.server.Reply
     needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Random }
 {
-    let fields = match fields_of(request, body, site, "APIKeyCreationRequest", [miniflux_blood.json_input.Field { name: "description", kind: .Text }]) {
+    let fields = match fields_of(request, body, site, "APIKeyCreationRequest", [miniflux_blood.json_input.Field { name: "description", kind: .Text }], mut keeps_open) {
         .Ok(fields) => fields,
         .Err(reply) => return reply,
     }

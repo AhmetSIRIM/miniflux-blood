@@ -34,7 +34,8 @@ priv fn request(method: str, path: str, headers: Vec<(str, str)>) -> miniflux_bl
 priv const LOGIN: (str, str) = ("Authorization", "Basic YWRtaW46cGFzc3dvcmQ=")
 
 priv fn outcome(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
-    provide { std.sys.Fs.Empty, std.sys.Random.Fixed } { early_answer(request, site) ?? answer(request, [], site, std.sync.Semaphore.new(1)) }
+    let keeps_open = true
+    provide { std.sys.Fs.Empty, std.sys.Random.Fixed } { early_answer(request, site) ?? answer(request, [], site, std.sync.Semaphore.new(1), mut keeps_open) }
 }
 
 test "a browser may ask from every website" {
@@ -143,7 +144,8 @@ priv fn outcome_of(method: str, path: str, body: str, is_admin: bool, move rows:
     for _ in 0..2 { sql.RecorderCtrl.push_exec(1) }
     for found in move rows { sql.RecorderCtrl.push_rows(found) }
     let asked = request(method, path, [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
-    provide { std.sys.Fs.Empty } { early_answer(asked, site([])) ?? answer(asked, std.bytes.of_str(body), site([]), std.sync.Semaphore.new(1)) }
+    let keeps_open = true
+    provide { std.sys.Fs.Empty } { early_answer(asked, site([])) ?? answer(asked, std.bytes.of_str(body), site([]), std.sync.Semaphore.new(1), mut keeps_open) }
 }
 
 test "a user without rights learns nothing about the others" {
@@ -191,7 +193,8 @@ priv fn status_with_hash(method: str, path: str, body: str, move found: sql.Rows
         for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
         sql.RecorderCtrl.push_commit_ok()
         let asked = request(method, path, [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
-        answer(asked, std.bytes.of_str(body), site([]), free).status
+        let keeps_open = true
+        answer(asked, std.bytes.of_str(body), site([]), free, mut keeps_open).status
     }
 }
 
@@ -223,6 +226,39 @@ test "only pages that read a body refuse one that is too long" {
     }
 }
 
+/// The answer to a body for a new key, and whether the connection stays open.
+priv fn outcome_of_body(body: str, is_announced: bool) -> (str, bool) {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Fs.Empty, std.sys.Random.Fixed } {
+        sql.RecorderCtrl.push_rows(row_of_user(1, true))
+        for _ in 0..2 { sql.RecorderCtrl.push_exec(1) }
+        let asked = request("POST", "/v1/api-keys", [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
+        if is_announced { asked.body_length = body.len() }
+        let keeps_open = true
+        let reply = answer(asked, std.bytes.of_str(body), site([("HTTP_SERVER_MAX_BODY_SIZE", "1")]), std.sync.Semaphore.new(1), mut keeps_open)
+        (miniflux_blood.text.from_bytes(reply.body), keeps_open)
+    }
+}
+
+test "a connection stays open if Go reads the rest of the body" {
+    let limit: u64 = 1_048_576
+    // Go reads 64 bytes of these to find the mistake.
+    for (size, is_announced, expected) in [(262_208u64, false, true), (262_209, false, false), (262_207, true, true), (262_208, true, false), (limit + 1, false, false)] {
+        let (_, keeps_open) = outcome_of_body("x${" ".repeat(size - 1)}", is_announced)
+        assert keeps_open == expected
+    }
+    // It has read more than half of this one, and then the rest is short.
+    assert outcome_of_body("${" ".repeat(600_000)}x${" ".repeat(448_576)}", false).1
+}
+
+test "a value that the limit cuts is too long" {
+    let limit: u64 = 1_048_576
+    for (body, is_too_long) in [("${" ".repeat(limit - 1)}12", true), ("${" ".repeat(limit - 1)}1", false), ("${" ".repeat(limit - 2)}1 2", false), ("${" ".repeat(limit - 2)}[]1", false), ("${" ".repeat(limit - 1)}[]", true)] {
+        let (text, keeps_open) = outcome_of_body(body, false)
+        assert text.contains(TOO_LARGE) == is_too_long
+        assert keeps_open != is_too_long
+    }
+}
+
 /// Gives the file of a time zone once, and only while nobody holds the one connection to the database.
 priv layer SaboteurFs(free: std.sync.Semaphore, unread: std.sync.Semaphore): std.sys.Fs needs { std.sys.Fs } {
     fn resolve(path: str) -> str fails { std.sys.IoError } {
@@ -238,7 +274,8 @@ priv fn users_with(path: str, move found: sql.Rows, free: view std.sync.Semaphor
         sql.RecorderCtrl.push_rows(row_of_user(1, true, "Asia/Kathmandu"))
         for _ in 0..2 { sql.RecorderCtrl.push_exec(1) }
         sql.RecorderCtrl.push_rows(found)
-        miniflux_blood.text.from_bytes(answer(request("GET", path, [("X-Auth-Token", "key")]), [], site([]), free).body)
+        let keeps_open = true
+        miniflux_blood.text.from_bytes(answer(request("GET", path, [("X-Auth-Token", "key")]), [], site([]), free, mut keeps_open).body)
     }
 }
 
