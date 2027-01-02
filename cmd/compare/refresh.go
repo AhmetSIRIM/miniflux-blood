@@ -33,6 +33,12 @@ func (t *told) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t.most.Store(max(t.most.Load(), t.waiting.Add(1)))
 	time.Sleep(t.wait)
 	t.waiting.Add(-1)
+	if len(t.after) > 0 {
+		// A date has no parts of a second. Near the end of one, the program could count one second less than the other program.
+		if part := time.Duration(time.Now().Nanosecond()); part > time.Second/2 {
+			time.Sleep(time.Second + 10*time.Millisecond - part)
+		}
+	}
 	for name, value := range t.headers {
 		w.Header()[http.CanonicalHeaderKey(name)] = []string{value}
 	}
@@ -494,14 +500,23 @@ func checkChangesMeanwhile(s *side, feeds *feedServer) error {
 	}
 	// meanwhile asks for the feed, does something while the server is slow, and returns the status.
 	meanwhile := func(id int, do func() error) (int, error) {
-		feeds.told.Store(&told{wait: 3 * pause, headers: map[string]string{"ETag": `"new"`}, body: shortFeed})
+		slow := &told{wait: 3 * pause, headers: map[string]string{"ETag": `"new"`}, body: shortFeed}
+		feeds.told.Store(slow)
 		done := make(chan outcome, 1)
 		go func() {
 			answer, err := s.ask("PUT", refresh(id, ""))
 			done <- outcome{answer, err}
 		}()
-		time.Sleep(pause)
+		for deadline := time.Now().Add(patience); slow.waiting.Load() == 0; time.Sleep(time.Millisecond) {
+			if len(done) > 0 || time.Now().After(deadline) {
+				return 0, fmt.Errorf("%s does not ask the server of feed %d", s.name, id)
+			}
+		}
 		err := do()
+		// A program that ends gives its answers first.
+		if err == nil && s.command != nil && slow.waiting.Load() == 0 {
+			err = errors.New("this took longer than the answer of the server")
+		}
 		found := <-done
 		return found.status, errors.Join(err, found.err)
 	}

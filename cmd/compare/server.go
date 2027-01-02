@@ -70,6 +70,8 @@ type side struct {
 	// exited gets the result of the program when it ends.
 	exited chan error
 	log    *os.File
+	// asked is when the last request began.
+	asked time.Time
 	// read says how much of the log was looked at.
 	read int64
 	// created and started are the times of the database before it was filled, and before the requests of a setting.
@@ -426,7 +428,15 @@ func (s *side) lines() []string {
 		return []string{err.Error()}
 	}
 	s.read += int64(len(content))
-	return strings.FieldsFunc(strings.ReplaceAll(string(content), s.address, "ADDRESS"), func(char rune) bool { return char == '\n' })
+	lines := strings.FieldsFunc(strings.ReplaceAll(string(content), s.address, "ADDRESS"), func(char rune) bool { return char == '\n' })
+	for number, line := range lines {
+		if match := nextCheck.FindStringSubmatch(line); match != nil {
+			if at, err := time.Parse("2006-01-02T15:04:05.000Z07:00", match[2]); err == nil && len(match[2]) == len(at.Format("2006-01-02T15:04:05.000Z07:00")) {
+				lines[number] = match[1] + fmt.Sprintf("in %.0f minutes", at.Sub(s.asked).Minutes()) + at.Format("Z07:00")
+			}
+		}
+	}
+	return lines
 }
 
 // checkTimes makes sure that the program stored when the user logged in and when the key was used.
@@ -456,6 +466,7 @@ func (s *side) ask(method, request string) (answer, error) {
 
 // askAndEnd also sends the rest of the request, and closes its side of the connection if the request ends.
 func (s *side) askAndEnd(method string, exchange exchange) (answer, error) {
+	s.asked = time.Now()
 	connection, err := net.DialTimeout("tcp", s.address, patience)
 	if err != nil {
 		return answer{}, err
@@ -1016,11 +1027,6 @@ func comparable(lines []string) []string {
 		if match := timeBefore.FindStringSubmatch(line); match != nil {
 			if at, err := time.Parse(time.RFC3339, match[2]); err == nil && time.Since(at).Abs() < time.Hour {
 				line = match[1] + now + at.Format("Z07:00")
-			}
-		}
-		if match := nextCheck.FindStringSubmatch(line); match != nil {
-			if at, err := time.Parse("2006-01-02T15:04:05.000Z07:00", match[2]); err == nil && len(match[2]) == len(at.Format("2006-01-02T15:04:05.000Z07:00")) {
-				line = match[1] + fmt.Sprintf("in %.0f minutes", time.Until(at).Minutes()) + at.Format("Z07:00")
 			}
 		}
 		if !otherLines.MatchString(line) {
