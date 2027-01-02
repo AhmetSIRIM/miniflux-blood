@@ -68,6 +68,23 @@ priv fn last_not_space(text: [u8], from: u64) -> u64 {
     end
 }
 
+/// Reads a decimal number as Go does, or returns none for another text. One that is too large is infinite.
+///
+/// Go reads no more of an exponent once it has reached 10000. So a number with more zeros than that is not what it says, even
+/// if the exponent makes up for them.
+pub fn decimal(text: str) -> Option<f64> {
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) != 'e' && text.byte(at) != 'E' { at += 1 }
+    let first = at + 1
+    if first < text.len() && (text.byte(first) == '-' || text.byte(first) == '+') { first += 1 }
+    let exponent: u64 = 0
+    for digit in first..text.len() {
+        if !std.text.is_ascii_digit(text.byte(digit)) { return .None }
+        if exponent < 10_000 { exponent = exponent * 10 + (text.byte(digit) - '0').to_u64() }
+    }
+    try std.num.parse_f64(if first < text.len() { "${text[0..first]}$exponent" } else { text.clone() })
+}
+
 /// Returns the text in lower case, character by character as Go does it.
 pub fn lower(text: str) -> str {
     let out = ""

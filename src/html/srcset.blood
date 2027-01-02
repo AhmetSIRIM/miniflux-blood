@@ -115,7 +115,7 @@ priv fn parse_density(text: str) -> Option<f64> {
         let is_between = at > 0 && at + 1 < text.len() && std.text.is_ascii_digit(text.byte(at - 1)) && std.text.is_ascii_digit(text.byte(at + 1))
         if !is_between { return .None }
     }
-    let .Ok(value) = try std.num.parse_f64(digits) else { return .None }
+    let value = miniflux_blood.text.decimal(digits)?
     if std.f64.is_finite(value) && value >= 0.0 { .Some(value) } else { .None }
 }
 

@@ -123,7 +123,7 @@ priv fn preferred_encoding(accepted: str) -> str {
         if miniflux_blood.text.cut(name, ";") is .Some((before, after)) {
             let weight = miniflux_blood.text.trim(after)
             if weight.starts_with("q=") { weight = weight[2..weight.len()].clone() }
-            let .Ok(number) = try std.num.parse_f64(weight) else { continue }
+            let .Some(number) = miniflux_blood.text.decimal(weight) else { continue }
             if number == 0.0 { continue }
             name = miniflux_blood.text.trim(before)
         }

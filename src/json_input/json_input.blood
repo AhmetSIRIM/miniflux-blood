@@ -94,7 +94,7 @@ priv fn whole(digits: str) -> Option<Value> {
 }
 
 priv fn fraction(digits: str) -> Option<Value> {
-    let .Ok(number) = try std.num.parse_f64(digits) else { return .None }
+    let number = miniflux_blood.text.decimal(digits)?
     if number == std.f64.INFINITY || number == -std.f64.INFINITY { .None } else { .Some(.Fraction(number)) }
 }
 
