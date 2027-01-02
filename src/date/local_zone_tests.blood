@@ -26,6 +26,15 @@ test "a name counts in the date of a header as the time zone of the computer has
     }
 }
 
+test "without TZ, the time zone is that of the computer" {
+    provide { std.sys.Host } {
+        let file: Option<Vec<u8>> = try std.sys.Fs.read("/etc/localtime")
+        let expected = match file { .Some(file) => LocalZone.read(file) ?? LocalZone.utc(), .None => LocalZone.utc() }
+        assert zone_of(.None).names == expected.names
+        assert zone_of(.Some("")).names.len() == 0
+    }
+}
+
 test "a broken file of a time zone is none" {
     provide { std.sys.Host } {
         let file = std.sys.Fs.read("/usr/share/zoneinfo/America/New_York")?
