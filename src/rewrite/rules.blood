@@ -1,0 +1,288 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-FileCopyrightText: Copyright 2009 The Go Authors.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Reads the rules that change the content of entries, such as `replace("a"|"b"), nl2br`. Miniflux reads them with
+/// text/scanner of Go, so numbers, comments and other literals of Go can have mistakes here too.
+namespace miniflux_blood.rewrite
+
+/// What the first argument of a rule is.
+@derive(Copy, Eq)
+pub enum FirstArgument { Anything, Pattern, Selector }
+
+/// The rules that need an argument or look at one, with the number that they need.
+priv const RULES_WITH_ARGUMENTS: [(str, u64, FirstArgument); 4] = [("replace", 2, .Pattern), ("replace_title", 2, .Pattern), ("remove", 1, .Selector), ("base64_decode", 0, .Selector)]
+
+priv const RULES_WITHOUT_ARGUMENTS: [str; 22] = [
+    "add_image_title", "add_mailto_subject", "add_dynamic_image", "add_dynamic_iframe", "add_youtube_video", "add_invidious_video",
+    "add_youtube_video_using_invidious_player", "add_youtube_video_from_id", "add_pdf_download_link", "nl2br", "convert_text_link", "convert_text_links",
+    "fix_medium_images", "use_noscript_figure_images", "add_enclosure_links", "add_castopod_episode", "add_hn_links_using_hack", "add_hn_links_using_opener",
+    "remove_tables", "remove_clickbait", "fix_ghost_cards", "remove_img_blur_params",
+]
+
+/// A rule with its arguments, which need not be UTF-8. It need not exist.
+pub struct Rule { pub name: str, pub arguments: Vec<Vec<u8>> = [] }
+
+/// What a text says, and the first mistake in it, if there is one, in the words for a client. Miniflux applies the rules also if
+/// something is wrong, because older ones were stored without a check.
+pub struct Rules { pub all: Vec<Rule>, pub mistake: Option<str> }
+
+/// Returns what a rule needs, or none if there is no such rule.
+pub fn arguments_of(name: str) -> Option<(u64, FirstArgument)> {
+    for (known, needed, first) in RULES_WITH_ARGUMENTS { if name == known { return .Some((needed, first)) } }
+    for known in RULES_WITHOUT_ARGUMENTS { if name == known { return .Some((0, .Anything)) } }
+    .None
+}
+
+priv fn groups_named(names: [str]) -> Vec<miniflux_blood.unicode.Group> {
+    [group for name in names if miniflux_blood.unicode.group_named(name) is .Some(group)]
+}
+
+priv fn is_in_any(groups: [miniflux_blood.unicode.Group], char: u32) -> bool {
+    for group in groups { if group.has(char) { return true } }
+    false
+}
+
+pub fn read_rules(text: str) -> Rules {
+    let scanner = Scanner { chars: [char for char in text.chars()] }
+    let (of_start, of_name) = (groups_named(["L"]), groups_named(["L", "Nd"]))
+    scanner.advance()
+    let _ = scanner.takes('\u{feff}')
+    let rules: Vec<Rule> = []
+    while scanner.here() is .Some(char) {
+        let start = scanner.at
+        let column = scanner.column
+        if char == '_' || is_in_any(of_start, char) {
+            while scanner.here() is .Some(next) && (next == '_' || is_in_any(of_name, next)) { scanner.advance() }
+            rules.push(Rule { name: scanner.text_since(start) })
+            continue
+        }
+        if is_decimal(char) { scanner.skip_number(false); continue }
+        scanner.advance()
+        match char {
+            '"' => {
+                let (value, _) = scanner.read_string('"')
+                scanner.advance()
+                if rules.len() == 0 { scanner.keep_mistake("The rewrite rule is invalid."); continue }
+                if value is .Some(bytes) { rules[rules.len() - 1].arguments.push(bytes.clone()) } else { scanner.add_mistake_at(column, scanner.text_since(start)) }
+            },
+            '\'' => {
+                let (_, count) = scanner.read_string('\'')
+                if count != 1 { scanner.add_mistake("invalid char literal") }
+                scanner.advance()
+            },
+            '`' => scanner.skip_raw_string(),
+            '.' => if scanner.here() is .Some(next) && is_decimal(next) { scanner.skip_number(true) },
+            '/' => scanner.skip_comment(),
+            _ => (),
+        }
+    }
+    Rules { all: rules, mistake: scanner.mistake }
+}
+
+/// Reads characters one at a time like the scanner of Go, which has always read one more than it has used.
+priv struct Scanner {
+    chars: Vec<std.text.Char>,
+    /// How many characters were read, with the end as one.
+    at: u64 = 0,
+    /// The place of the newest character in its line, or 0 for the end of a line.
+    column: u64 = 0,
+    last_column: u64 = 0,
+    /// The first one. Go goes on after it.
+    mistake: Option<str> = .None,
+}
+
+/// Returns the newest character, or none at the end.
+priv fn Scanner.here(s: Scanner) -> Option<std.text.Char> { if s.at > 0 && s.at <= s.chars.len() { .Some(s.chars[s.at - 1]) } else { .None } }
+
+priv fn Scanner.add_mistake(mut s: Scanner, detail: str) { s.add_mistake_at(if s.column > 0 { s.column } else { s.last_column }, detail) }
+
+priv fn Scanner.add_mistake_at(mut s: Scanner, column: u64, detail: str) {
+    s.keep_mistake("Invalid rewrite rule syntax near column $column: $detail (use \\\\ for a literal backslash).")
+}
+
+priv fn Scanner.keep_mistake(mut s: Scanner, mistake: str) { if s.mistake is .None { s.mistake = .Some(mistake.clone()) } }
+
+priv fn Scanner.advance(mut s: Scanner) {
+    if s.at > s.chars.len() { return }
+    s.at += 1
+    s.column += 1
+    match s.here() {
+        .Some('\0') => s.add_mistake("invalid character NUL"),
+        .Some('\n') => { s.last_column = s.column; s.column = 0 },
+        _ => (),
+    }
+}
+
+/// Goes past the character if it is the newest one.
+priv fn Scanner.takes(mut s: Scanner, char: u32) -> bool {
+    let is_here = s.here() is .Some(here) && here == char
+    if is_here { s.advance() }
+    is_here
+}
+
+/// Returns what was read from the character with this number on, without the newest one.
+priv fn Scanner.text_since(s: Scanner, start: u64) -> str {
+    let out = ""
+    for at in start..s.at { out.push_char(s.chars[at - 1]) }
+    out
+}
+
+/// Reads to the quote at the end of a text. Returns what it stands for, or none if it has a mistake, and how many characters it
+/// has.
+priv fn Scanner.read_string(mut s: Scanner, quote: u32) -> (Option<Vec<u8>>, u64) {
+    let value = std.bytes.Bytes.new()
+    let is_valid = true
+    let count: u64 = 0
+    loop {
+        let char = s.here() ?? std.text.Char('\n')
+        if char == quote { break }
+        if char == '\n' {
+            s.add_mistake("literal not terminated")
+            is_valid = false
+            break
+        }
+        s.advance()
+        if char == '\\' { if !s.read_escape(quote, mut value) { is_valid = false } } else { push_char(mut value, char) }
+        count += 1
+    }
+    (if is_valid { .Some(value.into_vec()) } else { .None }, count)
+}
+
+priv fn push_char(mut out: std.bytes.Bytes, char: std.text.Char) {
+    let text = ""
+    text.push_char(char)
+    out.push_str(text)
+}
+
+/// Adds what the characters after a backslash stand for, and returns whether they stand for anything.
+priv fn Scanner.read_escape(mut s: Scanner, quote: u32, mut out: std.bytes.Bytes) -> bool {
+    let simple: [(u32, u8); 8] = [('a', 7), ('b', 8), ('f', 12), ('n', 10), ('r', 13), ('t', 9), ('v', 11), ('\\', '\\')]
+    for (letter, byte) in simple { if s.takes(letter) { out.push_byte(byte); return true } }
+    if s.takes(quote) { out.push_byte(quote.to_u8()); return true }
+    let (count, base): (u64, u32) = if s.takes('x') { (2, 16) } else if s.takes('u') { (4, 16) } else if s.takes('U') { (8, 16) } else { (3, 8) }
+    let code: u64 = 0
+    for _ in 0..count {
+        let digit = match s.here() { .Some(char) => digit_of(char) ?? base, .None => base }
+        if digit >= base { s.add_mistake("invalid char escape"); return false }
+        code = code * base.to_u64() + digit.to_u64()
+        s.advance()
+    }
+    if count < 4 {
+        out.push_byte((code & 255).to_u8())
+        return code < 256
+    }
+    let .Some(char) = std.text.Char.check(std.num.min(code, 0x110000).to_u32()) else { return false }
+    push_char(mut out, char)
+    true
+}
+
+priv fn is_decimal(char: u32) -> bool { char >= '0' && char <= '9' }
+
+/// Returns the value of a hexadecimal digit.
+priv fn digit_of(char: u32) -> Option<u32> {
+    if is_decimal(char) { return .Some(char - '0') }
+    let small = char | 32
+    if small >= 'a' && small <= 'f' { .Some(small - 'a' + 10) } else { .None }
+}
+
+/// Goes to the end of a text in backquotes, where nothing has another meaning.
+priv fn Scanner.skip_raw_string(mut s: Scanner) {
+    while !s.takes('`') {
+        if s.here() is .None { s.add_mistake("literal not terminated"); return }
+        s.advance()
+    }
+}
+
+/// Goes past a comment if there is one after the slash.
+priv fn Scanner.skip_comment(mut s: Scanner) {
+    if s.takes('/') {
+        while s.here() is .Some(char) && char != '\n' { s.advance() }
+        return
+    }
+    if !s.takes('*') { return }
+    loop {
+        if s.here() is .None { s.add_mistake("comment not terminated"); return }
+        if s.takes('*') { if s.takes('/') { return } } else { s.advance() }
+    }
+}
+
+/// Goes past digits and the marks between them, and returns whether there is a digit. `too_large` is the first digit that
+/// the base does not have.
+priv fn Scanner.skip_digits(mut s: Scanner, base: u32, mut too_large: Option<u32>) -> bool {
+    let has_digit = false
+    while s.here() is .Some(char) {
+        if char != '_' {
+            let .Some(digit) = digit_of(char) else { break }
+            if digit >= std.num.max(base, 10) { break }
+            if digit >= base && too_large is .None { too_large = .Some(digit) }
+            has_digit = true
+        }
+        s.advance()
+    }
+    has_digit
+}
+
+/// Goes past a number of Go. With `has_point`, the point is before the newest character.
+priv fn Scanner.skip_number(mut s: Scanner, has_point: bool) {
+    let start = if has_point { s.at - 1 } else { s.at }
+    let (base, prefix): (u32, str) = (10, "")
+    let too_large: Option<u32> = .None
+    let has_digit = false
+    let is_fraction = has_point
+    if !is_fraction {
+        if s.takes('0') {
+            if s.takes('x') || s.takes('X') { base = 16; prefix = "x" } else if s.takes('o') || s.takes('O') { base = 8; prefix = "o" } else if s.takes('b') || s.takes('B') { base = 2; prefix = "b" } else { base = 8; prefix = "0"; has_digit = true }
+        }
+        if s.skip_digits(base, mut too_large) { has_digit = true }
+        is_fraction = s.takes('.')
+    }
+    let name = match prefix { "x" => "hexadecimal literal", "o" | "0" => "octal literal", "b" => "binary literal", _ => "decimal literal" }
+    if is_fraction {
+        if prefix == "o" || prefix == "b" { s.add_mistake("invalid radix point in $name") }
+        if s.skip_digits(base, mut too_large) { has_digit = true }
+    }
+    if !has_digit { s.add_mistake("$name has no digits") }
+    let is_whole = !is_fraction
+    match s.here() {
+        .Some('e' | 'E' | 'p' | 'P') => {
+            let .Some(letter) = s.here() else { return }
+            let is_binary = letter == 'p' || letter == 'P'
+            let shown = ""
+            shown.push_char(letter)
+            if !is_binary && prefix != "" && prefix != "0" { s.add_mistake("'$shown' exponent requires decimal mantissa") }
+            if is_binary && prefix != "x" { s.add_mistake("'$shown' exponent requires hexadecimal mantissa") }
+            s.advance()
+            is_whole = false
+            if !s.takes('+') { let _ = s.takes('-') }
+            let ignored: Option<u32> = .None
+            if !s.skip_digits(10, mut ignored) { s.add_mistake("exponent has no digits") }
+        },
+        _ => if prefix == "x" && is_fraction { s.add_mistake("hexadecimal mantissa requires a 'p' exponent") },
+    }
+    if is_whole && too_large is .Some(digit) { s.add_mistake("invalid digit '$digit' in $name") }
+    if has_bad_separator(s.text_since(start)) { s.add_mistake("'_' must separate successive digits") }
+}
+
+/// Whether a mark in the number is not between two digits. The prefix counts as a digit.
+priv fn has_bad_separator(number: str) -> bool {
+    let has_prefix = number.len() >= 2 && number.byte(0) == '0' && "xXoObB".contains(number[1..2])
+    let is_hexadecimal = has_prefix && number.byte(1) | 32 == 'x'
+    let was_digit = has_prefix
+    let was_mark = false
+    for at in (if has_prefix { 2u64 } else { 0 })..number.len() {
+        let byte = number.byte(at)
+        if byte == '_' {
+            if !was_digit { return true }
+            was_digit = false
+            was_mark = true
+            continue
+        }
+        let is_digit = is_decimal(byte.to_u32()) || (is_hexadecimal && digit_of(byte.to_u32()) is .Some(_))
+        if was_mark && !is_digit { return true }
+        was_digit = is_digit
+        was_mark = false
+    }
+    was_mark
+}

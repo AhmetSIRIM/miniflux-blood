@@ -55,3 +55,31 @@ test "a decimal number is read as Go does it" {
 test "words are counted between spaces" {
     for (text, count) in [("", 0u64), ("  ", 0), ("one", 1), (" one\ttwo\u{a0}three\n", 3), ("日本\u{3000}語", 2), ("a\u{200b}b", 1)] { assert count_words(text) == count && words(text).len() == count }
 }
+
+/// Returns a number that depends on what becomes of each character.
+priv fn sum_over_all(change: std.text.Char -> u32) -> u64 {
+    let sum: u64 = 0
+    for code in 0u32..0x110000 {
+        let .Some(char) = std.text.Char.check(code) else { continue }
+        sum = (sum * 31 + change(char).to_u64()) % 1_000_003
+    }
+    sum
+}
+
+priv fn first_of_lower(char: std.text.Char) -> u32 {
+    let text = ""
+    text.push_char(char)
+    let first: u32 = 0
+    for small in lower(text).chars() { let code: u32 = small; first = code; break }
+    first
+}
+
+test "every character has the case for titles that Go knows, and no newer one" {
+    // The sum is that of unicode.ToTitle.
+    assert sum_over_all(|char| title_char(char)) == 470_905
+}
+
+test "every character has the lower case that Go knows, and no newer one" {
+    // The sum is that of unicode.ToLower.
+    assert sum_over_all(|char| first_of_lower(char)) == 636_402
+}

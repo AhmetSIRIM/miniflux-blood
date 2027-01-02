@@ -4,7 +4,9 @@
 //
 // Without an argument, or with an option of Miniflux such as -migrate, it does what
 // Miniflux does. With "migrate-to <version>" it stops at an older version of the
-// database. With "entries" it applies rules to entries that are made up.
+// database. With "entries" it applies rules to entries that are made up. With "contents" it only
+// changes their content, without cleaning it. With "trees" it looks for elements in
+// documents that are made up.
 package main
 
 import (
@@ -21,6 +23,9 @@ import (
 	"strings"
 	"time"
 	_ "unsafe" // for go:linkname
+
+	"github.com/andybalholm/cascadia"
+	"golang.org/x/net/html"
 
 	"miniflux.app/v2/internal/cli"
 	"miniflux.app/v2/internal/config"
@@ -74,6 +79,7 @@ func main() {
 		cli.Parse()
 		return
 	}
+	go endWithParent()
 	if len(os.Args) == 3 && os.Args[1] == "migrate-to" {
 		if err := migrateTo(os.Args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -81,15 +87,22 @@ func main() {
 		}
 		return
 	}
-	if len(os.Args) == 2 && os.Args[1] == "entries" {
-		if err := applyRules(os.Stdin, os.Stdout); err != nil {
+	if len(os.Args) == 2 && (os.Args[1] == "entries" || os.Args[1] == "contents") {
+		if err := applyRules(os.Stdin, os.Stdout, os.Args[1] == "contents"); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "trees" {
+		if err := search(os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		return
 	}
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: miniflux [<address of a feed> | <option of Miniflux> | migrate-to <version> | entries]")
+		fmt.Fprintln(os.Stderr, "usage: miniflux [<address of a feed> | <option of Miniflux> | migrate-to <version> | entries | contents | trees]")
 		os.Exit(2)
 	}
 	result, err := read(os.Args[1])
@@ -102,6 +115,15 @@ func main() {
 	if err := encoder.Encode(result); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+}
+
+// endWithParent ends this program when the one that started it is gone, so that it does not calculate for nobody.
+func endWithParent() {
+	for parent := os.Getppid(); ; time.Sleep(200 * time.Millisecond) {
+		if os.Getppid() != parent {
+			os.Exit(3)
+		}
 	}
 }
 
@@ -191,8 +213,6 @@ var newUser = map[string]driver.Value{
 
 // process does with the entries of a feed what Miniflux does before it stores them, without a database.
 func process(feed *model.Feed, user map[string]driver.Value) {
-	// The name of a rule that does not exist keeps the rules for the content of some sites away.
-	feed.RewriteRules = "none"
 	db := sql.OpenDB(storedUser(user))
 	defer db.Close()
 	processor.ProcessFeedEntries(storage.NewStorage(db), feed, 1, false)
@@ -269,6 +289,7 @@ type entryCase struct {
 	Blocklist       string      `json:"blocklist_rules"`
 	Keeplist        string      `json:"keeplist_rules"`
 	URLRewrite      string      `json:"url_rewrite_rules"`
+	Rewrite         string      `json:"rewrite_rules"`
 	ShowReadingTime bool        `json:"show_reading_time"`
 	ReadingSpeed    int64       `json:"default_reading_speed"`
 	CJKReadingSpeed int64       `json:"cjk_reading_speed"`
@@ -286,6 +307,7 @@ type caseEntry struct {
 	Content     string   `json:"content"`
 	Author      string   `json:"author"`
 	Tags        []string `json:"tags"`
+	Enclosures  []string `json:"enclosures"`
 	Seconds     int64    `json:"seconds"`
 	Nanos       int64    `json:"nanos"`
 	ReadingTime int      `json:"reading_time"`
@@ -297,7 +319,7 @@ type entryResult struct {
 }
 
 // applyRules reads a case in each line, and writes its result as one.
-func applyRules(input io.Reader, output io.Writer) error {
+func applyRules(input io.Reader, output io.Writer, onlyContents bool) error {
 	options, err := config.NewConfigParser().ParseEnvironmentVariables()
 	if err != nil {
 		return err
@@ -319,30 +341,122 @@ func applyRules(input io.Reader, output io.Writer) error {
 			BlocklistRules:        source.Blocklist,
 			KeeplistRules:         source.Keeplist,
 			UrlRewriteRules:       source.URLRewrite,
+			RewriteRules:          source.Rewrite,
 		}
 		for _, item := range source.Entries {
+			var enclosures model.EnclosureList
+			for _, address := range item.Enclosures {
+				enclosures = append(enclosures, &model.Enclosure{URL: address})
+			}
 			feed.Entries = append(feed.Entries, &model.Entry{
 				Title: item.Title, URL: item.URL, CommentsURL: item.CommentsURL, Content: item.Content, Author: item.Author,
-				Tags: item.Tags, Date: time.Unix(item.Seconds, item.Nanos).UTC(), ReadingTime: item.ReadingTime,
+				Tags: item.Tags, Date: time.Unix(item.Seconds, item.Nanos).UTC(), ReadingTime: item.ReadingTime, Enclosures: enclosures,
 			})
 		}
-		process(feed, map[string]driver.Value{
-			"block_filter_entry_rules":       source.UserBlock,
-			"keep_filter_entry_rules":        source.UserKeep,
-			"show_reading_time":              source.ShowReadingTime,
-			"default_reading_speed":          source.ReadingSpeed,
-			"cjk_reading_speed":              source.CJKReadingSpeed,
-			"open_external_links_in_new_tab": source.NewTab,
-		})
+		if onlyContents {
+			for _, item := range feed.Entries {
+				rewrite.ApplyContentRewriteRules(item, feed.RewriteRules)
+			}
+		} else {
+			process(feed, map[string]driver.Value{
+				"block_filter_entry_rules":       source.UserBlock,
+				"keep_filter_entry_rules":        source.UserKeep,
+				"show_reading_time":              source.ShowReadingTime,
+				"default_reading_speed":          source.ReadingSpeed,
+				"cjk_reading_speed":              source.CJKReadingSpeed,
+				"open_external_links_in_new_tab": source.NewTab,
+			})
+		}
 		result := entryResult{IsValidURLRewrite: rewrite.IsValidURLRewriteRules(source.URLRewrite), Entries: []caseEntry{}}
 		for _, item := range feed.Entries {
+			enclosures := []string{}
+			for _, file := range item.Enclosures {
+				enclosures = append(enclosures, file.URL)
+			}
 			result.Entries = append(result.Entries, caseEntry{
 				Title: item.Title, URL: item.URL, CommentsURL: item.CommentsURL, Content: item.Content, Author: item.Author,
-				Tags: append([]string{}, item.Tags...), Seconds: item.Date.Unix(), Nanos: int64(item.Date.Nanosecond()), ReadingTime: item.ReadingTime,
+				Tags: append([]string{}, item.Tags...), Seconds: item.Date.Unix(), Nanos: int64(item.Date.Nanosecond()), ReadingTime: item.ReadingTime, Enclosures: enclosures,
 			})
 		}
 		if err := encoder.Encode(result); err != nil {
 			return err
 		}
 	}
+}
+
+// treeCase has selectors for a document. If there is an Inside, the first element that it finds gets what Fragment has in it.
+type treeCase struct {
+	HTML      string   `json:"html"`
+	Scripts   bool     `json:"runs_scripts"`
+	Inside    string   `json:"inside"`
+	Fragment  string   `json:"fragment"`
+	Selectors []string `json:"selectors"`
+}
+
+// treeResult has the document as HTML without its doctype, and for each selector the numbers of what it finds in the order of
+// the document. A selector that cannot be read finds -1.
+type treeResult struct {
+	HTML  string  `json:"html"`
+	Found [][]int `json:"found"`
+}
+
+func search(input io.Reader, output io.Writer) error {
+	decoder, encoder := json.NewDecoder(input), json.NewEncoder(output)
+	for {
+		var source treeCase
+		if err := decoder.Decode(&source); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if err := encoder.Encode(searchIn(source)); err != nil {
+			return err
+		}
+	}
+}
+
+func searchIn(source treeCase) treeResult {
+	document, err := html.ParseWithOptions(strings.NewReader(source.HTML), html.ParseOptionEnableScripting(source.Scripts))
+	if err != nil {
+		return treeResult{HTML: "unreadable", Found: [][]int{}}
+	}
+	if source.Inside != "" {
+		if context := cascadia.Query(document, cascadia.MustCompile(source.Inside)); context != nil {
+			nodes, err := html.ParseFragment(strings.NewReader(source.Fragment), context)
+			if err != nil {
+				return treeResult{HTML: "unreadable", Found: [][]int{}}
+			}
+			for _, node := range nodes {
+				context.AppendChild(node)
+			}
+		}
+	}
+	result := treeResult{Found: [][]int{}}
+	numbers := map[*html.Node]int{}
+	for node := range document.Descendants() {
+		numbers[node] = len(numbers)
+	}
+	for _, text := range source.Selectors {
+		found := []int{}
+		if selector, err := cascadia.ParseGroup(text); err != nil {
+			found = append(found, -1)
+		} else {
+			for _, node := range cascadia.QueryAll(document, selector) {
+				found = append(found, numbers[node])
+			}
+		}
+		result.Found = append(result.Found, found)
+	}
+	var out strings.Builder
+	for node := range document.ChildNodes() {
+		if node.Type == html.DoctypeNode {
+			continue
+		}
+		if err := html.Render(&out, node); err != nil {
+			out.Reset()
+			break
+		}
+	}
+	result.HTML = out.String()
+	return result
 }

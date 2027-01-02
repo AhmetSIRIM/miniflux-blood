@@ -12,13 +12,13 @@ namespace miniflux_blood.html
 pub struct Unreadable { pub reason: str }
 
 @derive(Copy, Eq)
-priv enum NodeKind { Document, Element, Text, Comment }
+priv enum NodeKind { Document, Element, Text, Comment, Doctype }
 
 priv struct Node {
     kind: NodeKind,
     tag: Tag,
     space: Space,
-    /// The name of an element, or the content of a text.
+    /// The name of an element, or the content of a text or a comment.
     text: str,
     /// The place of its attributes in `Tree.attributes`. Several elements can have the same ones.
     attributes: u64,
@@ -27,20 +27,20 @@ priv struct Node {
     last: u64,
     previous: u64,
     next: u64,
-    /// Whether MathML or SVG holds HTML in this element.
+    /// Whether this is an element of MathML or SVG that holds HTML.
     holds_html: bool,
     /// Whether the element is in `Builder.formatting`.
     is_formatting: bool,
 }
 
-/// Nodes that name each other by their places.
-priv struct Tree { nodes: Vec<Node>, attributes: Vec<Vec<Attribute>> }
+/// Nodes that name each other by their places. The first place stands for no node.
+@derive(std.Default)
+pub struct Tree { priv nodes: Vec<Node>, priv attributes: Vec<Vec<Attribute>> }
 
 /// Stands for no node, and marks a border in the list of formatting elements.
 priv const NONE: u64 = 0
-priv const DOCUMENT: u64 = 1
-priv const HTML: u64 = 2
-priv const HEAD: u64 = 3
+/// The place of the whole document.
+pub const DOCUMENT: u64 = 1
 
 /// A limit of golang.org/x/net/html.
 priv const MAX_OPEN: u64 = 512
@@ -48,8 +48,9 @@ priv const MAX_OPEN: u64 = 512
 
 @derive(Copy, Eq)
 priv enum Mode {
-    InHead, AfterHead, InBody, InText, InTable, InCaption, InColumnGroup, InTableBody, InRow, InCell, InTemplate,
-    AfterBody, InFrameset, AfterFrameset, AfterAfterBody, AfterAfterFrameset, IgnoreRest,
+    Initial, BeforeHtml, BeforeHead, InHead, InHeadNoscript, AfterHead, InBody, InText, InTable, InCaption, InColumnGroup, InTableBody, InRow, InCell, InTemplate,
+    AfterBody, InFrameset, AfterFrameset, AfterAfterBody, AfterAfterFrameset,
+    IgnoreRest,
 }
 
 @derive(Copy, Eq)
@@ -67,7 +68,17 @@ priv struct Builder {
     open: Vec<u64>,
     /// The elements such as `<b>` that reach into the next block if nothing closes them.
     formatting: Vec<u64>,
-    form: u64,
+    document: u64,
+    head: u64 = NONE,
+    form: u64 = NONE,
+    /// The element that holds the text, if that is no whole document.
+    context: u64 = NONE,
+    /// Attributes of an `<html>` or `<body>` that came again.
+    repeated: Vec<(u64, Vec<Attribute>)> = [],
+    /// Whether `<noscript>` holds text and no elements.
+    runs_scripts: bool = true,
+    /// Whether the document has no doctype of today.
+    has_quirks: bool = false,
     allows_frameset: bool,
     templates: Vec<Mode>,
     mode: Option<Mode>,
@@ -81,20 +92,73 @@ priv struct Body { tree: Tree, root: u64 }
 
 /// Reads HTML as the content of a `<body>`. The root of the result holds that content.
 priv fn parse_body(text: str, mut room: Room) -> Body fails { Unreadable } {
-    let b = Builder {
-        tokens: Tokens.new("$text</body>"),
-        token: Token { kind: .End, tag: .Other, text: "", attributes: [] },
-        closes_itself: false,
-        tree: Tree { nodes: [], attributes: [[]] },
-        open: [], formatting: [], form: NONE, allows_frameset: false, templates: [], mode: .Some(.InBody), original: .None,
-        fosters: false,
-    }
-    for kind in [NodeKind.Document, .Document] { let _ = b.add_node(kind, .Other, "", 0) }
+    let b = Builder.new(Tokens.new("$text</body>"), new_tree(), DOCUMENT, .InBody)
+    b.has_quirks = true
     for (tag, name) in [(Tag.Html, "html"), (.Head, "head"), (.Body, "body")] {
         let node = b.add_node(.Element, tag, name, 0)
-        b.append(if tag == .Html { DOCUMENT } else { HTML }, node)?
-        if tag != .Head { b.open.push(node) }
+        b.append(b.top(), node)?
+        if tag == .Head { b.head = node } else { b.open.push(node) }
     }
+    b.read_all(mut room)?
+    // A `<frameset>` can take the place of the body.
+    let root = b.node(b.head).next
+    Body { tree: b.tree, root }
+}
+
+/// Reads HTML as a whole document, and adds the elements that every document has.
+pub fn Tree.parse(text: str, mut room: Room, runs_scripts: bool = true) -> Tree fails { Unreadable } {
+    let b = Builder.new(Tokens.new(text), new_tree(), DOCUMENT, .Initial)
+    b.runs_scripts = runs_scripts
+    b.read_all(mut room)?
+    b.tree
+}
+
+/// Reads HTML as the content of an element, and returns its nodes. They are in the tree, but have no parent yet.
+pub fn Tree.parse_inside(mut t: Tree, text: str, context: u64, mut room: Room) -> Vec<u64> fails { Unreadable } {
+    let element = t.nodes[context]
+    if element.kind != .Element { fail Unreadable { reason: "only an element can hold HTML" } }
+    let tokens = if element.space == .Html { Tokens.inside(text, element.text) } else { Tokens.new(text) }
+    let is_template = element.tag == .Template
+    let b = Builder.new(tokens, std.mem.take(mut t), 0, .InBody)
+    b.context = context
+    b.document = b.add_node(.Document, .Other, "", 0)
+    let root = b.add_node(.Element, .Html, "html", 0)
+    let result: Result<(), Unreadable> = try {
+        b.append(b.document, root)?
+        b.open.push(root)
+        b.mode = .None
+        if is_template { b.templates.push(.InTemplate) }
+        b.reset_mode()
+        let holder = context
+        while holder != NONE && b.node(holder).tag != .Form { holder = b.node(holder).parent }
+        b.form = holder
+        b.read_all(mut room)?
+    }
+    t = b.tree
+    result?
+    let nodes: Vec<u64> = []
+    while t.nodes[root].first != NONE {
+        nodes.push(t.nodes[root].first)
+        t.detach(t.nodes[root].first)
+    }
+    nodes
+}
+
+/// Returns a tree that only has the document.
+priv fn new_tree() -> Tree {
+    let tree = Tree { nodes: [], attributes: [[]] }
+    for _ in 0..2u64 { let _ = new_node(mut tree, .Document, .Other, "", 0) }
+    tree
+}
+
+priv fn Builder.new(move tokens: Tokens, move tree: Tree, document: u64, mode: Mode) -> Builder {
+    Builder {
+        tokens, token: Token { kind: .End, tag: .Other, text: "", attributes: [] }, closes_itself: false, tree, open: [], formatting: [],
+        document, allows_frameset: mode == .Initial, templates: [], mode: .Some(mode), original: .None, fosters: false,
+    }
+}
+
+priv fn Builder.read_all(mut b: Builder, mut room: Room) fails { Unreadable } {
     let own = b.tree.nodes.len()
     while true {
         let is_foreign = b.open.len() > 0 && b.node(b.open[b.open.len() - 1]).space != .Html
@@ -103,21 +167,21 @@ priv fn parse_body(text: str, mut room: Room) -> Body fails { Unreadable } {
         b.token = Token { kind, tag: .Other, text: "", attributes: [] }
         b.closes_itself = false
         match kind {
-            .Text => b.token.text = b.tokens.text(),
+            .Text | .Comment | .Doctype => b.token.text = b.tokens.text(),
             .StartTag | .EndTag => {
                 b.token.text = b.tokens.tag_name()
                 b.token.tag = tag_of(b.token.text)
                 b.token.attributes = b.tokens.tag_attributes()
                 b.closes_itself = b.tokens.closes_itself()
             },
-            .Comment | .Doctype | .End => {},
+            .End => {},
         }
         let count = b.tree.nodes.len()
         b.read_token()?
         let added = b.tree.nodes.len() - count
         if added > room.nodes_left {
             room.nodes_left = 0
-            fail Unreadable { reason: "the trees of the feed have more than $MAX_NODES_OF_FEED nodes" }
+            fail Unreadable { reason: "the trees of the feed have too many nodes" }
         }
         room.nodes_left -= added
         if b.tree.nodes.len() - own > MAX_NODES_OF_ENTRY {
@@ -125,21 +189,44 @@ priv fn parse_body(text: str, mut room: Room) -> Body fails { Unreadable } {
         }
         if kind == .End { break }
     }
-    // A `<frameset>` can take the place of the body.
-    let root = b.node(HEAD).next
-    Body { tree: b.tree, root }
+    b.add_repeated_attributes()
+}
+
+/// Gives the attributes of an `<html>` or `<body>` that came again to the first one, unless it has one with that name.
+priv fn Builder.add_repeated_attributes(mut b: Builder) {
+    let repeated = std.mem.take(mut b.repeated)
+    while repeated.len() > 0 {
+        let node = repeated[0].0
+        let all = b.tree.attributes[b.node(node).attributes].clone()
+        for (to, attributes) in repeated { if to == node { all.append_move(attributes.clone()) } }
+        b.tree.set_attributes(node, all)
+        repeated.retain() { item => item.0 != node }
+    }
+}
+
+/// Gives an element attributes of its own. Of those with the same name, only the first counts.
+priv fn Tree.set_attributes(mut t: Tree, node: u64, attributes: Vec<Attribute>) {
+    let order = [at for at in 0..attributes.len()]
+    order.sort_by() { (a: u64, b: u64) -> Ordering => attributes[a].name.cmp(attributes[b].name) }
+    let is_first = Vec.filled(attributes.len(), true)
+    for at in 1..order.len() { if attributes[order[at]].name == attributes[order[at - 1]].name { is_first[order[at]] = false } }
+    t.attributes.push([attributes[at].clone() for at in 0..attributes.len() if is_first[at]])
+    t.nodes[node].attributes = t.attributes.len() - 1
 }
 
 priv fn Builder.broken(_b: Builder) -> Unreadable { Unreadable { reason: "the elements do not fit together" } }
 
 priv fn Builder.node(b: Builder, at: u64) -> view Node { b.tree.nodes[at] }
 
-priv fn Builder.add_node(mut b: Builder, kind: NodeKind, tag: Tag, text: str, attributes: u64) -> u64 {
-    b.tree.nodes.push(Node {
+priv fn Builder.add_node(mut b: Builder, kind: NodeKind, tag: Tag, text: str, attributes: u64) -> u64 { new_node(mut b.tree, kind, tag, text, attributes) }
+
+/// Adds a node without a parent.
+priv fn new_node(mut t: Tree, kind: NodeKind, tag: Tag, text: str, attributes: u64) -> u64 {
+    t.nodes.push(Node {
         kind, tag, space: .Html, text: text.clone(), attributes, parent: NONE, first: NONE, last: NONE, previous: NONE,
         next: NONE, holds_html: false, is_formatting: false,
     })
-    b.tree.nodes.len() - 1
+    t.nodes.len() - 1
 }
 
 priv fn Builder.append(mut b: Builder, parent: u64, child: u64) fails { Unreadable } { b.insert_before(parent, child, NONE)? }
@@ -148,22 +235,30 @@ priv fn Builder.append(mut b: Builder, parent: u64, child: u64) fails { Unreadab
 priv fn Builder.insert_before(mut b: Builder, parent: u64, child: u64, next: u64) fails { Unreadable } {
     let is_attached = b.node(child).parent != NONE || b.node(child).previous != NONE || b.node(child).next != NONE
     if is_attached { fail b.broken() }
-    let previous = if next != NONE { b.node(next).previous } else { b.node(parent).last }
-    if previous != NONE { b.tree.nodes[previous].next = child } else { b.tree.nodes[parent].first = child }
-    if next != NONE { b.tree.nodes[next].previous = child } else { b.tree.nodes[parent].last = child }
-    b.tree.nodes[child].parent = parent
-    b.tree.nodes[child].previous = previous
-    b.tree.nodes[child].next = next
+    b.tree.insert(parent, child, next)
 }
 
-priv fn Builder.detach(mut b: Builder, child: u64) {
-    let (parent, previous, next) = (b.node(child).parent, b.node(child).previous, b.node(child).next)
+/// Adds a node without a parent as a child, before the child `next` or as the last one if that is 0.
+pub fn Tree.insert(mut t: Tree, parent: u64, child: u64, next: u64) {
+    let previous = if next != NONE { t.nodes[next].previous } else { t.nodes[parent].last }
+    if previous != NONE { t.nodes[previous].next = child } else { t.nodes[parent].first = child }
+    if next != NONE { t.nodes[next].previous = child } else { t.nodes[parent].last = child }
+    t.nodes[child].parent = parent
+    t.nodes[child].previous = previous
+    t.nodes[child].next = next
+}
+
+priv fn Builder.detach(mut b: Builder, child: u64) { b.tree.detach(child) }
+
+/// Takes a node with all that is in it away from its parent, if it has one.
+pub fn Tree.detach(mut t: Tree, child: u64) {
+    let (parent, previous, next) = (t.nodes[child].parent, t.nodes[child].previous, t.nodes[child].next)
     if parent == NONE { return }
-    if previous != NONE { b.tree.nodes[previous].next = next } else { b.tree.nodes[parent].first = next }
-    if next != NONE { b.tree.nodes[next].previous = previous } else { b.tree.nodes[parent].last = previous }
-    b.tree.nodes[child].parent = NONE
-    b.tree.nodes[child].previous = NONE
-    b.tree.nodes[child].next = NONE
+    if previous != NONE { t.nodes[previous].next = next } else { t.nodes[parent].first = next }
+    if next != NONE { t.nodes[next].previous = previous } else { t.nodes[parent].last = previous }
+    t.nodes[child].parent = NONE
+    t.nodes[child].previous = NONE
+    t.nodes[child].next = NONE
 }
 
 /// Makes an element with the same name and attributes, but without children.
@@ -182,7 +277,10 @@ priv fn Builder.current(b: Builder) -> u64 fails { Unreadable } {
 priv fn Builder.current_tag(b: Builder) -> Tag fails { Unreadable } { b.node(b.current()?).tag }
 
 /// The innermost open element, or the document.
-priv fn Builder.top(b: Builder) -> u64 { if b.open.len() == 0 { DOCUMENT } else { b.open[b.open.len() - 1] } }
+priv fn Builder.top(b: Builder) -> u64 { if b.open.len() == 0 { b.document } else { b.open[b.open.len() - 1] } }
+
+/// The element that holds the current token, which can be the context.
+priv fn Builder.holder(b: Builder) -> u64 { if b.open.len() == 1 && b.context != NONE { b.context } else { b.top() } }
 
 priv fn Builder.pop(mut b: Builder) -> u64 fails { Unreadable } {
     let node = b.current()?
@@ -371,8 +469,16 @@ priv fn Builder.add_text(mut b: Builder, text: str) fails { Unreadable } {
 }
 
 priv fn Builder.add_comment(mut b: Builder) fails { Unreadable } {
-    let node = b.add_node(.Comment, .Other, "", 0)
+    let text = std.mem.take(mut b.token.text)
+    let node = b.add_node(.Comment, .Other, text, 0)
     b.add_child(node)?
+}
+
+/// Adds a comment that stands behind all elements.
+priv fn Builder.add_outer_comment(mut b: Builder) fails { Unreadable } {
+    let text = std.mem.take(mut b.token.text)
+    let node = b.add_node(.Comment, .Other, text, 0)
+    b.append(b.document, node)?
 }
 
 /// Adds an element for the current tag and opens it.
@@ -397,12 +503,7 @@ priv fn Builder.add_empty_element(mut b: Builder) fails { Unreadable } {
 
 /// Adds an element of MathML or SVG.
 priv fn Builder.add_foreign_element(mut b: Builder, space: Space) fails { Unreadable } {
-    for attribute in mut b.token.attributes {
-        match attribute.name {
-            "xlink:href" | "xlink:title" | "xlink:type" => attribute.name = attribute.name[6..].clone(),
-            _ => {},
-        }
-    }
+    for attribute in mut b.token.attributes { adjust_foreign_attribute(mut attribute, space) }
     let encodes_html = false
     for attribute in b.token.attributes {
         let value = attribute.value
@@ -458,7 +559,7 @@ priv fn Builder.reset_mode(mut b: Builder) {
     let at = b.open.len()
     while at > 0 {
         at -= 1
-        let node = b.node(b.open[at])
+        let node = b.node(if at == 0 && b.context != NONE { b.context } else { b.open[at] })
         let mode: Option<Mode> = match node.tag {
             .Td | .Th => .Some(.InCell),
             .Tr => .Some(.InRow),
@@ -469,11 +570,12 @@ priv fn Builder.reset_mode(mut b: Builder) {
             .Head => .Some(.InHead),
             .Body => .Some(.InBody),
             .Frameset => .Some(.InFrameset),
-            .Html => .Some(.AfterHead),
+            .Html => .Some(if b.head == NONE { .BeforeHead } else { .AfterHead }),
             .Template if node.space == .Html => {
                 b.mode = if b.templates.len() > 0 { .Some(b.templates[b.templates.len() - 1]) } else { .None }
                 return
             },
+            .Template => .None,
             _ => if at == 0 { .Some(.InBody) } else { .None },
         }
         if mode is .Some(_) { b.mode = mode; return }
@@ -500,7 +602,11 @@ priv fn Builder.read_implied(mut b: Builder, kind: TokenKind, tag: Tag, name: st
 priv fn Builder.read_in_mode(mut b: Builder) -> bool fails { Unreadable } {
     let .Some(mode) = b.mode else { fail b.broken() }
     match mode {
+        .Initial => b.read_initial()?,
+        .BeforeHtml => b.read_before_html()?,
+        .BeforeHead => b.read_before_head()?,
         .InHead => b.read_in_head()?,
+        .InHeadNoscript => b.read_in_head_noscript()?,
         .AfterHead => b.read_after_head()?,
         .InBody => b.read_in_body()?,
         .InText => b.read_in_text()?,
@@ -570,6 +676,70 @@ priv fn Builder.end_template(mut b: Builder) fails { Unreadable } {
     b.reset_mode()
 }
 
+priv fn Builder.read_initial(mut b: Builder) -> bool fails { Unreadable } {
+    let is_doctype = b.token.kind == .Doctype
+    if !is_doctype && b.is_outside()? { return true }
+    b.has_quirks = !is_doctype || has_quirks(b.token.text)
+    b.mode = .Some(.BeforeHtml)
+    if is_doctype { let node = b.add_node(.Doctype, .Other, "", 0); b.tree.insert(b.document, node, NONE) }
+    is_doctype
+}
+
+/// Whether the current token adds no element before the body, but at most a comment. Takes the space at the start of a text away.
+priv fn Builder.is_outside(mut b: Builder) -> bool fails { Unreadable } {
+    match b.token.kind {
+        .Comment => { b.add_comment()?; true },
+        .Doctype => true,
+        .Text => {
+            b.token.text = b.token.text[leading_space(b.token.text)..].clone()
+            b.token.text == ""
+        },
+        .StartTag | .EndTag | .End => false,
+    }
+}
+
+priv fn Builder.read_before_html(mut b: Builder) -> bool fails { Unreadable } {
+    if b.is_outside()? || b.token.kind == .EndTag && !(b.token.tag is .Head | .Body | .Html | .Br) { return true }
+    b.mode = .Some(.BeforeHead)
+    if b.token.kind == .StartTag && b.token.tag == .Html { let _ = b.add_element()?; return true }
+    let html = b.add_node(.Element, .Html, "html", 0)
+    b.add_child(html)?
+    false
+}
+
+priv fn Builder.read_before_head(mut b: Builder) -> bool fails { Unreadable } {
+    if b.is_outside()? || b.token.kind == .EndTag && !(b.token.tag is .Head | .Body | .Html | .Br) { return true }
+    if b.token.kind == .StartTag && b.token.tag == .Html { return b.read_in_body()? }
+    b.mode = .Some(.InHead)
+    if b.token.kind == .StartTag && b.token.tag == .Head { b.head = b.add_element()?; return true }
+    b.head = b.add_node(.Element, .Head, "head", 0)
+    b.add_child(b.head)?
+    false
+}
+
+/// Only where scripts do not run, this element in the head has more than a text.
+priv fn Builder.read_in_head_noscript(mut b: Builder) -> bool fails { Unreadable } {
+    let tag = b.token.tag
+    match b.token.kind {
+        .Doctype => return true,
+        .Comment => return b.read_in_head()?,
+        .Text => if is_blank(b.token.text) { return b.read_in_head()? },
+        .StartTag => match tag {
+            .Html => return b.read_in_body()?,
+            .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Style => return b.read_in_head()?,
+            .Head => return true,
+            .Noscript => { b.tokens.skip_raw(); return true },
+            _ => {},
+        },
+        .EndTag => if !(tag is .Noscript | .Br) { return true },
+        .End => {},
+    }
+    let _ = b.pop()?
+    if b.current_tag()? != .Head { fail b.broken() }
+    b.mode = .Some(.InHead)
+    tag == .Noscript
+}
+
 priv fn Builder.read_in_head(mut b: Builder) -> bool fails { Unreadable } {
     let tag = b.token.tag
     match b.token.kind {
@@ -577,6 +747,12 @@ priv fn Builder.read_in_head(mut b: Builder) -> bool fails { Unreadable } {
         .StartTag => match tag {
             .Html => return b.read_in_body()?,
             .Base | .Basefont | .Bgsound | .Link | .Meta => { b.add_empty_element()?; return true },
+            .Noscript if !b.runs_scripts => {
+                let _ = b.add_element()?
+                b.mode = .Some(.InHeadNoscript)
+                b.tokens.skip_raw()
+                return true
+            },
             .Noscript | .Noframes | .Style => { b.start_text()?; return true },
             .Script | .Title => { b.start_only_text()?; return true },
             .Head => return true,
@@ -615,9 +791,10 @@ priv fn Builder.read_after_head(mut b: Builder) -> bool fails { Unreadable } {
             .Body => { let _ = b.add_element()?; b.allows_frameset = false; b.mode = .Some(.InBody); return true },
             .Frameset => { let _ = b.add_element()?; b.mode = .Some(.InFrameset); return true },
             .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => {
-                b.push_open(HEAD)?
+                if b.head == NONE { fail b.broken() }
+                b.push_open(b.head)?
                 let is_taken = b.read_in_head()?
-                b.remove_open(HEAD)?
+                b.remove_open(b.head)?
                 return is_taken
             },
             .Head => return true,
@@ -695,9 +872,11 @@ priv fn Builder.add_item(mut b: Builder, tags: [Tag]) fails { Unreadable } {
 priv fn Builder.read_start_in_body(mut b: Builder) -> bool fails { Unreadable } {
     let tag = b.token.tag
     match tag {
-        // The attributes of these two elements have no use here.
-        .Html => {},
-        .Body => if !b.has_open_template() && b.open.len() >= 2 && b.node(b.open[1]).tag == .Body { b.allows_frameset = false },
+        .Html => if !b.has_open_template() { b.keep_attributes(0)? },
+        .Body => if !b.has_open_template() && b.open.len() >= 2 && b.node(b.open[1]).tag == .Body {
+            b.allows_frameset = false
+            b.keep_attributes(1)?
+        },
         .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => return b.read_in_head()?,
         .Frameset => {
             if !b.allows_frameset || b.open.len() < 2 || b.node(b.open[1]).tag != .Body { return true }
@@ -755,8 +934,9 @@ priv fn Builder.read_start_in_body(mut b: Builder) -> bool fails { Unreadable } 
         },
         .Applet | .Marquee | .Object => { b.add_phrase()?; b.push_border(); b.allows_frameset = false },
         // Without a doctype, a table can stand in a paragraph.
-        .Table => { let _ = b.add_element()?; b.allows_frameset = false; b.mode = .Some(.InTable) },
+        .Table => { if !b.has_quirks { b.close_paragraph() }; let _ = b.add_element()?; b.allows_frameset = false; b.mode = .Some(.InTable) },
         .Area | .Br | .Embed | .Img | .Keygen | .Wbr => { b.reopen_formatting()?; b.add_empty_element()?; b.allows_frameset = false },
+        .Input if b.is_in_select() => {},
         .Input => {
             let _ = b.pop_until(.Default, [.Select])
             b.reopen_formatting()?
@@ -775,7 +955,9 @@ priv fn Builder.read_start_in_body(mut b: Builder) -> bool fails { Unreadable } 
         .Textarea => { b.start_only_text()?; b.allows_frameset = false },
         .Xmp => { b.close_paragraph(); b.reopen_formatting()?; b.allows_frameset = false; b.start_text()? },
         .Iframe => { b.allows_frameset = false; b.start_text()? },
+        .Noscript if !b.runs_scripts => { b.add_phrase()?; b.tokens.skip_raw() },
         .Noembed | .Noscript => b.start_text()?,
+        .Select if b.is_in_select() => {},
         .Select => if !b.pop_until(.Default, [.Select]) { b.add_phrase()?; b.allows_frameset = false },
         .Option | .Optgroup => {
             if b.has_in_scope(.Default, [.Select]) { b.close_implied(if tag == .Option { .Optgroup } else { .Other }) }
@@ -789,6 +971,15 @@ priv fn Builder.read_start_in_body(mut b: Builder) -> bool fails { Unreadable } 
         _ => b.add_phrase()?,
     }
     true
+}
+
+/// Whether the text is the content of a `<select>`.
+priv fn Builder.is_in_select(b: Builder) -> bool { b.context != NONE && b.node(b.context).tag == .Select }
+
+/// Keeps the attributes of the current tag for the open element at this place, which came before.
+priv fn Builder.keep_attributes(mut b: Builder, at: u64) fails { Unreadable } {
+    if at >= b.open.len() { fail b.broken() }
+    if b.token.attributes.len() > 0 { b.repeated.push((b.open[at], std.mem.take(mut b.token.attributes))) }
 }
 
 priv fn Builder.is_hidden_input(b: Builder) -> bool {
@@ -1159,10 +1350,14 @@ priv fn Builder.read_after_body(mut b: Builder) -> bool fails { Unreadable } {
         .End => return true,
         .Text => if is_blank(b.token.text) { return b.read_in_body()? },
         .StartTag => if is_html { return b.read_in_body()? },
-        .EndTag => if is_html { b.mode = .Some(.AfterAfterBody); return true },
+        .EndTag => if is_html {
+            if b.context == NONE { b.mode = .Some(.AfterAfterBody) }
+            return true
+        },
         .Comment => {
             if b.open.len() == 0 || b.node(b.open[0]).tag != .Html { fail b.broken() }
-            let node = b.add_node(.Comment, .Other, "", 0)
+            let text = std.mem.take(mut b.token.text)
+            let node = b.add_node(.Comment, .Other, text, 0)
             b.append(b.open[0], node)?
             return true
         },
@@ -1211,8 +1406,8 @@ priv fn Builder.read_after_frameset(mut b: Builder) -> bool fails { Unreadable }
 
 priv fn Builder.read_after_after_body(mut b: Builder) -> bool fails { Unreadable } {
     match b.token.kind {
-        // A comment here belongs to the document, which nobody reads.
-        .End | .Comment => return true,
+        .End => return true,
+        .Comment => { b.add_outer_comment()?; return true },
         .Text => if is_blank(b.token.text) { return b.read_in_body()? },
         .StartTag => if b.token.tag == .Html { return b.read_in_body()? },
         .Doctype => return b.read_in_body()?,
@@ -1237,14 +1432,15 @@ priv fn Builder.read_after_after_frameset(mut b: Builder) -> bool fails { Unread
             _ => true,
         },
         .Doctype => b.read_in_body()?,
-        .Comment | .EndTag | .End => true,
+        .Comment => { b.add_outer_comment()?; true },
+        .EndTag | .End => true,
     }
 }
 
 /// Whether the current token stands in MathML or SVG.
 priv fn Builder.is_in_foreign_content(b: Builder) -> bool {
     if b.open.len() == 0 { return false }
-    let node = b.node(b.open[b.open.len() - 1])
+    let node = b.node(b.holder())
     let (kind, tag) = (b.token.kind, b.token.tag)
     if node.space == .Html || kind == .End { return false }
     if is_math_text(node) && (kind == .Text || kind == .StartTag && !(tag is .Mglyph | .Malignmark)) { return false }
@@ -1283,8 +1479,11 @@ priv fn Builder.read_start_in_foreign(mut b: Builder) -> bool fails { Unreadable
         }
         return b.read_in_mode()?
     }
-    let space = b.node(b.current()?).space
-    if space == .Svg && b.token.text == "foreignobject" { b.token.tag = .ForeignObject; b.token.text = "foreignObject" }
+    let space = b.node(b.holder()).space
+    if space == .Svg && svg_name(b.token.text) is .Some(name) {
+        b.token.tag = if name == "foreignObject" { .ForeignObject } else { .Other }
+        b.token.text = name
+    }
     b.add_foreign_element(space)?
     b.tokens.skip_raw()
     true

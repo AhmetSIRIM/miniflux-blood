@@ -10,14 +10,17 @@
 // w_srv_compare_. A difference that is known has its reason next to the request in
 // requests.go, and the command also fails if it is gone.
 //
-// With -rules it compares what the rules of users do to entries that are made up. Our
-// program is then the one of src/comparison.
+// With -rules it compares what the rules of users do to entries that are made up, and
+// what CSS selectors find in documents that are made up. Our program is then the one
+// of src/comparison.
+//
+// A program that takes too long or uses more than maxMemory is stopped, which fails the
+// command, and no program runs on when the command ends, also if it is killed.
 package main
 
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -55,6 +58,10 @@ type result struct {
 
 func main() {
 	log.SetFlags(0)
+	if len(os.Args) == 2 && os.Args[1] == guardArgument {
+		guardPrograms()
+		return
+	}
 	ours := flag.String("ours", "", "the miniflux_blood program")
 	theirs := flag.String("theirs", "", "the program built from testdata/miniflux")
 	damaged := flag.Int("damaged", 0, "how many damaged copies to make of each feed")
@@ -66,6 +73,9 @@ func main() {
 	flag.Parse()
 	if *ours == "" || *theirs == "" {
 		log.Fatal("compare: -ours and -theirs are needed")
+	}
+	if err := watchPrograms(); err != nil {
+		log.Fatal("compare: ", err)
 	}
 	if *database != "" {
 		if err := compareServers(*ours, *theirs, *database, *port); err != nil {
@@ -222,17 +232,13 @@ func checkPrivateNetworks(programs ...string) error {
 // anything else that is not a success is a broken program.
 func read(program, address string, allowPrivate bool) (result, error) {
 	var output, messages bytes.Buffer
-	ctx, cancel := context.WithTimeout(context.Background(), patience)
-	defer cancel()
-	command := exec.CommandContext(ctx, program, address)
+	command := exec.Command(program, address)
 	command.Env = append(os.Environ(), fmt.Sprintf("FETCHER_ALLOW_PRIVATE_NETWORKS=%t", allowPrivate))
 	command.Stdout, command.Stderr = &output, &messages
 	start := time.Now()
-	err := command.Run()
+	place := fmt.Sprintf("%s %s", program, address)
+	err := runProgram(command, patience, func() string { return place })
 	end := time.Now()
-	if ctx.Err() != nil {
-		return result{}, fmt.Errorf("%s %s: not finished after %s", program, address, patience)
-	}
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 1 {
 		message := strings.TrimSpace(messages.String())
 		if message == "" {

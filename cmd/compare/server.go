@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
-	"context"
 	"database/sql"
 	"encoding/base64"
 	"errors"
@@ -63,6 +62,7 @@ type side struct {
 	store    *sql.DB
 
 	command *exec.Cmd
+	running *program
 	// exited gets the result of the program when it ends.
 	exited chan error
 	log    *os.File
@@ -331,12 +331,14 @@ func (s *side) run(extra []string, log *os.File) error {
 	if !slices.Contains(extra, "LOG_FILE=stdout") {
 		s.command.Stderr = log
 	}
-	if err := s.command.Start(); err != nil {
+	running, err := startProgram(s.command, func() string { return s.name })
+	if err != nil {
 		s.command = nil
 		return err
 	}
+	s.running = running
 	s.exited = make(chan error, 1)
-	go func(command *exec.Cmd) { s.exited <- command.Wait() }(s.command)
+	go func() { s.exited <- running.wait() }()
 	for start := time.Now(); time.Since(start) < patience; time.Sleep(20 * time.Millisecond) {
 		answer, err := s.ask("GET", "GET /liveness HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
 		if err == nil && answer.status == http.StatusOK {
@@ -358,7 +360,7 @@ func (s *side) stop() error {
 	if err := s.command.Process.Signal(syscall.SIGTERM); err != nil {
 		return err
 	}
-	timer := time.AfterFunc(patience, func() { s.command.Process.Kill() })
+	timer := time.AfterFunc(patience, s.running.kill)
 	err := <-s.exited
 	timer.Stop()
 	s.command = nil
@@ -370,7 +372,7 @@ func (s *side) stop() error {
 
 func (s *side) kill() {
 	if s.command != nil {
-		s.command.Process.Kill()
+		s.running.kill()
 		<-s.exited
 		s.command = nil
 	}
@@ -583,11 +585,12 @@ func isNear(expected, actual string) bool {
 func compareRefusals(sides []*side, refusal refusedStart) ([]string, error) {
 	var results []string
 	for _, s := range sides {
-		ctx, cancel := context.WithTimeout(context.Background(), patience)
-		command := exec.CommandContext(ctx, s.program)
+		var written bytes.Buffer
+		command := exec.Command(s.program)
 		command.Env = s.variables(refusal.variables)
-		output, err := command.CombinedOutput()
-		cancel()
+		command.Stdout, command.Stderr = &written, &written
+		err := runProgram(command, patience, func() string { return s.name })
+		output := written.String()
 		exit, isExit := errors.AsType[*exec.ExitError](err)
 		if !isExit || exit.ExitCode() != 1 {
 			if refusal.differs != "" {
@@ -596,7 +599,7 @@ func compareRefusals(sides []*side, refusal refusedStart) ([]string, error) {
 			}
 			return nil, fmt.Errorf("%s with %v: not refused: %v %s", s.name, refusal.variables, err, output)
 		}
-		results = append(results, strings.ReplaceAll(strings.TrimSpace(string(output)), s.address, "ADDRESS"))
+		results = append(results, strings.ReplaceAll(strings.TrimSpace(output), s.address, "ADDRESS"))
 	}
 	if results[0] == results[1] {
 		return nil, nil

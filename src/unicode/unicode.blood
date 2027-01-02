@@ -127,4 +127,25 @@ priv fn next_cases(ranges: [(u32, u32)]) -> Vec<(u32, u32)> {
     out
 }
 
+/// Whether two characters only differ in their case.
+pub fn is_same_but_case(char: u32, other: u32) -> bool {
+    let at = char
+    // At most four characters are the same but for their case, and each leads to the next one.
+    for _ in 0..4u64 {
+        if at == other { return true }
+        at = next_case(at)
+    }
+    false
+}
+
+priv fn next_case(char: u32) -> u32 {
+    let end = FOLDS.partition_point(|run| run.0 <= char)
+    // Two runs can take turns, so the one before the last can also have the character.
+    for at in std.u64.saturating_sub(end, 2)..end {
+        let (from, to, step, distance) = FOLDS[at]
+        if char <= to && (char - from) % step == 0 { return moved(char, distance) }
+    }
+    char
+}
+
 priv fn moved(char: u32, distance: i32) -> u32 { (char.to_i64() + distance.to_i64()).to_u32() }

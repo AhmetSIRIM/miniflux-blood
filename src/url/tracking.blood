@@ -29,7 +29,7 @@ pub fn Url.without_tracking(url: Url, hosts: [Vec<u8>]) -> str {
         if is_tracker { has_trackers = true } else {
             for at in from..to {
                 if query != "" { query.push("&") }
-                query.push("${query_escape(parameters[at].name)}=${query_escape(parameters[at].value)}")
+                query.push(parameters[at].text())
             }
         }
         from = to
@@ -76,10 +76,19 @@ priv fn with_hidden_token(query: str) -> Option<str> {
         if is_token && has_token { continue }
         has_token = has_token || is_token
         if out != "" { out.push("&") }
-        out.push("${query_escape(parameter.name)}=${if is_token { "xxxxx" } else { query_escape(parameter.value) }}")
+        out.push(if is_token { "token=xxxxx" } else { parameter.text() })
     }
     .Some(out)
 }
+
+/// Returns the query without the parameters with this name, sorted by the others.
+pub fn query_without(query: str, name: str) -> str {
+    let parameters = [parameter for parameter in move parse_query(query) if parameter.name != std.bytes.of_str(name)]
+    parameters.sort_by() { (a: Parameter, b: Parameter) -> Ordering => std.bytes.cmp(a.name, b.name) }
+    std.text.join([p.text() for p in parameters], "&")
+}
+
+priv fn Parameter.text(p: Parameter) -> str { "${query_escape(p.name)}=${query_escape(p.value)}" }
 
 /// Leaves out the parameters that Go cannot read.
 priv fn parse_query(query: str) -> Vec<Parameter> {
@@ -96,7 +105,8 @@ priv fn parse_query(query: str) -> Vec<Parameter> {
     out
 }
 
-priv fn query_escape(data: Vec<u8>) -> str {
+/// Writes a name or a value for a query.
+pub fn query_escape(data: [u8]) -> str {
     let out = ""
     std.url.encode_component_bytes(mut out, data)
     out.replace("%20", "+")

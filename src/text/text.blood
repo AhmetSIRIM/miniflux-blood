@@ -100,8 +100,24 @@ pub fn decimal(text: str) -> Option<f64> {
 /// Returns the text in lower case, character by character as Go does it.
 pub fn lower(text: str) -> str {
     let out = ""
-    for char in text.chars() { if char == '\u{130}' { out.push("i") } else { out.push_char(std.text.lower_char(char)) } }
+    for char in text.chars() { if char == '\u{130}' { out.push("i") } else { out.push_char(case_known(char, std.text.lower_char(char))) } }
     out
+}
+
+/// Returns the other case of a character, or the character itself if Go does not know the other one. The tables of Go only
+/// lead from a character to another one if it also leads back, which a small i without a dot does not.
+priv fn case_known(char: std.text.Char, other: std.text.Char) -> std.text.Char {
+    if char < 128 || char == '\u{131}' || char == other { return other }
+    if miniflux_blood.unicode.is_same_but_case(char, other) { other } else { char }
+}
+
+/// Returns the character as it stands at the start of a word in a title.
+pub fn title_char(char: std.text.Char) -> std.text.Char {
+    // These letters are two in one, and only the first one gets large.
+    let middles: [u32; 4] = ['\u{1c5}', '\u{1c8}', '\u{1cb}', '\u{1f2}']
+    for middle in middles { if char + 1 >= middle && char <= middle + 1 { return std.text.Char(middle) } }
+    // Georgian has large letters, but not for the start of a word.
+    if char >= '\u{10d0}' && char <= '\u{10ff}' { char } else { case_known(char, std.text.upper_char(char)) }
 }
 
 /// Returns the bytes as text, with one replacement character for each byte that is no UTF-8.

@@ -1,0 +1,242 @@
+// SPDX-FileCopyrightText: Copyright 2011 The Go Authors.
+// SPDX-FileCopyrightText: Copyright (c) 2012-2021, Martin Angers & Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Looks at a tree, changes it, and writes it as HTML again. A node is named by its place, and 0 stands for none.
+namespace miniflux_blood.html
+
+pub fn Tree.is_element(t: Tree, node: u64) -> bool { t.nodes[node].kind == .Element }
+
+/// Whether this is an element with the name, which has to be in lower case.
+pub fn Tree.is_named(t: Tree, node: u64, name: str) -> bool { t.nodes[node].kind == .Element && t.nodes[node].text == name }
+
+pub fn Tree.is_text(t: Tree, node: u64) -> bool { t.nodes[node].kind == .Text }
+
+pub fn Tree.is_comment(t: Tree, node: u64) -> bool { t.nodes[node].kind == .Comment }
+
+/// The name of an element, or the content of a text or a comment.
+pub fn Tree.text(t: Tree, node: u64) -> view str { t.nodes[node].text }
+
+pub fn Tree.parent(t: Tree, node: u64) -> u64 { t.nodes[node].parent }
+
+pub fn Tree.first_child(t: Tree, node: u64) -> u64 { t.nodes[node].first }
+
+pub fn Tree.last_child(t: Tree, node: u64) -> u64 { t.nodes[node].last }
+
+/// The child of the same parent that comes before.
+pub fn Tree.previous(t: Tree, node: u64) -> u64 { t.nodes[node].previous }
+
+/// The child of the same parent that follows.
+pub fn Tree.next(t: Tree, node: u64) -> u64 { t.nodes[node].next }
+
+/// How many nodes the tree has, also those without a parent.
+pub fn Tree.size(t: Tree) -> u64 { t.nodes.len() }
+
+/// How much there is to look at, in bytes. Attributes count for each element that has them.
+pub fn Tree.weight(t: Tree) -> u64 {
+    let lists: Vec<u64> = []
+    for list in t.attributes {
+        let size: u64 = 0
+        for attribute in list { size += attribute.name.len() + attribute.value.len() + 1 }
+        lists.push(size)
+    }
+    let weight: u64 = 0
+    for node in t.nodes { weight += 1 + node.text.len() + lists[node.attributes] }
+    weight
+}
+
+pub fn Tree.attributes(t: Tree, node: u64) -> [Attribute] { t.attributes[t.nodes[node].attributes].view_of() }
+
+pub fn Tree.attribute(t: Tree, node: u64, name: str) -> Option<str> {
+    for attribute in t.attributes(node) { if attribute.name == name { return .Some(attribute.value.clone()) } }
+    .None
+}
+
+pub fn Tree.has_attribute(t: Tree, node: u64, name: str) -> bool {
+    for attribute in t.attributes(node) { if attribute.name == name { return true } }
+    false
+}
+
+pub fn Tree.set_attribute(mut t: Tree, node: u64, name: str, value: str) {
+    // Other elements can have the same list.
+    let attributes = t.attributes(node).to_vec()
+    for attribute in mut attributes {
+        if attribute.name == name { attribute.value = value.clone(); t.attributes.push(attributes); t.nodes[node].attributes = t.attributes.len() - 1; return }
+    }
+    attributes.push(Attribute { name: name.clone(), value: value.clone() })
+    t.attributes.push(attributes)
+    t.nodes[node].attributes = t.attributes.len() - 1
+}
+
+pub fn Tree.set_text(mut t: Tree, node: u64, text: str) { t.nodes[node].text = text.clone() }
+
+/// Makes an element without a parent. Its name has to be in lower case.
+pub fn Tree.new_element(mut t: Tree, name: str, move attributes: Vec<Attribute>, children: [u64]) -> u64 {
+    t.attributes.push(attributes)
+    let node = new_node(mut t, .Element, tag_of(name), name, t.attributes.len() - 1)
+    for child in children { t.insert(node, child, NONE) }
+    node
+}
+
+pub fn Tree.new_text(mut t: Tree, text: str) -> u64 { new_node(mut t, .Text, .Other, text, 0) }
+
+/// Puts other nodes in the place of one that has a parent.
+pub fn Tree.replace(mut t: Tree, node: u64, others: [u64]) {
+    for other in others { t.insert(t.nodes[node].parent, other, node) }
+    t.detach(node)
+}
+
+/// Puts what is in a node in its place.
+pub fn Tree.unwrap(mut t: Tree, node: u64) {
+    while t.nodes[node].first != NONE {
+        let child = t.nodes[node].first
+        t.detach(child)
+        t.insert(t.nodes[node].parent, child, node)
+    }
+    t.detach(node)
+}
+
+/// Returns the first `<body>`. A document with a `<frameset>` has none.
+pub fn Tree.body(t: Tree) -> Option<u64> {
+    let html = t.nodes[DOCUMENT].first
+    while html != NONE && t.nodes[html].kind != .Element { html = t.nodes[html].next }
+    if html == NONE { return .None }
+    let node = t.nodes[html].first
+    while node != NONE && t.nodes[node].tag != .Body { node = t.nodes[node].next }
+    if node == NONE { .None } else { .Some(node) }
+}
+
+/// Returns the node that comes behind this one in the document if what is inside of it is left out, up to the end of `root`.
+pub fn Tree.behind(t: Tree, node: u64, root: u64) -> u64 {
+    let at = node
+    while at != root && at != NONE {
+        if t.nodes[at].next != NONE { return t.nodes[at].next }
+        at = t.nodes[at].parent
+    }
+    NONE
+}
+
+/// Returns what is in the document, in its order.
+pub fn Tree.nodes(t: Tree) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let node = t.nodes[DOCUMENT].first
+    while node != NONE {
+        all.push(node)
+        node = if t.nodes[node].first != NONE { t.nodes[node].first } else { t.behind(node, DOCUMENT) }
+    }
+    all
+}
+
+/// Returns all text inside of a node.
+pub fn Tree.text_in(t: Tree, root: u64) -> str {
+    if t.nodes[root].kind == .Text { return t.nodes[root].text.clone() }
+    let out = ""
+    let at = t.nodes[root].first
+    while at != NONE {
+        if t.nodes[at].kind == .Text { out.push(t.nodes[at].text) }
+        at = if t.nodes[at].first != NONE { t.nodes[at].first } else { t.behind(at, root) }
+    }
+    out
+}
+
+/// Whether the text of an element has no references. If HTML would be read again in another way than it stands in the tree, the
+/// text has them, because it could become markup.
+priv fn is_literal(name: str) -> bool {
+    name is "iframe" | "noembed" | "noframes" | "noscript" | "plaintext" | "script" | "style" | "xmp"
+}
+
+priv fn cannot_have_content(name: str) -> bool {
+    name is "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "keygen" | "link" | "meta" | "param" | "source" | "track" | "wbr"
+}
+
+/// Whether an element in this one starts in the language that the tree has for it when the HTML is read again.
+priv fn Tree.keeps_space(t: Tree, parent: u64, child: u64) -> bool {
+    let holder = t.nodes[parent]
+    holder.space == .Html || holder.space == t.nodes[child].space || holder.holds_html
+}
+
+/// Writes what is inside of a node as HTML, or returns none if the result is longer than `limit`.
+///
+/// The result is nothing if an element that cannot have content has some, which is possible in MathML and SVG. What follows a
+/// `<plaintext>` in the same child of the node is left out. The package of Go does the same.
+pub fn Tree.inner_html(t: Tree, root: u64, limit: u64) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let is_kept = true
+    let above = root
+    while t.nodes[above].parent != NONE {
+        is_kept = is_kept && t.keeps_space(t.nodes[above].parent, above)
+        above = t.nodes[above].parent
+    }
+    // For the root and the open elements: whether all languages are kept down to there, and whether texts are literal.
+    let levels: Vec<(bool, bool)> = [(is_kept, false)]
+    let holder = root
+    let at = t.nodes[root].first
+    while true {
+        if out.len() > limit { return .None }
+        let (is_kept, is_raw) = levels[levels.len() - 1]
+        if at == NONE {
+            if holder == root { break }
+            if is_raw && t.nodes[holder].text == "plaintext" {
+                while t.nodes[holder].parent != root { holder = t.nodes[holder].parent }
+                levels.truncate(1)
+            } else {
+                out.push_str("</${t.nodes[holder].text}>")
+                levels.truncate(levels.len() - 1)
+            }
+            at = t.nodes[holder].next
+            holder = t.nodes[holder].parent
+            continue
+        }
+        let node = t.nodes[at]
+        match node.kind {
+            .Text if is_raw => out.push_str(node.text),
+            .Text => out.push_str(escape(node.text, limit)?),
+            .Comment => write_comment(mut out, node.text),
+            .Document | .Doctype => {},
+            .Element => {
+                out.push_str("<${node.text}")
+                for attribute in t.attributes(at) {
+                    out.push_byte(' ')
+                    if attribute.space != "" { out.push_str("${attribute.space}:") }
+                    out.push_str(attribute.name)
+                    out.push_str("=\"")
+                    out.push_str(escape(attribute.value, limit)?)
+                    out.push_byte('"')
+                }
+                if cannot_have_content(node.text) {
+                    if node.first != NONE { return .Some("") }
+                    out.push_str("/>")
+                } else {
+                    out.push_byte('>')
+                    // A line end right at the start would be lost.
+                    let starts_with_line = node.first != NONE && t.nodes[node.first].kind == .Text && t.nodes[node.first].text.starts_with("\n")
+                    if starts_with_line && node.text is "pre" | "listing" | "textarea" { out.push_byte('\n') }
+                    let is_kept = is_kept && t.keeps_space(holder, at)
+                    levels.push((is_kept, is_kept && node.space == .Html && is_literal(node.text)))
+                    holder = at
+                    at = node.first
+                    continue
+                }
+            },
+        }
+        at = node.next
+    }
+    if out.len() > limit { return .None }
+    let .Ok(text) = try out.to_str() else { return .None }
+    .Some(text)
+}
+
+/// Writes a comment. Of its characters, only an "&" and what could end it are references.
+priv fn write_comment(mut out: std.bytes.Bytes, text: str) {
+    out.push_str("<!--")
+    let data: [u8] = text
+    for at in 0..data.len() {
+        match data[at] {
+            '&' => out.push_str("&amp;"),
+            '>' if at == 0 || data[at - 1] == '!' || data[at - 1] == '-' => out.push_str("&gt;"),
+            byte => out.push_byte(byte),
+        }
+    }
+    out.push_str("-->")
+}

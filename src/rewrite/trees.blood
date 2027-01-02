@@ -1,0 +1,357 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// The rules that change the elements in the content.
+namespace miniflux_blood.rewrite
+
+/// Where pages that load their images later have the address of an image, with the best one first.
+priv const IMAGE_ADDRESSES: [str; 14] = [
+    "data-src", "data-original", "data-orig", "data-url", "data-orig-file", "data-large-file", "data-medium-file", "data-original-mos", "data-2000src",
+    "data-1000src", "data-800src", "data-655src", "data-500src", "data-380src",
+]
+
+priv const FRAME_ADDRESSES: [str; 5] = ["data-src", "data-original", "data-orig", "data-url", "data-lazy-src"]
+
+/// Reads the content, or returns none if it is no HTML.
+priv fn Workshop.parsed(mut w: Workshop, content: str, runs_scripts: bool) -> Option<miniflux_blood.html.Tree> fails { Stopped } {
+    spend(mut w, content.len() * WORK_TO_PARSE)?
+    w.left_for_nodes = content.len() + w.growth
+    let tree: Option<miniflux_blood.html.Tree> = try { .Some(miniflux_blood.html.Tree.parse(content, mut w.room, runs_scripts)?) } catch {
+        miniflux_blood.html.Unreadable { reason } => { w.unread = .Some(reason); .None },
+    }
+    if w.room.nodes_left == 0 { fail Stopped { reason: "their trees have more than $MAX_NODES nodes" } }
+    if tree is .Some(read) { spend(mut w, read.size() * WORK_TO_PARSE)? }
+    tree
+}
+
+/// Writes what is in the body.
+priv fn Workshop.written(mut w: Workshop, tree: miniflux_blood.html.Tree, content: str) -> str fails { Stopped } {
+    spend(mut w, tree.weight() * WORK_TO_WRITE)?
+    let .Some(body) = tree.body() else { return "" }
+    tree.inner_html(body, content.len() + w.growth) ?? fail too_long()
+}
+
+priv fn Workshop.found(mut w: Workshop, tree: miniflux_blood.html.Tree, selector: miniflux_blood.selector.Selector) -> Vec<u64> fails { Stopped } {
+    let work = std.num.min(w.work, MAX_SEARCH_WORK)
+    w.work -= work
+    let nodes = selector.find(tree, mut work) catch { miniflux_blood.selector.TooMuchWork {} => fail Stopped { reason: "they take too much work" } }
+    w.work += work
+    nodes
+}
+
+/// Returns the nodes inside of another one that have a mark. `marks` has one for each place.
+priv fn Workshop.marked(mut w: Workshop, tree: miniflux_blood.html.Tree, root: u64, marks: std.BitSet, most: u64) -> Vec<u64> fails { Stopped } {
+    let found: Vec<u64> = []
+    let node = tree.first_child(root)
+    let steps: u64 = 1
+    while node != 0 && found.len() < most {
+        if marks.get(node) { found.push(node) }
+        node = if tree.first_child(node) != 0 { tree.first_child(node) } else { tree.behind(node, root) }
+        steps += 1
+    }
+    spend(mut w, steps)?
+    found
+}
+
+priv fn set_of(tree: miniflux_blood.html.Tree, nodes: [u64]) -> std.BitSet {
+    let set = std.BitSet.with_capacity(tree.size())
+    for node in nodes { let _ = set.set(node) }
+    set
+}
+
+priv fn Workshop.select(mut w: Workshop, tree: miniflux_blood.html.Tree, selector: str) -> Vec<u64> fails { Stopped } {
+    w.found(tree, miniflux_blood.selector.Selector.parse(selector) catch { miniflux_blood.selector.Mistake { .. } => return [] })?
+}
+
+priv fn with_line_ends(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n") }
+
+/// Takes the room for a new text. Copies of an element share their attributes, so what is made from these can be much longer than
+/// the content.
+priv fn hold(mut w: Workshop, bytes: u64) fails { Stopped } {
+    if bytes > w.left_for_nodes { fail too_long() }
+    w.left_for_nodes -= bytes
+}
+
+priv fn Workshop.text_node(mut w: Workshop, mut tree: miniflux_blood.html.Tree, text: str) -> u64 fails { Stopped } {
+    hold(mut w, text.len())?
+    tree.new_text(with_line_ends(text))
+}
+
+priv fn Workshop.element(mut w: Workshop, mut tree: miniflux_blood.html.Tree, name: str, attributes: [(str, str)], children: [u64]) -> u64 fails { Stopped } {
+    for (key, value) in attributes { hold(mut w, key.len() + value.len())? }
+    tree.new_element(name, [miniflux_blood.html.Attribute { name: key.clone(), value: with_line_ends(value) } for (key, value) in attributes], children)
+}
+
+priv fn Workshop.set_attribute(mut w: Workshop, mut tree: miniflux_blood.html.Tree, node: u64, name: str, value: str) fails { Stopped } {
+    hold(mut w, name.len() + value.len())?
+    tree.set_attribute(node, name, value)
+}
+
+priv fn Workshop.image(mut w: Workshop, mut tree: miniflux_blood.html.Tree, old: u64, name: str, address: str) -> u64 fails { Stopped } {
+    let alt = tree.attribute(old, "alt") ?? ""
+    w.element(mut tree, "img", [(name.clone(), address.clone()), ("alt", alt)], [])?
+}
+
+/// Puts nodes in the place of another one, which can be away from the document already.
+priv fn replace(mut tree: miniflux_blood.html.Tree, node: u64, others: [u64]) { if tree.parent(node) != 0 { tree.replace(node, others) } }
+
+priv fn changed_by_selector(mut w: Workshop, content: str, selector: miniflux_blood.selector.Selector, removes: bool) -> Option<str> fails { Stopped } {
+    let .Some(tree) = w.parsed(content, true)? else { return .None }
+    for node in w.found(tree, selector)? { if removes { tree.detach(node) } else { w.decode_texts(mut tree, node)? } }
+    .Some(w.written(tree, content)?)
+}
+
+/// Whether the signs at the end of Base64 make its length right. Without this, the lenient reader takes texts that Go refuses.
+priv fn has_padding(text: str) -> bool {
+    let padding = std.bytes.find_byte_opt(text, '=') ?? text.len()
+    text.len() % 4 == 0 && padding + 2 >= text.len() && (padding == text.len() || text.ends_with("="))
+}
+
+/// Decodes each text in a node that is Base64. An element in an element that was found too is decoded twice.
+priv fn Workshop.decode_texts(mut w: Workshop, mut tree: miniflux_blood.html.Tree, root: u64) fails { Stopped } {
+    let node = root
+    while node != 0 {
+        spend(mut w, 1)?
+        if tree.is_text(node) {
+            spend(mut w, tree.text(node).len())?
+            // Go skips line ends in Base64.
+            let text = miniflux_blood.text.trim(tree.text(node)).replace("\r", "").replace("\n", "")
+            if has_padding(text) && (try std.enc.base64_decode_vec_with(text, .Standard, .Lenient)) is .Ok(plain) {
+                // A broken byte becomes a character with three, so the new text can be longer than the old one.
+                let new = with_line_ends(miniflux_blood.text.from_bytes(plain))
+                hold(mut w, new.len())?
+                tree.set_text(node, new)
+            }
+        }
+        // These elements are written without references, so a new text could become markup.
+        let is_raw = tree.is_element(node) && tree.text(node) is "iframe" | "noembed" | "noframes" | "noscript" | "plaintext" | "script" | "style" | "xmp"
+        node = if !is_raw && tree.first_child(node) != 0 { tree.first_child(node) } else { tree.behind(node, root) }
+    }
+}
+
+priv fn changed_tree(mut w: Workshop, name: str, content: str) -> Option<str> fails { Stopped } {
+    let .Some(tree) = w.parsed(content, name != "add_dynamic_image")? else { return .None }
+    let is_changed = match name {
+        "add_image_title" => w.add_image_titles(mut tree)?,
+        "add_mailto_subject" => w.add_mail_subjects(mut tree)?,
+        "add_dynamic_image" => w.add_dynamic_images(mut tree)?,
+        "add_dynamic_iframe" => w.add_dynamic_frames(mut tree)?,
+        "fix_medium_images" => w.fix_medium_images(mut tree)?,
+        "use_noscript_figure_images" => w.use_noscript_images(mut tree)?,
+        "add_hn_links_using_hack" | "add_hn_links_using_opener" => w.add_hacker_news_links(mut tree, name == "add_hn_links_using_opener")?,
+        "remove_tables" => w.remove_tables(mut tree)?,
+        "fix_ghost_cards" => w.fix_ghost_cards(mut tree)?,
+        "remove_img_blur_params" => w.remove_blur(mut tree)?,
+        _ => false,
+    }
+    if !is_changed { return .None }
+    let html = w.written(tree, content)?
+    .Some(if name == "fix_ghost_cards" { miniflux_blood.text.trim(html) } else { html })
+}
+
+/// Returns the address in an attribute. Many elements can share a long one, and it is read for each of them.
+priv fn Workshop.url_in(mut w: Workshop, tree: miniflux_blood.html.Tree, node: u64, name: str) -> Option<miniflux_blood.url.Url> fails { Stopped } {
+    let address = tree.attribute(node, name) ?? ""
+    spend(mut w, address.len() * WORK_TO_PARSE)?
+    try miniflux_blood.url.Url.parse(address)
+}
+
+/// Shows the title of an image below it.
+priv fn Workshop.add_image_titles(mut w: Workshop, mut tree: miniflux_blood.html.Tree) -> bool fails { Stopped } {
+    let images = w.select(tree, "img[src][title]")?
+    for node in images {
+        let new = w.image(mut tree, node, "src", tree.attribute(node, "src") ?? "")?
+        let title = w.text_node(mut tree, tree.attribute(node, "title") ?? "")?
+        let paragraph = w.element(mut tree, "p", [], [title])?
+        let caption = w.element(mut tree, "figcaption", [], [paragraph])?
+        replace(mut tree, node, [w.element(mut tree, "figure", [], [new, caption])?])
+    }
+    images.len() > 0
+}
+
+/// Shows the subject that a link to an address for mail has.
+priv fn Workshop.add_mail_subjects(mut w: Workshop, mut tree: miniflux_blood.html.Tree) -> bool fails { Stopped } {
+    let links = w.select(tree, "a[href^=\"mailto:\"]")?
+    for node in links {
+        let .Some(url) = w.url_in(tree, node, "href")? else { continue }
+        let subject = miniflux_blood.text.from_bytes(miniflux_blood.url.parameter(url.query ?? "", "subject"))
+        if subject != "" { tree.insert(node, w.text_node(mut tree, " [$subject]")?, 0) }
+    }
+    links.len() > 0
+}
+
+priv fn first_attribute(tree: miniflux_blood.html.Tree, node: u64, names: [str]) -> Option<str> {
+    for name in names { if tree.attribute(node, name) is .Some(value) { return .Some(value.clone()) } }
+    .None
+}
+
+/// Shows the images that a page loads later. Without such images, those for readers without scripts count.
+priv fn Workshop.add_dynamic_images(mut w: Workshop, mut tree: miniflux_blood.html.Tree) -> bool fails { Stopped } {
+    let is_changed = false
+    for node in w.select(tree, "img,div")? {
+        for (name, found) in [("src", first_attribute(tree, node, IMAGE_ADDRESSES)), ("srcset", tree.attribute(node, "data-srcset"))] {
+            let .Some(address) = found else { continue }
+            is_changed = true
+            if tree.is_named(node, "img") { w.set_attribute(mut tree, node, name, address)? } else { replace(mut tree, node, [w.image(mut tree, node, name, address)?]) }
+        }
+    }
+    if is_changed { return true }
+    let images = set_of(tree, w.select(tree, "img")?)
+    for node in w.select(tree, "noscript")? {
+        let inside = w.marked(tree, node, images, 2)?
+        if inside.len() != 1 { continue }
+        is_changed = true
+        let holder = tree.parent(inside[0])
+        if tree.parent(holder) != 0 { tree.unwrap(holder) }
+    }
+    is_changed
+}
+
+priv fn Workshop.add_dynamic_frames(mut w: Workshop, mut tree: miniflux_blood.html.Tree) -> bool fails { Stopped } {
+    let is_changed = false
+    for node in w.select(tree, "iframe")? {
+        let .Some(address) = first_attribute(tree, node, FRAME_ADDRESSES) else { continue }
+        w.set_attribute(mut tree, node, "src", address)?
+        is_changed = true
+    }
+    is_changed
+}
+
+/// Reads what is in some `<noscript>` as HTML inside of an element. Returns none if it is no HTML.
+priv fn Workshop.without_noscript(mut w: Workshop, mut tree: miniflux_blood.html.Tree, nodes: [u64], context: u64) -> Option<Vec<u64>> fails { Stopped } {
+    let text = ""
+    for node in nodes {
+        let inside = tree.text_in(node)
+        spend(mut w, inside.len() * WORK_TO_PARSE)?
+        text.push(inside)
+    }
+    hold(mut w, text.len())?
+    let before = tree.size()
+    let found: Option<Vec<u64>> = try { .Some(tree.parse_inside(text, context, mut w.room)?) } catch {
+        miniflux_blood.html.Unreadable { reason } => { w.unread = .Some(reason); .None },
+    }
+    if w.room.nodes_left == 0 { fail Stopped { reason: "their trees have more than $MAX_NODES nodes" } }
+    spend(mut w, (tree.size() - before) * WORK_TO_PARSE)?
+    found
+}
+
+/// Whether a node is still in the document.
+priv fn Workshop.is_there(mut w: Workshop, tree: miniflux_blood.html.Tree, node: u64) -> bool fails { Stopped } {
+    let at = node
+    let steps: u64 = 1
+    while tree.parent(at) != 0 { at = tree.parent(at); steps += 1 }
+    spend(mut w, steps)?
+    at == miniflux_blood.html.DOCUMENT
+}
+
+/// Puts the images for readers without scripts in the place of the small ones of Medium.
+priv fn Workshop.fix_medium_images(mut w: Workshop, mut tree: miniflux_blood.html.Tree) -> bool fails { Stopped } {
+    let noscripts = set_of(tree, w.select(tree, "noscript")?)
+    for figure in w.select(tree, "figure.paragraph-image")? {
+        // A figure in one that is gone already would change nothing, but its text would be read again.
+        if !w.is_there(tree, figure)? { continue }
+        let inside = w.marked(tree, figure, noscripts, std.u64.MAX)?
+        if inside.len() == 0 { continue }
+        if w.without_noscript(mut tree, inside, tree.parent(figure))? is .Some(images) { tree.replace(figure, images) }
+    }
+    true
+}
+
+/// Puts the images for readers without scripts in the place of the other ones in the same figure.
+priv fn Workshop.use_noscript_images(mut w: Workshop, mut tree: miniflux_blood.html.Tree) -> bool fails { Stopped } {
+    let noscripts = set_of(tree, w.select(tree, "noscript")?)
+    let images = set_of(tree, w.select(tree, "img")?)
+    for figure in w.select(tree, "figure")? {
+        let old = w.marked(tree, figure, images, std.u64.MAX)?
+        let inside = w.marked(tree, figure, noscripts, std.u64.MAX)?
+        if old.len() == 0 || inside.len() == 0 { continue }
+        let .Some(new) = w.without_noscript(mut tree, inside, figure)? else { continue }
+        let first = tree.first_child(figure)
+        for node in new { tree.insert(figure, node, first) }
+        for node in old { tree.detach(node) }
+        for node in inside { tree.detach(node) }
+    }
+    true
+}
+
+/// Adds a link for an app next to each link to Hacker News.
+priv fn Workshop.add_hacker_news_links(mut w: Workshop, mut tree: miniflux_blood.html.Tree, uses_opener: bool) -> bool fails { Stopped } {
+    let site = "https://news.ycombinator.com/"
+    let links = w.select(tree, "a[href^=\"$site\"]")?
+    for node in links {
+        let .Some(url) = w.url_in(tree, node, "href")? else { continue }
+        let (address, text) = if uses_opener { ("opener://x-callback-url/show-options?url=${miniflux_blood.url.query_escape(url.text())}", "Open with Opener") } else {
+            let text = url.text()
+            (if miniflux_blood.text.cut(text, site) is .Some((before, after)) { "${before}hack://$after" } else { text }, "Open with HACK")
+        }
+        let space = w.text_node(mut tree, " ")?
+        let label = w.text_node(mut tree, text)?
+        tree.insert(tree.parent(node), space, 0)
+        tree.insert(tree.parent(node), w.element(mut tree, "a", [("href", address)], [label])?, 0)
+    }
+    links.len() > 0
+}
+
+/// Keeps only what is in the cells.
+priv fn Workshop.remove_tables(mut w: Workshop, mut tree: miniflux_blood.html.Tree) -> bool fails { Stopped } {
+    for node in w.select(tree, "col")? { tree.detach(node) }
+    // The outer ones come first, so each node moves only once.
+    for node in w.select(tree, "table, caption, colgroup, thead, tbody, tfoot, tr, th, td")? { if tree.parent(node) != 0 { tree.unwrap(node) } }
+    true
+}
+
+/// Makes links out of the cards of Ghost, with a list for those that follow each other.
+priv fn Workshop.fix_ghost_cards(mut w: Workshop, mut tree: miniflux_blood.html.Tree) -> bool fails { Stopped } {
+    let cards = w.select(tree, "figure.kg-card")?
+    let is_card = set_of(tree, cards)
+    let titles = set_of(tree, w.select(tree, ".kg-bookmark-title")?)
+    let authors = set_of(tree, w.select(tree, ".kg-bookmark-author")?)
+    let links = set_of(tree, w.select(tree, "a.kg-bookmark-container")?)
+    let list: u64 = 0
+    for card in cards {
+        let found = w.marked(tree, card, links, 1)?
+        let address = if found.len() > 0 { tree.attribute(found[0], "href") ?? "" } else { "" }
+        let title = w.text_of_first(tree, card, titles)?
+        if address == "" || title == "" { continue }
+        let author = w.text_of_first(tree, card, authors)?
+        if author != "" && !title.ends_with(author) { title.push(" - $author") }
+        let label = w.text_node(mut tree, title)?
+        let link = w.element(mut tree, "a", [("href", address)], [label])?
+        let next = tree.next(card)
+        while next != 0 && !tree.is_element(next) { next = tree.next(next) }
+        let is_followed = next != 0 && is_card.get(next)
+        if is_followed && list == 0 {
+            list = w.element(mut tree, "ul", [], [])?
+            if tree.parent(card) != 0 { tree.insert(tree.parent(card), list, card) }
+        }
+        if list != 0 {
+            tree.insert(list, w.element(mut tree, "li", [], [link])?, 0)
+            tree.detach(card)
+        } else { replace(mut tree, card, [link]) }
+        if !is_followed { list = 0 }
+    }
+    true
+}
+
+priv fn Workshop.text_of_first(mut w: Workshop, tree: miniflux_blood.html.Tree, root: u64, marks: std.BitSet) -> str fails { Stopped } {
+    let found = w.marked(tree, root, marks, 1)?
+    if found.len() == 0 { return "" }
+    let text = tree.text_in(found[0])
+    spend(mut w, text.len() * WORK_TO_WRITE)?
+    text
+}
+
+/// Asks for images as they are and not blurred.
+priv fn Workshop.remove_blur(mut w: Workshop, mut tree: miniflux_blood.html.Tree) -> bool fails { Stopped } {
+    let is_changed = false
+    for node in w.select(tree, "img[src]")? {
+        let .Some(url) = w.url_in(tree, node, "src")? else { continue }
+        let blur = miniflux_blood.text.from_bytes(miniflux_blood.url.parameter(url.query ?? "", "blur"))
+        if (miniflux_blood.text.integer(blur) ?? 0) <= 0 { continue }
+        url.query = .None
+        w.set_attribute(mut tree, node, "src", url.text())?
+        is_changed = true
+    }
+    is_changed
+}

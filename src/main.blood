@@ -29,11 +29,12 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             std.sys.Stdio.eprintln("FETCHER_ALLOW_PRIVATE_NETWORKS is neither yes nor no: $setting")
             return 1
         }
+        let videos = miniflux_blood.config.VideoSettings.from_environment() catch { miniflux_blood.config.Failure { message } => { std.sys.Stdio.eprintln(message); return 1 } }
         provide {
             std.tasks.PoolTasks, http.DnsLookup, miniflux_blood.fetch.PublicLookup(allow_private_ips), tls.awslc.Sys, tls.awslc.Live,
             http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips, max_idle_per_host: 0 }),
         } {
-            match try json_of(args[0]) {
+            match try json_of(args[0], videos) {
                 .Ok(json) => {
                     std.sys.Stdio.write_out("$json\n")?
                     0
@@ -117,7 +118,7 @@ fn migrate_database()
 
 struct Failure { message: str }
 
-fn json_of(address: str) -> str needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+fn json_of(address: str, videos: miniflux_blood.config.VideoSettings) -> str needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failure } {
     let zones = miniflux_blood.date.Zones.load() catch {
         time.TzError { kind, .. } => fail Failure { message: "cannot read the time zones: $kind" },
         std.sys.IoError { .. } => fail Failure { message: "cannot find the time zones of the system" },
@@ -134,7 +135,9 @@ fn json_of(address: str) -> str needs { http.Client, std.sys.Clock, std.sys.Env,
         miniflux_blood.json.Error { message } => fail Failure { message },
         miniflux_blood.xml.Error { message, line } => fail Failure { message: "line $line: $message" },
     }
-    miniflux_blood.processor.process(mut feed)
+    miniflux_blood.processor.process(mut feed, miniflux_blood.processor.Settings {
+        content: miniflux_blood.rewrite.ContentSettings { youtube_embed_address: videos.youtube_embed_address.clone(), invidious_host: videos.invidious_host.clone() },
+    })
     std.json.encode(feed)
 }
 

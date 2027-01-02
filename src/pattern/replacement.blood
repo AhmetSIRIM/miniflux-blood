@@ -83,21 +83,48 @@ priv fn number_of(name: str) -> Option<u64> {
 
 /// Replaces everything that the pattern finds in the text, or returns none if the result has more than `limit` bytes.
 pub fn Replacement.replace_all(r: Replacement, text: str, limit: u64) -> Option<str> {
-    let out = ""
-    let last: u64 = 0
-    let at: u64 = 0
-    while at <= text.len() {
-        let .Some(captures) = r.matcher.captures_at(text, at) else { break }
+    let result = Replaced { limit }
+    r.go_on(text, mut result, std.u64.MAX)?
+    .Some(result.text)
+}
+
+/// What it costs at most to look for the pattern once from here on, in bytes that are looked at.
+pub fn Replacement.work_to_go_on(r: Replacement, text: str, result: Replaced) -> u64 {
+    work_of(r.matcher, text.len() - std.num.min(result.at, text.len())) * (1 + r.groups.len() / 4)
+}
+
+/// A replacement that stops now and then. A text can take time that grows with the square of its length, if the pattern looks
+/// far ahead at each place.
+pub struct Replaced {
+    limit: u64,
+    /// Whether to leave out what the pattern does not find.
+    is_only_new: bool = false,
+    pub text: str = "",
+    pub is_done: bool = false,
+    last: u64 = 0,
+    at: u64 = 0,
+}
+
+pub fn Replaced.new(limit: u64, is_only_new: bool) -> Replaced { Replaced { limit, is_only_new } }
+
+/// Replaces at most this many places, or returns none if the result has too many bytes.
+pub fn Replacement.go_on(r: Replacement, text: str, mut result: Replaced, most: u64) -> Option<()> {
+    let steps: u64 = 0
+    while result.at <= text.len() {
+        if steps == most { return .Some(()) }
+        steps += 1
+        let .Some(captures) = r.matcher.captures_at(text, result.at) else { break }
         let .Some(all) = captures.get(0) else { break }
-        out.push(text[last..all.lo])
+        if !result.is_only_new { result.text.push(text[result.last..all.lo]) }
         // What is empty and right behind the match before it is no match.
-        if all.hi > last || all.lo == 0 { r.expand(captures, text, limit, mut out)? }
-        last = all.hi
-        let width: u64 = if at < text.len() { std.text.scalar_len(text.byte(at)) } else { 1 }
-        at = std.num.max(at + width, all.hi)
+        if all.hi > result.last || all.lo == 0 { r.expand(captures, text, result.limit, mut result.text)? }
+        result.last = all.hi
+        let width: u64 = if result.at < text.len() { std.text.scalar_len(text.byte(result.at)) } else { 1 }
+        result.at = std.num.max(result.at + width, all.hi)
     }
-    out.push(text[last..])
-    if out.len() > limit { .None } else { .Some(out) }
+    if !result.is_only_new { result.text.push(text[result.last..]) }
+    result.is_done = true
+    if result.text.len() > result.limit { .None } else { .Some(()) }
 }
 
 priv fn Replacement.expand(r: Replacement, captures: regex.Captures, text: str, limit: u64, mut out: str) -> Option<()> {

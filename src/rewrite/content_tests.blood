@@ -1,0 +1,342 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.rewrite
+
+priv fn entry_of(url: str, title: str, content: str, enclosures: [str]) -> miniflux_blood.feed.Entry {
+    miniflux_blood.feed.Entry {
+        hash: "", title: title.clone(), url: url.clone(), comments_url: "", language: "", published_at: miniflux_blood.date.Moment { seconds: 0 }, content: content.clone(), author: "",
+        reading_time: 0, enclosures: [miniflux_blood.feed.Enclosure { url: file.clone(), mime_type: "", size: 0 } for file in enclosures], tags: [],
+    }
+}
+
+/// Returns the content after the rules.
+priv fn rewritten(rules: str, url: str, content: str) -> str needs { std.sys.Clock, std.sys.Stdio } {
+    let entries = [entry_of(url, "", content, [])].to_vec()
+    rewrite_entries(mut entries, ContentSettings { rules: rules.clone() })
+    entries[0].content.clone()
+}
+
+// The cases of the tests of Miniflux. Further down are our own.
+
+test "the rules change the content as in Miniflux" {
+    // The rules, the address, the content, and the content after the rules, which is empty if it stays as it is.
+    let cases: Vec<(str, str, str, str)> = [
+        ("", "https://example.org/article", "Some text.",
+            ""),
+        ("", "https://www.youtube.com/watch?v=1234", "Video Description",
+            r#"<iframe width="650" height="350" frameborder="0" src="https://www.youtube-nocookie.com/embed/1234" allowfullscreen></iframe><br>Video Description"#),
+        ("", "https://www.youtube.com/shorts/1LUWKWZkPjo", "Video Description",
+            r#"<iframe width="650" height="350" frameborder="0" src="https://www.youtube-nocookie.com/embed/1LUWKWZkPjo" allowfullscreen></iframe><br>Video Description"#),
+        ("", "https://www.youtube.com/some-page", "Video Description",
+            ""),
+        ("add_youtube_video", "https://notyoutube.com/watch?v=1234", "Video Description",
+            ""),
+        ("add_youtube_video_using_invidious_player", "https://www.youtube.com/watch?v=1234", "Video Description",
+            r#"<iframe width="650" height="350" frameborder="0" src="https://yewtu.be/embed/1234" allowfullscreen></iframe><br>Video Description"#),
+        ("add_youtube_video_using_invidious_player", "https://www.youtube.com/shorts/1LUWKWZkPjo", "Video Description",
+            r#"<iframe width="650" height="350" frameborder="0" src="https://yewtu.be/embed/1LUWKWZkPjo" allowfullscreen></iframe><br>Video Description"#),
+        ("some rule", "https://www.youtube.com/watch?v=1234", "Video Description",
+            ""),
+        ("", "https://xkcd.com/1912/", r#"<img src="https://imgs.xkcd.com/comics/thermostat.png" title="Your problem is so terrible, I worry that, if I help you, I risk drawing the attention of whatever god of technology inflicted it on you." alt="Your problem is so terrible, I worry that, if I help you, I risk drawing the attention of whatever god of technology inflicted it on you." />"#,
+            r#"<figure><img src="https://imgs.xkcd.com/comics/thermostat.png" alt="Your problem is so terrible, I worry that, if I help you, I risk drawing the attention of whatever god of technology inflicted it on you."/><figcaption><p>Your problem is so terrible, I worry that, if I help you, I risk drawing the attention of whatever god of technology inflicted it on you.</p></figcaption></figure>"#),
+        ("", "https://xkcd.com/1912/", r#"<img src="https://imgs.xkcd.com/comics/thermostat.png" title="<foo>" alt="<foo>" />"#,
+            r#"<figure><img src="https://imgs.xkcd.com/comics/thermostat.png" alt="&lt;foo&gt;"/><figcaption><p>&lt;foo&gt;</p></figcaption></figure>"#),
+        ("", "https://xkcd.com/1912/", r#"<img src="https://imgs.xkcd.com/comics/thermostat.png" alt="Your problem is so terrible, I worry that, if I help you, I risk drawing the attention of whatever god of technology inflicted it on you." />"#,
+            ""),
+        ("", "https://xkcd.com/1912/", "test",
+            ""),
+        ("", "https://www.qwantz.com/", r#"<a href="mailto:ryan@qwantz.com?subject=blah%20blah">contact</a>"#,
+            r#"<a href="mailto:ryan@qwantz.com?subject=blah%20blah">contact [blah blah]</a>"#),
+        ("", "https://example.org/document.pdf", "test",
+            r#"<a href="https://example.org/document.pdf">PDF</a><br>test"#),
+        ("add_dynamic_image", "https://example.org/article", r#"<img src="https://example.org/image.jpg" alt="Image"><noscript><p>Some text</p></noscript>"#,
+            ""),
+        ("add_dynamic_image", "https://example.org/article", r#"<img src="" data-url="https://example.org/image.jpg" alt="Image"><noscript><img src="https://example.org/fallback.jpg" alt="Fallback"></noscript>"#,
+            r#"<img src="https://example.org/image.jpg" data-url="https://example.org/image.jpg" alt="Image"/><noscript><img src="https://example.org/fallback.jpg" alt="Fallback"/></noscript>"#),
+        ("add_dynamic_image", "https://example.org/article", r#"<div data-url="https://example.org/image.jpg" alt="Image"></div><noscript><img src="https://example.org/fallback.jpg" alt="Fallback"></noscript>"#,
+            r#"<img src="https://example.org/image.jpg" alt="Image"/><noscript><img src="https://example.org/fallback.jpg" alt="Fallback"/></noscript>"#),
+        ("add_dynamic_image", "https://example.org/article", r#"<img src="" data-non-candidate="https://example.org/image.jpg" alt="Image"><noscript><img src="https://example.org/fallback.jpg" alt="Fallback"></noscript>"#,
+            r#"<img src="" data-non-candidate="https://example.org/image.jpg" alt="Image"/><img src="https://example.org/fallback.jpg" alt="Fallback"/>"#),
+        ("add_dynamic_image", "https://example.org/article", r#"<img srcset="" data-srcset="https://example.org/image.jpg" alt="Image">"#,
+            r#"<img srcset="https://example.org/image.jpg" data-srcset="https://example.org/image.jpg" alt="Image"/>"#),
+        ("add_dynamic_image", "https://example.org/article", r#"<img src="meow" srcset="" data-srcset="https://example.org/image.jpg" alt="Image">"#,
+            r#"<img src="meow" srcset="https://example.org/image.jpg" data-srcset="https://example.org/image.jpg" alt="Image"/>"#),
+        ("add_dynamic_iframe", "https://example.org/article", r#"<iframe src="https://example.org/embed" allowfullscreen></iframe>"#,
+            ""),
+        ("add_dynamic_iframe", "https://example.org/article", r#"<iframe data-src="https://example.org/embed" allowfullscreen></iframe>"#,
+            r#"<iframe data-src="https://example.org/embed" allowfullscreen="" src="https://example.org/embed"></iframe>"#),
+        ("add_dynamic_iframe", "https://example.org/article", r#"<iframe src="about:blank" data-src="https://example.org/embed" allowfullscreen></iframe>"#,
+            r#"<iframe src="https://example.org/embed" data-src="https://example.org/embed" allowfullscreen=""></iframe>"#),
+        ("nl2br", "https://example.org/article", "A\nB\nC",
+            "A<br>B<br>C"),
+        ("convert_text_link", "https://example.org/article", "Test: http://example.org/a/b",
+            r#"Test: <a href="http://example.org/a/b">http://example.org/a/b</a>"#),
+        ("fix_medium_images", "https://example.org/article", "\n\t\t<figure class=\"ht hu hv hw hx hy cy cz paragraph-image\">\n\t\t\t<div class=\"hz ia ib ic aj\">\n\t\t\t\t<div class=\"cy cz hs\">\n\t\t\t\t\t<div class=\"ii s ib ij\">\n\t\t\t\t\t\t<div class=\"ik il s\">\n\t\t\t\t\t\t\t<div class=\"id ie t u v if aj bk ig ih\">\n\t\t\t\t\t\t\t\t<img alt=\"Image for post\" class=\"t u v if aj im in io\" src=\"https://miro.medium.com/max/60/1*ephLSqSzQYLvb7faDwzRbw.jpeg?q=20\" width=\"1280\" height=\"720\"/>\n\t\t\t\t\t\t\t</div>\n\t\t\t\t\t\t\t<img alt=\"Image for post\" class=\"id ie t u v if aj c\" width=\"1280\" height=\"720\"/>\n\t\t\t\t\t\t\t<noscript>\n\t\t\t\t\t\t\t\t<img alt=\"Image for post\" class=\"t u v if aj\" src=\"https://miro.medium.com/max/2560/1*ephLSqSzQYLvb7faDwzRbw.jpeg\" width=\"1280\" height=\"720\" srcSet=\"https://miro.medium.com/max/552/1*ephLSqSzQYLvb7faDwzRbw.jpeg 276w, https://miro.medium.com/max/1104/1*ephLSqSzQYLvb7faDwzRbw.jpeg 552w, https://miro.medium.com/max/1280/1*ephLSqSzQYLvb7faDwzRbw.jpeg 640w, https://miro.medium.com/max/1400/1*ephLSqSzQYLvb7faDwzRbw.jpeg 700w\" sizes=\"700px\"/>\n\t\t\t\t\t\t\t</noscript>\n\t\t\t\t\t\t</div>\n\t\t\t\t\t</div>\n\t\t\t\t</div>\n\t\t\t</div>\n\t\t</figure>\n\t\t",
+            "\n\t\t\t\t\t\t\t\t<img alt=\"Image for post\" class=\"t u v if aj\" src=\"https://miro.medium.com/max/2560/1*ephLSqSzQYLvb7faDwzRbw.jpeg\" width=\"1280\" height=\"720\" srcset=\"https://miro.medium.com/max/552/1*ephLSqSzQYLvb7faDwzRbw.jpeg 276w, https://miro.medium.com/max/1104/1*ephLSqSzQYLvb7faDwzRbw.jpeg 552w, https://miro.medium.com/max/1280/1*ephLSqSzQYLvb7faDwzRbw.jpeg 640w, https://miro.medium.com/max/1400/1*ephLSqSzQYLvb7faDwzRbw.jpeg 700w\" sizes=\"700px\"/>\n\t\t\t\t\t\t\t\n\t\t"),
+        ("use_noscript_figure_images", "https://example.org/article", r#"<figure><img src="https://developer.mozilla.org/static/img/favicon144.png" alt="The beautiful MDN logo."><figcaption>MDN Logo</figcaption></figure>"#,
+            r#"<figure><img src="https://developer.mozilla.org/static/img/favicon144.png" alt="The beautiful MDN logo."/><figcaption>MDN Logo</figcaption></figure>"#),
+        ("use_noscript_figure_images", "https://example.org/article", r#"<figure><img src="https://developer.mozilla.org/static/img/favicon144.png" alt="The beautiful MDN logo."><noscript><img src="http://example.org/logo.svg"></noscript><figcaption>MDN Logo</figcaption></figure>"#,
+            r#"<figure><img src="http://example.org/logo.svg"/><figcaption>MDN Logo</figcaption></figure>"#),
+        (r#"replace("article/(.*).svg"|"article/$1.png")"#, "https://example.org/article", r#"<img src="http://example.org/logo.svg"><img src="https://example.org/article/picture.svg">"#,
+            r#"<img src="http://example.org/logo.svg"><img src="https://example.org/article/picture.png">"#),
+        (r#"remove(".spam, .ads:not(.keep)")"#, "https://example.org/article", r#"<div>Lorem Ipsum <span class="spam">I dont want to see this</span><span class="ads keep">Super important info</span></div>"#,
+            r#"<div>Lorem Ipsum <span class="ads keep">Super important info</span></div>"#),
+        (r#"remove("img[src^='/assets/categories/']")"#, "https://example.org/article", r#"<div>Lorem Ipsum<img alt="LINUX KERNEL" src="/assets/categories/linuxkernel.webp" width="100" height="100"></div>"#,
+            "<div>Lorem Ipsum</div>"),
+        ("add_castopod_episode", "https://podcast.demo/@demo/episodes/test", "Episode Description",
+            r#"<iframe width="650" frameborder="0" src="https://podcast.demo/@demo/episodes/test/embed/light"></iframe><br>Episode Description"#),
+        ("base64_decode", "https://example.org/article", "VGhpcyBpcyBzb21lIGJhc2U2NCBlbmNvZGVkIGNvbnRlbnQ=",
+            "This is some base64 encoded content"),
+        ("base64_decode", "https://example.org/article", r#"<div>Lorem Ipsum not valid base64<span class="base64">VGhpcyBpcyBzb21lIGJhc2U2NCBlbmNvZGVkIGNvbnRlbnQ=</span></div>"#,
+            r#"<div>Lorem Ipsum not valid base64<span class="base64">This is some base64 encoded content</span></div>"#),
+        (r#"base64_decode(".base64")"#, "https://example.org/article", r#"<div>Lorem Ipsum<span class="base64">VGhpcyBpcyBzb21lIGJhc2U2NCBlbmNvZGVkIGNvbnRlbnQ=</span></div>"#,
+            r#"<div>Lorem Ipsum<span class="base64">This is some base64 encoded content</span></div>"#),
+        ("remove_tables", "https://example.org/article", r#"<table class="container"><tbody><tr><td><p>Test</p><table class="row"><tbody><tr><td><p>Hello World!</p></td><td><p>Test</p></td></tr></tbody></table></td></tr></tbody></table>"#,
+            "<p>Test</p><p>Hello World!</p><p>Test</p>"),
+        ("remove_tables", "https://example.org/article", r#"<h1>Header</h1><table><tbody><tr><td><p>Intro</p><img src="https://example.org/image.png"/></td></tr></tbody></table><p>Outro</p>"#,
+            r#"<h1>Header</h1><p>Intro</p><img src="https://example.org/image.png"/><p>Outro</p>"#),
+        ("add_hn_links_using_hack", "https://example.org/article", "<p>Article URL: <a href=\"https://example.org/url\">https://example.org/article</a></p>\n\t\t<p>Comments URL: <a href=\"https://news.ycombinator.com/item?id=37620043\">https://news.ycombinator.com/item?id=37620043</a></p>\n\t\t<p>Points: 23</p>\n\t\t<p># Comments: 38</p>",
+            "<p>Article URL: <a href=\"https://example.org/url\">https://example.org/article</a></p>\n\t\t<p>Comments URL: <a href=\"https://news.ycombinator.com/item?id=37620043\">https://news.ycombinator.com/item?id=37620043</a> <a href=\"hack://item?id=37620043\">Open with HACK</a></p>\n\t\t<p>Points: 23</p>\n\t\t<p># Comments: 38</p>"),
+        ("add_hn_links_using_opener", "https://example.org/article", "<p>Article URL: <a href=\"https://example.org/url\">https://example.org/article</a></p>\n\t\t<p>Comments URL: <a href=\"https://news.ycombinator.com/item?id=37620043\">https://news.ycombinator.com/item?id=37620043</a></p>\n\t\t<p>Points: 23</p>\n\t\t<p># Comments: 38</p>",
+            "<p>Article URL: <a href=\"https://example.org/url\">https://example.org/article</a></p>\n\t\t<p>Comments URL: <a href=\"https://news.ycombinator.com/item?id=37620043\">https://news.ycombinator.com/item?id=37620043</a> <a href=\"opener://x-callback-url/show-options?url=https%3A%2F%2Fnews.ycombinator.com%2Fitem%3Fid%3D37620043\">Open with Opener</a></p>\n\t\t<p>Points: 23</p>\n\t\t<p># Comments: 38</p>"),
+        ("add_image_title", "https://example.org/article", "\n\t\t<img src=\"pif\" title=\"pouf\">\n\t\t<img src=\"pif\" title=\"pouf\" alt='\"onerror=alert(1) a=\"'>\n\t\t<img src=\"pif\" title=\"pouf\" alt='&quot;onerror=alert(1) a=&quot'>\n\t\t<img src=\"pif\" title=\"pouf\" alt=';&amp;quot;onerror=alert(1) a=;&amp;quot;'>\n\t\t<img src=\"pif\" alt=\"pouf\" title='\"onerror=alert(1) a=\"'>\n\t\t<img src=\"pif\" alt=\"pouf\" title='&quot;onerror=alert(1) a=&quot'>\n\t\t<img src=\"pif\" alt=\"pouf\" title=';&amp;quot;onerror=alert(1) a=;&amp;quot;'>\n\t\t",
+            "<figure><img src=\"pif\" alt=\"\"/><figcaption><p>pouf</p></figcaption></figure>\n\t\t<figure><img src=\"pif\" alt=\"&#34;onerror=alert(1) a=&#34;\"/><figcaption><p>pouf</p></figcaption></figure>\n\t\t<figure><img src=\"pif\" alt=\"&#34;onerror=alert(1) a=&#34;\"/><figcaption><p>pouf</p></figcaption></figure>\n\t\t<figure><img src=\"pif\" alt=\";&amp;quot;onerror=alert(1) a=;&amp;quot;\"/><figcaption><p>pouf</p></figcaption></figure>\n\t\t<figure><img src=\"pif\" alt=\"pouf\"/><figcaption><p>&#34;onerror=alert(1) a=&#34;</p></figcaption></figure>\n\t\t<figure><img src=\"pif\" alt=\"pouf\"/><figcaption><p>&#34;onerror=alert(1) a=&#34;</p></figcaption></figure>\n\t\t<figure><img src=\"pif\" alt=\"pouf\"/><figcaption><p>;&amp;quot;onerror=alert(1) a=;&amp;quot;</p></figcaption></figure>\n\t\t"),
+        ("fix_ghost_cards", "https://example.org/article", "<figure class=\"kg-card kg-bookmark-card\">\n\t\t\t<a class=\"kg-bookmark-container\" href=\"https://example.org/article\">\n\t\t\t\t<div class=\"kg-bookmark-content\">\n\t\t\t\t\t<div class=\"kg-bookmark-title\">Example Article</div>\n\t\t\t\t\t<div class=\"kg-bookmark-description\">Lorem ipsum odor amet, consectetuer adipiscing elit. Pretium magnis luctus ligula conubia quam, donec orci vehicula efficitur...</div>\n\t\t\t\t\t<div class=\"kg-bookmark-metadata\">\n\t\t\t\t\t\t<img class=\"kg-bookmark-icon\" src=\"https://example.org/favicon.ico\" alt=\"\">\n\t\t\t\t\t\t<span class=\"kg-bookmark-author\">Example</span>\n\t\t\t\t\t\t<span class=\"kg-bookmark-publisher\">Test Author</span>\n\t\t\t\t\t</div>\n\t\t\t\t</div>\n\t\t\t\t<div class=\"kg-bookmark-thumbnail\">\n\t\t\t\t\t<img src=\"https://example.org/article-image.jpg\" alt=\"\" onerror=\"this.style.display = 'none'\">\n\t\t\t\t</div>\n\t\t\t</a>\n\t\t</figure>",
+            r#"<a href="https://example.org/article">Example Article - Example</a>"#),
+        ("fix_ghost_cards", "https://example.org/article", r#"<a href="https://example.org/article">Example Article - Example</a>"#,
+            ""),
+        ("fix_ghost_cards", "https://example.org/article", "<figure class=\"kg-card kg-bookmark-card\">\n\t\t\t<a href=\"https://example.org/article\">This card does not have the required fields</a>\n\t\t</figure>",
+            ""),
+        ("fix_ghost_cards", "https://example.org/article", "<figure class=\"kg-card kg-bookmark-card\">\n\t\t\t<a class=\"kg-bookmark-container\" href=\"https://example.org/article\">\n\t\t\t\t<div class=\"kg-bookmark-content\">\n\t\t\t\t\t<div class=\"kg-bookmark-title\">Example Article</div>\n\t\t\t\t\t<div class=\"kg-bookmark-description\">Lorem ipsum odor amet, consectetuer adipiscing elit. Pretium magnis luctus ligula conubia quam, donec orci vehicula efficitur...</div>\n\t\t\t\t</div>\n\t\t\t\t<div class=\"kg-bookmark-thumbnail\">\n\t\t\t\t\t<img src=\"https://example.org/article-image.jpg\" alt=\"\" onerror=\"this.style.display = 'none'\">\n\t\t\t\t</div>\n\t\t\t</a>\n\t\t</figure>",
+            r#"<a href="https://example.org/article">Example Article</a>"#),
+        ("fix_ghost_cards", "https://example.org/article", "<figure class=\"kg-card kg-bookmark-card\">\n\t\t\t<a class=\"kg-bookmark-container\" href=\"https://example.org/article\">\n\t\t\t\t<div class=\"kg-bookmark-content\">\n\t\t\t\t\t<div class=\"kg-bookmark-title\">Example Article - Example</div>\n\t\t\t\t\t<div class=\"kg-bookmark-description\">Lorem ipsum odor amet, consectetuer adipiscing elit. Pretium magnis luctus ligula conubia quam, donec orci vehicula efficitur...</div>\n\t\t\t\t\t<div class=\"kg-bookmark-metadata\">\n\t\t\t\t\t\t<img class=\"kg-bookmark-icon\" src=\"https://example.org/favicon.ico\" alt=\"\">\n\t\t\t\t\t\t<span class=\"kg-bookmark-author\">Example</span>\n\t\t\t\t\t\t<span class=\"kg-bookmark-publisher\">Test Author</span>\n\t\t\t\t\t</div>\n\t\t\t\t</div>\n\t\t\t\t<div class=\"kg-bookmark-thumbnail\">\n\t\t\t\t\t<img src=\"https://example.org/article-image.jpg\" alt=\"\" onerror=\"this.style.display = 'none'\">\n\t\t\t\t</div>\n\t\t\t</a>\n\t\t</figure>",
+            r#"<a href="https://example.org/article">Example Article - Example</a>"#),
+        ("fix_ghost_cards", "https://example.org/article", "<figure class=\"kg-card kg-bookmark-card\">\n\t\t\t<a class=\"kg-bookmark-container\" href=\"https://example.org/article1\">\n\t\t\t\t<div class=\"kg-bookmark-content\">\n\t\t\t\t\t<div class=\"kg-bookmark-title\">Example Article 1 - Example</div>\n\t\t\t\t\t<div class=\"kg-bookmark-description\">Lorem ipsum odor amet, consectetuer adipiscing elit. Pretium magnis luctus ligula conubia quam, donec orci vehicula efficitur...</div>\n\t\t\t\t\t<div class=\"kg-bookmark-metadata\">\n\t\t\t\t\t\t<img class=\"kg-bookmark-icon\" src=\"https://example.org/favicon.ico\" alt=\"\">\n\t\t\t\t\t\t<span class=\"kg-bookmark-author\">Example</span>\n\t\t\t\t\t\t<span class=\"kg-bookmark-publisher\">Test Author</span>\n\t\t\t\t\t</div>\n\t\t\t\t</div>\n\t\t\t\t<div class=\"kg-bookmark-thumbnail\">\n\t\t\t\t\t<img src=\"https://example.org/article-image.jpg\" alt=\"\" onerror=\"this.style.display = 'none'\">\n\t\t\t\t</div>\n\t\t\t</a>\n\t\t</figure>\n\t\t<figure class=\"kg-card kg-bookmark-card\">\n\t\t\t<a class=\"kg-bookmark-container\" href=\"https://example.org/article2\">\n\t\t\t\t<div class=\"kg-bookmark-content\">\n\t\t\t\t\t<div class=\"kg-bookmark-title\">Example Article 2 - Example</div>\n\t\t\t\t\t<div class=\"kg-bookmark-description\">Lorem ipsum odor amet, consectetuer adipiscing elit. Pretium magnis luctus ligula conubia quam, donec orci vehicula efficitur...</div>\n\t\t\t\t\t<div class=\"kg-bookmark-metadata\">\n\t\t\t\t\t\t<img class=\"kg-bookmark-icon\" src=\"https://example.org/favicon.ico\" alt=\"\">\n\t\t\t\t\t\t<span class=\"kg-bookmark-author\">Example</span>\n\t\t\t\t\t\t<span class=\"kg-bookmark-publisher\">Test Author</span>\n\t\t\t\t\t</div>\n\t\t\t\t</div>\n\t\t\t\t<div class=\"kg-bookmark-thumbnail\">\n\t\t\t\t\t<img src=\"https://example.org/article-image.jpg\" alt=\"\" onerror=\"this.style.display = 'none'\">\n\t\t\t\t</div>\n\t\t\t</a>\n\t\t</figure>",
+            r#"<ul><li><a href="https://example.org/article1">Example Article 1 - Example</a></li><li><a href="https://example.org/article2">Example Article 2 - Example</a></li></ul>"#),
+        ("fix_ghost_cards", "https://example.org/article", "<figure class=\"kg-card kg-bookmark-card\">\n\t\t\t<a class=\"kg-bookmark-container\" href=\"https://example.org/article1\">\n\t\t\t\t<div class=\"kg-bookmark-content\">\n\t\t\t\t\t<div class=\"kg-bookmark-title\">Example Article 1 - Example</div>\n\t\t\t\t\t<div class=\"kg-bookmark-description\">Lorem ipsum odor amet, consectetuer adipiscing elit. Pretium magnis luctus ligula conubia quam, donec orci vehicula efficitur...</div>\n\t\t\t\t\t<div class=\"kg-bookmark-metadata\">\n\t\t\t\t\t\t<img class=\"kg-bookmark-icon\" src=\"https://example.org/favicon.ico\" alt=\"\">\n\t\t\t\t\t\t<span class=\"kg-bookmark-author\">Example</span>\n\t\t\t\t\t\t<span class=\"kg-bookmark-publisher\">Test Author</span>\n\t\t\t\t\t</div>\n\t\t\t\t</div>\n\t\t\t\t<div class=\"kg-bookmark-thumbnail\">\n\t\t\t\t\t<img src=\"https://example.org/article-image.jpg\" alt=\"\" onerror=\"this.style.display = 'none'\">\n\t\t\t\t</div>\n\t\t\t</a>\n\t\t</figure>\n\t\t<p>This separates the two cards</p>\n\t\t<figure class=\"kg-card kg-bookmark-card\">\n\t\t\t<a class=\"kg-bookmark-container\" href=\"https://example.org/article2\">\n\t\t\t\t<div class=\"kg-bookmark-content\">\n\t\t\t\t\t<div class=\"kg-bookmark-title\">Example Article 2 - Example</div>\n\t\t\t\t\t<div class=\"kg-bookmark-description\">Lorem ipsum odor amet, consectetuer adipiscing elit. Pretium magnis luctus ligula conubia quam, donec orci vehicula efficitur...</div>\n\t\t\t\t\t<div class=\"kg-bookmark-metadata\">\n\t\t\t\t\t\t<img class=\"kg-bookmark-icon\" src=\"https://example.org/favicon.ico\" alt=\"\">\n\t\t\t\t\t\t<span class=\"kg-bookmark-author\">Example</span>\n\t\t\t\t\t\t<span class=\"kg-bookmark-publisher\">Test Author</span>\n\t\t\t\t\t</div>\n\t\t\t\t</div>\n\t\t\t\t<div class=\"kg-bookmark-thumbnail\">\n\t\t\t\t\t<img src=\"https://example.org/article-image.jpg\" alt=\"\" onerror=\"this.style.display = 'none'\">\n\t\t\t\t</div>\n\t\t\t</a>\n\t\t</figure>",
+            "<a href=\"https://example.org/article1\">Example Article 1 - Example</a>\n\t\t<p>This separates the two cards</p>\n\t\t<a href=\"https://example.org/article2\">Example Article 2 - Example</a>"),
+        ("remove_img_blur_params", "https://example.org/article", "\n\t\t<article>\n\t\t\t<p>Article content with images having query parameters:</p>\n\t\t\t<img src=\"https://example.org/images/image1.jpg?width=200&height=113&q=80&blur=90\" alt=\"Image with params\">\n\t\t\t<img src=\"https://example.org/images/image2.jpg?width=800&height=600&q=85\" alt=\"Another image with params\">\n\n\t\t\t<p>More images with various query parameters:</p>\n\t\t\t<img src=\"https://example.org/image123.jpg?blur=50&size=small&format=webp\" alt=\"Complex query params\">\n\t\t\t<img src=\"https://example.org/image123.jpg?size=large&quality=95&cache=123\" alt=\"Different params\">\n\n\t\t\t<p>Image without query parameters:</p>\n\t\t\t<img src=\"https://example.org/single-image.jpg\" alt=\"Clean image\">\n\n\t\t\t<p>Images with various other params:</p>\n\t\t\t<img src=\"https://example.org/normal1.jpg?width=300&format=jpg\" alt=\"Normal 1\">\n\t\t\t<img src=\"https://example.org/normal1.jpg?width=600&quality=high\" alt=\"Normal 2\">\n\t\t</article>",
+            "<article>\n\t\t\t<p>Article content with images having query parameters:</p>\n\t\t\t<img src=\"https://example.org/images/image1.jpg\" alt=\"Image with params\"/>\n\t\t\t<img src=\"https://example.org/images/image2.jpg?width=800&amp;height=600&amp;q=85\" alt=\"Another image with params\"/>\n\n\t\t\t<p>More images with various query parameters:</p>\n\t\t\t<img src=\"https://example.org/image123.jpg\" alt=\"Complex query params\"/>\n\t\t\t<img src=\"https://example.org/image123.jpg?size=large&amp;quality=95&amp;cache=123\" alt=\"Different params\"/>\n\n\t\t\t<p>Image without query parameters:</p>\n\t\t\t<img src=\"https://example.org/single-image.jpg\" alt=\"Clean image\"/>\n\n\t\t\t<p>Images with various other params:</p>\n\t\t\t<img src=\"https://example.org/normal1.jpg?width=300&amp;format=jpg\" alt=\"Normal 1\"/>\n\t\t\t<img src=\"https://example.org/normal1.jpg?width=600&amp;quality=high\" alt=\"Normal 2\"/>\n\t\t</article>"),
+        ("remove_img_blur_params", "https://example.org/article", "<p>No images here:</p>\n\t\t<div>Just some text content</div>\n\t\t<a href=\"https://example.org\">A link</a>",
+            ""),
+        ("remove_img_blur_params", "https://example.org/article", "\n\t\t<p>Edge cases for image query parameter stripping:</p>\n\n\t\t<!-- Various query parameters -->\n\t\t<img src=\"https://example.org/image1.jpg?blur=80&width=300\" alt=\"Multiple params\">\n\n\t\t<!-- Complex query parameters -->\n\t\t<img src=\"https://example.org/image2.jpg?BLUR=60&format=webp&cache=123\" alt=\"Complex params\">\n\t\t<img src=\"https://example.org/image3.jpg?quality=high&version=2\" alt=\"Other params\">\n\n\t\t<!-- Query params in middle of string -->\n\t\t<img src=\"https://example.org/image4.jpg?size=large&blur=30&format=webp&quality=90\" alt=\"Middle params\">\n\n\t\t<!-- Image without query params -->\n\t\t<img src=\"https://example.org/clean.jpg\" alt=\"Clean image\">\n\t\t",
+            "<p>Edge cases for image query parameter stripping:</p>\n\n\t\t<!-- Various query parameters -->\n\t\t<img src=\"https://example.org/image1.jpg\" alt=\"Multiple params\"/>\n\n\t\t<!-- Complex query parameters -->\n\t\t<img src=\"https://example.org/image2.jpg?BLUR=60&amp;format=webp&amp;cache=123\" alt=\"Complex params\"/>\n\t\t<img src=\"https://example.org/image3.jpg?quality=high&amp;version=2\" alt=\"Other params\"/>\n\n\t\t<!-- Query params in middle of string -->\n\t\t<img src=\"https://example.org/image4.jpg\" alt=\"Middle params\"/>\n\n\t\t<!-- Image without query params -->\n\t\t<img src=\"https://example.org/clean.jpg\" alt=\"Clean image\"/>\n\t\t"),
+        ("remove_img_blur_params", "https://example.org/article", "\n\t\t<p>Testing query parameter stripping:</p>\n\n\t\t<!-- Images with various query parameters -->\n\t\t<img src=\"https://example.org/test1.jpg?blur=0&width=300\" alt=\"With blur zero\">\n\t\t<img src=\"https://example.org/test2.jpg?blur=50&width=300&format=webp\" alt=\"With blur fifty\">\n\t\t<img src=\"https://example.org/test3.jpg?width=800&quality=high\" alt=\"No blur param\">\n\t\t<img src=\"https://example.org/test4.jpg\" alt=\"No params at all\">\n\t\t",
+            "<p>Testing query parameter stripping:</p>\n\n\t\t<!-- Images with various query parameters -->\n\t\t<img src=\"https://example.org/test1.jpg?blur=0&amp;width=300\" alt=\"With blur zero\"/>\n\t\t<img src=\"https://example.org/test2.jpg\" alt=\"With blur fifty\"/>\n\t\t<img src=\"https://example.org/test3.jpg?width=800&amp;quality=high\" alt=\"No blur param\"/>\n\t\t<img src=\"https://example.org/test4.jpg\" alt=\"No params at all\"/>\n\t\t"),
+        ("remove_tables", "https://example.org/article", r#"<table><caption>Caption</caption><colgroup><col span="2"></colgroup><thead><tr><th><p>Head</p></th></tr></thead><tbody><tr><td><p>Body</p></td></tr></tbody><tfoot><tr><td><p>Foot</p></td></tr></tfoot></table>"#,
+            "Caption<p>Head</p><p>Body</p><p>Foot</p>"),
+        ("base64_decode", "https://example.org/article", "<p>VGhpcyBpcyBzb21lIGJhc2U2NCBlbmNvZGVkIGNvbnRlbnQ=</p><script>PC9zY3JpcHQ+PC9zdHlsZT48Yj5pbmplY3RlZDwvYj4=</script><style>PC9zY3JpcHQ+PC9zdHlsZT48Yj5pbmplY3RlZDwvYj4=</style>",
+            "<p>This is some base64 encoded content</p><script>PC9zY3JpcHQ+PC9zdHlsZT48Yj5pbmplY3RlZDwvYj4=</script><style>PC9zY3JpcHQ+PC9zdHlsZT48Yj5pbmplY3RlZDwvYj4=</style>"),
+        ("fix_medium_images", "https://example.org/article", r#"<figure class="paragraph-image"><noscript><img src="https://example.org/image.jpg"></noscript></figure><noscript>&lt;/noscript&gt;&lt;b&gt;injected&lt;/b&gt;</noscript>"#,
+            r#"<img src="https://example.org/image.jpg"/><noscript>&lt;/noscript&gt;&lt;b&gt;injected&lt;/b&gt;</noscript>"#),
+        ("use_noscript_figure_images", "https://example.org/article", r#"<figure><img src="https://example.org/placeholder.jpg"><noscript><img src="https://example.org/image.jpg"></noscript></figure><noscript>&lt;/noscript&gt;&lt;b&gt;injected&lt;/b&gt;</noscript>"#,
+            r#"<figure><img src="https://example.org/image.jpg"/></figure><noscript>&lt;/noscript&gt;&lt;b&gt;injected&lt;/b&gt;</noscript>"#),
+        ("add_image_title", "https://example.org/article", r#"<img src="https://example.org/image.png" title="line1&#13;&#10;line2&#13;line3" alt="line1&#13;line2">"#,
+            "<figure><img src=\"https://example.org/image.png\" alt=\"line1\nline2\"/><figcaption><p>line1\nline2\nline3</p></figcaption></figure>"),
+        ("base64_decode", "https://example.org/article", "<pre>bGluZTENCmxpbmUyDWxpbmUz</pre>",
+            "<pre>line1\nline2\nline3</pre>"),
+        ("add_invidious_video", "https://empty.invidious.io/watch?v=dQw4w9WgXcQ", "",
+            r#"<iframe width="650" height="350" frameborder="0" src="https://empty.invidious.io/embed/dQw4w9WgXcQ" allowfullscreen></iframe><br>"#),
+        ("add_invidious_video", "https://yewtu.be/watch?v=jNQXAC9IVRw", "Another video description",
+            r#"<iframe width="650" height="350" frameborder="0" src="https://yewtu.be/embed/jNQXAC9IVRw" allowfullscreen></iframe><br>Another video description"#),
+        ("add_invidious_video", "https://example.org/watch?v=dQw4w9WgXcQ", "Any domain with watch pattern",
+            r#"<iframe width="650" height="350" frameborder="0" src="https://example.org/embed/dQw4w9WgXcQ" allowfullscreen></iframe><br>Any domain with watch pattern"#),
+        ("add_invidious_video", "http://invidious.snopyta.org/watch?v=dQw4w9WgXcQ", "HTTP instance test",
+            r#"<iframe width="650" height="350" frameborder="0" src="https://invidious.snopyta.org/embed/dQw4w9WgXcQ" allowfullscreen></iframe><br>HTTP instance test"#),
+        ("add_invidious_video", "https://invidious.io/", "Invidious homepage",
+            ""),
+        ("add_invidious_video", "https://invidious.io/some-other-page", "Other page",
+            ""),
+        ("add_invidious_video", "https://invidious.io/search?q=test", "Search page",
+            ""),
+        ("add_invidious_video", "https://invidious.io/watch?v=dQw4w9WgXcQ", "Some video content",
+            r#"<iframe width="650" height="350" frameborder="0" src="https://invidious.io/embed/dQw4w9WgXcQ" allowfullscreen></iframe><br>Some video content"#),
+        ("add_invidious_video", "https://invidious.io/watch?v=dQw4w9WgXcQ&t=30s&autoplay=1", "Video with multiple parameters",
+            r#"<iframe width="650" height="350" frameborder="0" src="https://invidious.io/embed/dQw4w9WgXcQ?autoplay=1&t=30s" allowfullscreen></iframe><br>Video with multiple parameters"#),
+        ("add_invidious_video", "https://invidious.io/watch?v=dQw4w9WgXcQ&t=30s", "Video with timestamp",
+            r#"<iframe width="650" height="350" frameborder="0" src="https://invidious.io/embed/dQw4w9WgXcQ?t=30s" allowfullscreen></iframe><br>Video with timestamp"#),
+        ("add_invidious_video", "https://youtube.com/watch?v=dQw4w9WgXcQ", "YouTube URL (also matches regex)",
+            r#"<iframe width="650" height="350" frameborder="0" src="https://youtube.com/embed/dQw4w9WgXcQ" allowfullscreen></iframe><br>YouTube URL (also matches regex)"#),
+        ("add_youtube_video_from_id", "https://example.org/a", "",
+            ""),
+        ("add_youtube_video_from_id", "https://example.org/a", r#"Content with youtube_id: "dQw4w9WgXcQ" and youtube_id: "jNQXAC9IVRw""#,
+            r#"<iframe width="650" height="350" frameborder="0" src="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ" allowfullscreen></iframe><br><iframe width="650" height="350" frameborder="0" src="https://www.youtube-nocookie.com/embed/jNQXAC9IVRw" allowfullscreen></iframe><br>Content with youtube_id: "dQw4w9WgXcQ" and youtube_id: "jNQXAC9IVRw""#),
+        ("add_youtube_video_from_id", "https://example.org/a", r#"Some content with youtube ID <script type="text/javascript" data-reactid="6">window.__APOLLO_STATE__ = {youtube_id: "9uASADiYe_8"}</script>"#,
+            r#"<iframe width="650" height="350" frameborder="0" src="https://www.youtube-nocookie.com/embed/9uASADiYe_8" allowfullscreen></iframe><br>Some content with youtube ID <script type="text/javascript" data-reactid="6">window.__APOLLO_STATE__ = {youtube_id: "9uASADiYe_8"}</script>"#),
+        ("add_youtube_video_from_id", "https://example.org/a", r#"Some content with youtube_id : "dQw4w9WgXcQ""#,
+            r#"<iframe width="650" height="350" frameborder="0" src="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ" allowfullscreen></iframe><br>Some content with youtube_id : "dQw4w9WgXcQ""#),
+        ("add_youtube_video_from_id", "https://example.org/a", r#"Some content with youtube_id = "dQw4w9WgXcQ""#,
+            r#"<iframe width="650" height="350" frameborder="0" src="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ" allowfullscreen></iframe><br>Some content with youtube_id = "dQw4w9WgXcQ""#),
+        ("add_youtube_video_from_id", "https://example.org/a", r#"Some content with youtube_id: "invalid""#,
+            ""),
+        ("add_youtube_video_from_id", "https://example.org/a", "Some content with youtube_id: dQw4w9WgXcQ and more",
+            ""),
+        ("add_youtube_video_from_id", "https://example.org/a", "Some regular content without any video ID",
+            ""),
+        ("convert_text_links", "https://example.org/a", "This is a link to example.org",
+            ""),
+        ("convert_text_links", "https://example.org/a", "This is a link to ftp://example.org",
+            ""),
+        ("convert_text_links", "https://example.org/a", "This is a link to http://example.org",
+            r#"This is a link to <a href="http://example.org">http://example.org</a>"#),
+        ("convert_text_links", "https://example.org/a", "This is a link to http://example.org, end of sentence.",
+            r#"This is a link to <a href="http://example.org">http://example.org</a>, end of sentence."#),
+        ("convert_text_links", "https://example.org/a", "This is a link to https://example.org",
+            r#"This is a link to <a href="https://example.org">https://example.org</a>"#),
+        ("convert_text_links", "https://example.org/a", "This is a link to https://example.org/index#hash-tag, http://example.org/.",
+            r#"This is a link to <a href="https://example.org/index#hash-tag">https://example.org/index#hash-tag</a>, <a href="http://example.org/">http://example.org/</a>."#),
+        ("convert_text_links", "https://example.org/a", "This is a link to https://www.example.org/path/to?q=s",
+            r#"This is a link to <a href="https://www.example.org/path/to?q=s">https://www.example.org/path/to?q=s</a>"#),
+        ("convert_text_links", "https://example.org/a", "This is a link to www.example.org",
+            ""),
+    ]
+    provide { std.sys.Host } { for (rules, url, content, expected) in cases { assert rewritten(rules, url, content) == if expected == "" { content.clone() } else { expected.clone() } } }
+}
+
+test "the rules change titles, show files, and use the players of the settings as in Miniflux" {
+    provide { std.sys.Host } {
+        let entries: Vec<miniflux_blood.feed.Entry> = [entry_of("https://www.youtube.com/watch?v=1234", "A title", "Video Description", [])]
+        rewrite_entries(mut entries, ContentSettings { rules: "", youtube_embed_address: "https://invidious.custom/embed/" })
+        assert entries[0].title == "A title"
+        assert entries[0].content == r#"<iframe width="650" height="350" frameborder="0" src="https://invidious.custom/embed/1234" allowfullscreen></iframe><br>Video Description"#
+        entries = [entry_of("https://example.org/a", "", r#"Some content with youtube_id: "dQw4w9WgXcQ""#, [])]
+        rewrite_entries(mut entries, ContentSettings { rules: "add_youtube_video_from_id", youtube_embed_address: "https://invidious.custom/embed/" })
+        assert entries[0].title == ""
+        assert entries[0].content == r#"<iframe width="650" height="350" frameborder="0" src="https://invidious.custom/embed/dQw4w9WgXcQ" allowfullscreen></iframe><br>Some content with youtube_id: "dQw4w9WgXcQ""#
+        entries = [entry_of("https://example.org/article", "A title", "The replace_title rewrite rule should not modify the content.", [])]
+        rewrite_entries(mut entries, ContentSettings { rules: r#"replace_title("(?i)^a\\s*ti"|"Ouch, a this")"# })
+        assert entries[0].title == "Ouch, a thistle"
+        assert entries[0].content == "The replace_title rewrite rule should not modify the content."
+        entries = [entry_of("https://example.org/article", "A title", "Article Content", ["https://example.org/episode.mp3?token=a&b=c", "https://example.org/video.mp4", ""])]
+        rewrite_entries(mut entries, ContentSettings { rules: "add_enclosure_links" })
+        assert entries[0].title == "A title"
+        assert entries[0].content == r#"Article Content<hr/><ul><li><a href="https://example.org/episode.mp3?token=a&amp;b=c">https://example.org/episode.mp3?token=a&amp;b=c</a></li><li><a href="https://example.org/video.mp4">https://example.org/video.mp4</a></li></ul>"#
+        entries = [entry_of("https://example.org/article", "A title", "Article Content", [""])]
+        rewrite_entries(mut entries, ContentSettings { rules: "add_enclosure_links" })
+        assert entries[0].title == "A title"
+        assert entries[0].content == "Article Content"
+        entries = [entry_of("https://example.org/article", "THIS IS AMAZING", "Some description", [])]
+        rewrite_entries(mut entries, ContentSettings { rules: "remove_clickbait" })
+        assert entries[0].title == "This Is Amazing"
+        assert entries[0].content == "Some description"
+    }
+}
+test "one rule after the other changes all entries, and a site without rules has none" {
+    provide { std.sys.Host } {
+        let entries: Vec<miniflux_blood.feed.Entry> = [
+            entry_of("https://www.xkcd.com/1", "a b", "<img src=a title=b>", []), entry_of("https://a.example/x.pdf", "a b", "<img src=a title=b>", []),
+            entry_of("https://xkcd.com/2", "a b", "<img src=c title=d>", []), entry_of("https://framatube.org/", "a b", "x\ny", []),
+        ]
+        let others = entries.clone()
+        rewrite_entries(mut entries, ContentSettings {})
+        assert [entry.content.clone() for entry in entries] == [
+            r#"<figure><img src="a" alt=""/><figcaption><p>b</p></figcaption></figure>"#, r#"<a href="https://a.example/x.pdf">PDF</a><br><img src=a title=b>"#,
+            r#"<figure><img src="c" alt=""/><figcaption><p>d</p></figcaption></figure>"#, "x<br>y",
+        ]
+        // The rules of the feed come in the place of those for the sites.
+        rewrite_entries(mut others, ContentSettings { rules: "remove_clickbait, nl2br" })
+        assert [entry.title.clone() for entry in others] == ["A B", "A B", "A B", "A B"]
+        assert others[0].content == "<img src=a title=b>" && others[3].content == "x<br>y"
+    }
+}
+
+test "what is wrong with a rule does not stop the others" {
+    provide { std.sys.Host } {
+        for (rules, expected) in [
+            ("'ab' nl2br", "a<br>b"), ("none, nl2br", "a<br>b"), ("replace(\"a\"), nl2br", "a<br>b"), ("remove, nl2br", "a<br>b"), ("replace(\"(\"|\"b\"), nl2br", "a<br>b"),
+            ("replace(\"a\"|\"\\q\"), nl2br", "a<br>b"), ("remove(\"[\"), nl2br", "a<br>b"), ("replace(\"\\xff\"|\"b\"), nl2br", "a<br>b"), ("nl2br \"", "a<br>b"),
+        ] { assert rewritten(rules, "https://a.example/", "a\nb") == expected }
+        // Content that is too deep for the reader stays as it is.
+        let deep = "<div>".repeat(600)
+        assert rewritten("remove(\"p\")", "https://a.example/", deep) == deep
+    }
+}
+
+test "Base64 needs the right signs at its end" {
+    provide { std.sys.Host } {
+        for (text, expected) in [("YWI=", "ab"), ("YW\r\nI=", "ab"), ("YW==", "a"), ("YX==", "a"), ("YWI", "YWI"), ("YWI==", "YWI=="), ("YW=I", "YW=I"), ("Y===", "Y==="), ("YW==YW==", "YW==YW=="), ("YW I=", "YW I="), ("/w==", "\u{fffd}")] {
+            assert rewritten("base64_decode", "https://a.example/", text) == expected
+        }
+        // Each element that was found decodes what is in it.
+        assert rewritten("base64_decode(\"div, p\")", "https://a.example/", "<div><p>WVE9PQ==</p></div>") == "<div><p>a</p></div>"
+    }
+}
+
+test "rules that would take too much stop, and keep what was done before" {
+    provide { std.sys.Host } {
+        let doubled = rewritten("nl2br, ${"replace(\"(?s)^(.*)$$\"|\"$$1$$1\"), ".repeat(40)}", "https://a.example/", "a\n".repeat(1000))
+        assert doubled.len() > MAX_GROWTH / 2 && doubled.len() <= MAX_GROWTH + 2000
+        assert doubled.starts_with("a<br>a<br>")
+        for rules in ["remove(\"i\"),".repeat(20_000), "replace(\"b\"|\"c\"),".repeat(20_000)] {
+            assert rewritten("nl2br, $rules replace(\"a\"|\"z\")", "https://a.example/", "a\nb") is "a<br/>b" | "a<cr>c"
+        }
+    }
+}
+
+test "the best of several addresses of an image counts" {
+    provide { std.sys.Host } {
+        assert rewritten("add_dynamic_image", "https://a.example/", "<img data-original=a data-380src=b data-src=c src=d>") == r#"<img data-original="a" data-380src="b" data-src="c" src="c"/>"#
+        assert rewritten("add_dynamic_image", "https://a.example/", "x<noscript><p><img src=a>b</p></noscript>") == r#"x<noscript><img src="a"/>b</noscript>"#
+    }
+}
+
+test "a large letter starts each word of a title" {
+    for (title, expected) in [("THIS IS IT", "This Is It"), ("a-b c\tÉ\u{a0}é", "A-b C\tÉ\u{a0}É"), ("ǆa ǅ Ǆ", "ǅa ǅ ǅ"), ("ა", "ა"), ("ßa", "ßa"), ("", "")] { assert title_of(title) == expected }
+}
+
+test "the player of YouTube gets the number of the video from both kinds of addresses" {
+    for (address, id) in [
+        ("https://youtube.com/watch?v=a", "a"), ("https://m.youtube.com:443/watch?x=1&v=a%22b", "a\"b"), ("https://www.youtube.com/shorts/12345678901", "12345678901"),
+    ] { assert youtube_id(address) == .Some(id.clone()) }
+    for address in ["https://youtube.com/watch?v=", "https://notyoutube.com/watch?v=a", "https://youtube.com/shorts/1234", "https://youtube.com/watch/?v=a", "%zz"] { assert youtube_id(address) is .None }
+    for address in ["https://a.example/watch?v=", "https://a.example/?v=x"] { assert invidious_address(address) is .None }
+    assert invidious_address("https://a.example:8080/watch?b=c+d&v=x&a=1") == .Some("https://a.example/embed/x?a=1&b=c+d")
+}
+
+test "an element whose copies share a long attribute does not make the content much longer" {
+    provide { std.sys.Host } {
+        let long = "x".repeat(100_000)
+        let copies = "</p><p>x".repeat(2000)
+        for (rule, content) in [
+            ("add_mailto_subject", "<p><a href=\"mailto:?subject=$long\">$copies"),
+            ("add_hn_links_using_hack", "<p><a href=\"https://news.ycombinator.com/$long\">$copies"),
+            ("fix_ghost_cards", "${"<figure class=kg-card>".repeat(400)}<a class=kg-bookmark-container href=x><div class=kg-bookmark-title>$long$long</div></a>"),
+        ] {
+            let shop = Workshop { settings: ContentSettings {}, growth: 10_000_000 }
+            let result = try changed_tree(mut shop, rule, content)
+            assert result is .Err(_)
+            // The limit holds while the tree grows, and not only when it is written.
+            assert shop.left_for_nodes < 1_000_000
+        }
+    }
+}
+
+test "one search that could take too long does not start" {
+    provide { std.sys.Host } {
+        let text = "x".repeat(1_000_000)
+        for rules in ["replace(\"(x?){900}[zw]\"|\"b\")", "remove(\"p:matches((x?){900}[zw])\"),".repeat(20)] {
+            // The rule after it does nothing then.
+            assert rewritten("$rules replace(\"y\"|\"z\")", "https://a.example/", "<p>y$text").starts_with("<p>y")
+        }
+    }
+}
+
+test "the rules go on after an entry whose tree has too many nodes" {
+    provide { std.sys.Host } {
+        let large = "<br>".repeat(1_000_001)
+        let shop = Workshop { settings: ContentSettings {} }
+        assert (try changed_tree(mut shop, "remove_tables", large)) is .Ok(.None)
+        assert shop.unread is .Some(_)
+        assert (try changed_tree(mut shop, "remove_tables", "<table><tr><td>a")) is .Ok(.Some(_))
+    }
+}
+
+test "line breaks only count for the bytes that they add" {
+    provide { std.sys.Host } {
+        let lines = MAX_GROWTH / 3
+        assert rewritten("nl2br", "https://a.example/", "\n".repeat(lines)).len() == lines * 4
+        assert rewritten("nl2br", "https://a.example/", "\n".repeat(lines + 1)).len() == lines + 1
+    }
+}

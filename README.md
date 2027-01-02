@@ -68,6 +68,8 @@ speed is not measured.
 | `FETCHER_ALLOW_PRIVATE_NETWORKS` | `1` allows feeds on servers in private networks. Every user can add one then. | `0` |
 | `DISABLE_API` | `1` turns the API off. | `0` |
 | `DISABLE_LOCAL_AUTH` | `1` only lets keys in, and no passwords. Like Miniflux, it needs `WEBAUTHN=1` or a service in `OAUTH2_PROVIDER` next to it, although there are no web pages to log in with yet. | `0` |
+| `YOUTUBE_EMBED_URL_OVERRIDE` | What comes before the number of a YouTube video in the address of its player. | `https://www.youtube-nocookie.com/embed/` |
+| `INVIDIOUS_INSTANCE` | The host of the [Invidious](https://invidious.io) server that plays YouTube videos for feeds with a rule for it. | `yewtu.be` |
 | `MAINTENANCE_MODE`, `MAINTENANCE_MESSAGE` | `1` answers everything except the four checks above with the message. | `0` |
 | `LOG_LEVEL`, `LOG_FILE` | `debug`, `info`, `warning` or `error`, and `stderr` or `stdout`. | `info`, `stderr` |
 
@@ -79,5 +81,6 @@ speed is not measured.
 Authors, say so at the top. Files that follow the standard library of Go or its `golang.org/x` modules carry its
 notice, and its [BSD license](LICENSES/BSD-3-Clause.txt) is here as well. The same goes for files that follow
 [lib/pq](https://github.com/lib/pq), the PostgreSQL client of Miniflux, and its [MIT license](LICENSES/MIT.txt),
-and for files that follow [cascadia](https://github.com/andybalholm/cascadia), which reads the CSS selectors of
-Miniflux, and its [BSD license](LICENSES/BSD-2-Clause.txt).
+and for files that follow [cascadia](https://github.com/andybalholm/cascadia), which handles the CSS selectors of
+Miniflux, and its [BSD license](LICENSES/BSD-2-Clause.txt), and [goquery](https://github.com/PuerkitoBio/goquery),
+with which Miniflux changes HTML, and its [BSD license](LICENSES/BSD-3-Clause-goquery.txt).

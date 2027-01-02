@@ -32,6 +32,34 @@ pub struct Config {
     pub max_body: u64 = 15_728_640,
     pub runs_migrations: bool = false,
     pub timeout_seconds: u64 = 300,
+    pub videos: VideoSettings = VideoSettings {},
+}
+
+/// The settings for videos in the content of entries.
+pub struct VideoSettings {
+    /// What comes before the number of a YouTube video in the address of its player.
+    pub youtube_embed_address: str = "https://www.youtube-nocookie.com/embed/",
+    /// The host of a server of Invidious, which shows videos of YouTube.
+    pub invidious_host: str = "yewtu.be",
+}
+
+pub fn VideoSettings.from_environment() -> VideoSettings needs { std.sys.Env } fails { Failure } {
+    let defaults = VideoSettings {}
+    let settings = VideoSettings {
+        youtube_embed_address: text(variable("YOUTUBE_EMBED_URL_OVERRIDE")?, defaults.youtube_embed_address),
+        invidious_host: text(variable("INVIDIOUS_INSTANCE")?, defaults.invidious_host),
+    }
+    check_player(settings)?
+    settings
+}
+
+priv fn check_player(settings: VideoSettings) fails { Failure } {
+    let _ = miniflux_blood.url.Url.parse(settings.youtube_embed_address) catch { miniflux_blood.url.Malformed { reason } => fail Failure { message: "invalid YOUTUBE_EMBED_URL_OVERRIDE: $reason" } }
+}
+
+priv fn variable(name: str) -> str needs { std.sys.Env } fails { Failure } {
+    let value: Option<str> = std.sys.Env.var_strict(name) catch { std.Malformed { .. } => fail Failure { message: "the environment variable $name is no UTF-8 text" } }
+    miniflux_blood.text.trim(value ?? "").clone()
 }
 
 /// The settings that matter only for the checks at the end.
@@ -59,7 +87,7 @@ pub fn Config.from_environment() -> Config needs { std.sys.Env, std.sys.Fs } fai
 
 /// Whether the program would use this setting with other characters in it if it were no UTF-8.
 priv fn is_text(name: str) -> bool {
-    name is "ADMIN_PASSWORD" | "ADMIN_PASSWORD_FILE" | "ADMIN_USERNAME" | "ADMIN_USERNAME_FILE" | "BASE_URL" | "HTTP_CLIENT_USER_AGENT" | "MAINTENANCE_MESSAGE"
+    name is "ADMIN_PASSWORD" | "ADMIN_PASSWORD_FILE" | "ADMIN_USERNAME" | "ADMIN_USERNAME_FILE" | "BASE_URL" | "HTTP_CLIENT_USER_AGENT" | "INVIDIOUS_INSTANCE" | "MAINTENANCE_MESSAGE" | "YOUTUBE_EMBED_URL_OVERRIDE"
 }
 
 /// Reads the variables in the order that the environment has them, because Miniflux reports the first mistake.
@@ -68,6 +96,7 @@ pub fn config_of(variables: Vec<(str, str)>) -> Config needs { std.sys.Fs } fail
     let rest = Rest {}
     for (name, value) in variables { read(mut config, mut rest, miniflux_blood.text.trim(name), miniflux_blood.text.trim(value))? }
     config.base_path = base_path_of(rest.base_url)?
+    check_player(config.videos)?
     if rest.port != "" { config.listen_addresses = [":${rest.port}"] }
     check(config, rest)?
     config
@@ -103,6 +132,8 @@ priv fn read(mut config: Config, mut rest: Rest, name: str, value: str) needs { 
         "HTTP_CLIENT_USER_AGENT" => config.fetching.user_agent = text(value, config.fetching.user_agent),
         "HTTP_SERVER_MAX_BODY_SIZE" => config.max_body = std.u64.saturating_mul(at_least_one(name, value)?, 1024 * 1024),
         "HTTP_SERVER_TIMEOUT" => config.timeout_seconds = at_least_one(name, value)?,
+        "INVIDIOUS_INSTANCE" => config.videos.invidious_host = text(value, config.videos.invidious_host),
+        "YOUTUBE_EMBED_URL_OVERRIDE" => config.videos.youtube_embed_address = text(value, config.videos.youtube_embed_address),
         "LISTEN_ADDR" => config.listen_addresses = if value == "" { config.listen_addresses.clone() } else { list(value) },
         "LOG_LEVEL" => config.log_level = level(choice(name, value, ["debug", "info", "warning", "error"])?),
         "MAINTENANCE_MESSAGE" => config.maintenance_message = text(value, config.maintenance_message),

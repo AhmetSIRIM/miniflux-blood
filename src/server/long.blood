@@ -1,7 +1,7 @@
 /// Lines for requests that take long, so that they do not take the workers of the others.
 namespace miniflux_blood.server
 
-/// How much a line takes. Miniflux has no such limits.
+/// How much a line takes. The numbers are our own.
 @derive(Copy)
 pub struct LineLimits {
     /// How many requests are worked on at once.
@@ -149,9 +149,8 @@ pub struct WorkerCounts { pub pages: u64, pub passwords: u64, pub probes: u64, p
 /// Shares at most `limit` threads, of which two send those away that wait for too long. With less than one for each kind of
 /// request, there are more threads than `limit`.
 ///
-/// Miniflux has no limit for the requests that it works on, but each of them waits for a connection to the database or for a
-/// processor, which checks a password. With both, as many passwords are checked at once as Miniflux does, and they do not
-/// take the place of a request that has a key.
+/// A request waits for a connection to the database or for a processor, which checks a password. With a worker for each of
+/// both, as many passwords are checked at once as in Miniflux, and they do not take the place of a request that has a key.
 pub fn worker_counts(limit: u64, connections: u64, processors: u64) -> WorkerCounts {
     let fetches = std.num.clamp(limit / 6, 1, MAX_FETCHES)
     // Half of the processors stay free for short requests.

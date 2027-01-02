@@ -161,6 +161,8 @@ var refusals = []refusedStart{
 	{variables: []string{"BASE_URL=http://example.org/a b"}, differs: "Miniflux crashes"},
 	{variables: []string{"BASE_URL=http://example.org/%zz"}, differs: "a mistake in an address has other words"},
 	{variables: []string{"BASE_URL=http://[::1"}, differs: "a mistake in an address has other words"},
+	{variables: []string{"YOUTUBE_EMBED_URL_OVERRIDE=https://videos.example/%zz", "DISABLE_LOCAL_AUTH=1"}, differs: "a mistake in an address has other words"},
+	{variables: []string{"YOUTUBE_EMBED_URL_OVERRIDE=https://videos.example/%zz", "BASE_URL=example.org/x"}},
 	{variables: []string{"PORT=-5"}},
 	{variables: []string{"PORT=+70000"}},
 	{variables: []string{"LISTEN_ADDR=127.0.0.1:-5"}},

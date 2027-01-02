@@ -9,7 +9,12 @@ namespace miniflux_blood.html
 pub enum TokenKind { Text, StartTag, EndTag, Comment, Doctype, End }
 
 @derive(Eq, Show)
-pub struct Attribute { pub name: str, pub value: str }
+pub struct Attribute {
+    pub name: str,
+    pub value: str,
+    /// What stood before the colon in the name, for the few names in MathML and SVG that are split there, such as `xlink:href`.
+    pub space: str = "",
+}
 
 /// The elements whose content is text, whatever it looks like.
 priv const RAW_ELEMENTS: [str; 10] = [
@@ -45,6 +50,13 @@ pub fn Tokens.new(text: [u8]) -> Tokens {
     }
 }
 
+/// Reads the content of an element. For some of them that is a text without tags, whatever follows.
+pub fn Tokens.inside(text: [u8], element: str) -> Tokens {
+    let tokens = Tokens.new(text)
+    for name in RAW_ELEMENTS { if name == element { tokens.raw = if name is "title" | "textarea" { name.clone() } else { "plaintext" } } }
+    tokens
+}
+
 /// Goes to the next token and returns its kind. A tag that the end of the input cuts off is lost.
 pub fn Tokens.next(mut t: Tokens) -> TokenKind {
     t.has_entities = true
@@ -76,7 +88,7 @@ pub fn Tokens.next(mut t: Tokens) -> TokenKind {
     if t.at > from { t.text_from(from) } else { .End }
 }
 
-/// The text of the current token.
+/// The text of the current token, which can also be a comment or a doctype.
 pub fn Tokens.text(t: Tokens) -> str { t.decoded(t.span) }
 
 /// The text of the current token, with the bytes that are no UTF-8 as they are.
@@ -142,10 +154,11 @@ priv fn Tokens.byte(t: Tokens, at: u64) -> u8 { if at < t.data.len() { t.data[at
 
 priv fn Tokens.text_from(mut t: Tokens, from: u64) -> TokenKind { t.span = Span { from, to: t.at }; .Text }
 
-/// Skips to the next ">", or to the end. Its content has no use, so a comment keeps none.
+/// Reads to the next ">", or to the end.
 priv fn Tokens.comment_to_angle(mut t: Tokens, from: u64) -> TokenKind {
-    t.span = Span { from, to: from }
-    t.at = std.num.min(std.bytes.find_byte(t.data.view_of(), from, t.data.len(), '>') + 1, t.data.len())
+    t.span = Span { from, to: std.bytes.find_byte(t.data.view_of(), from, t.data.len(), '>') }
+    t.at = std.num.min(t.span.to + 1, t.data.len())
+    t.replaces_nul = true
     .Comment
 }
 
@@ -153,11 +166,19 @@ priv fn Tokens.markup_declaration(mut t: Tokens) -> TokenKind {
     let from = t.at + 2
     if t.byte(from) == '-' && t.byte(from + 1) == '-' {
         t.at = from + 2
-        t.skip_comment()
-        t.span = Span { from, to: from }
+        let end = t.comment_end()
+        t.span = Span { from: from + 2, to: std.num.max(end, from + 2) }
+        t.replaces_nul = true
         return .Comment
     }
-    if t.has_at(from, "doctype") { let _ = t.comment_to_angle(from); return .Doctype }
+    if t.has_at(from, "doctype") {
+        t.at = from + 7
+        t.skip_space()
+        let start = t.at
+        let _ = t.comment_to_angle(start)
+        t.replaces_nul = false
+        return .Doctype
+    }
     if !t.allows_cdata || !t.data.view_of()[from..].starts_with(b"[CDATA[") { return t.comment_to_angle(from) }
     let start = from + 7
     let size = t.data.len()
@@ -168,17 +189,18 @@ priv fn Tokens.markup_declaration(mut t: Tokens) -> TokenKind {
     .Text
 }
 
-priv fn Tokens.skip_comment(mut t: Tokens) {
+/// Goes behind a comment, and returns where its text ends. That can be before its start, as in "<!-->".
+priv fn Tokens.comment_end(mut t: Tokens) -> u64 {
     let dashes: u64 = 0
     let is_empty = true
     while t.at < t.data.len() {
         let byte = t.byte(t.at)
         t.at += 1
         if byte == '-' { dashes += 1; continue }
-        if byte == '>' && (dashes >= 2 || is_empty) { return }
+        if byte == '>' && (dashes >= 2 || is_empty) { return t.at - 3 }
         if byte == '!' && dashes >= 2 {
             let next = t.byte(t.at)
-            if next == '>' { t.at += 1; return }
+            if next == '>' { t.at += 1; return t.at - 4 }
             if next == '-' { t.at += 1; dashes = 1; is_empty = false; continue }
             // As in Go, the character behind "--!" is lost, even if it is a part of the end.
             if t.at < t.data.len() { t.at += 1 }
@@ -186,6 +208,10 @@ priv fn Tokens.skip_comment(mut t: Tokens) {
         dashes = 0
         is_empty = false
     }
+    // The start of an end that is cut off does not belong to the text.
+    let rest = t.data.view_of()
+    let size = rest.len()
+    if rest.ends_with(b"--!") { size - 3 } else if rest.ends_with(b"--") { size - 2 } else if rest.ends_with(b"-") { size - 1 } else { size }
 }
 
 priv fn is_space(byte: u8) -> bool { byte == ' ' || byte == '\n' || byte == '\r' || byte == '\t' || byte == 12 }

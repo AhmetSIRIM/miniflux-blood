@@ -93,6 +93,15 @@ test "a replacement that makes the text too long gives none" {
     assert r.replace_all("bbb", 2) is .None
 }
 
+test "a replacement can leave out what the pattern does not find, and can stop in between" {
+    let .Ok(r) = try Replacement.parse("a(.)", "<$1>") else { assert false; return }
+    let result = Replaced.new(6, true)
+    assert r.go_on("xabyacz", mut result, 1) is .Some(_) && !result.is_done && result.text == "<b>"
+    assert r.go_on("xabyacz", mut result, 9) is .Some(_) && result.is_done && result.text == "<b><c>"
+    let short = Replaced.new(5, true)
+    assert r.go_on("xabyacz", mut short, 9) is .None
+}
+
 test "a pattern that the package for patterns cannot take is not valid" {
     assert is_valid("${"(a|".repeat(30)}b${")".repeat(30)}")
     assert !is_valid("${"(a|".repeat(100)}b${")".repeat(100)}")

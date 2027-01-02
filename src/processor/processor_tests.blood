@@ -67,3 +67,29 @@ test "the reading time is only estimated if the user wants it and the feed has n
         assert feed.entries[0].reading_time == 7
     }
 }
+
+test "what the rules for content add is cleaned" {
+    provide { std.sys.Host } {
+        for (rules, url, expected) in [
+            ("replace(\"two\"|\"<script>x</script><img src=c onerror=x>\")", "https://site.example/a/b", "<img src=\"https://site.example/a/c\" loading=\"lazy\"> words"),
+            ("base64_decode(\"none\"), add_youtube_video", "https://www.youtube.com/watch?v=\" onload=\"x", ""),
+            ("nl2br", "javascript:x.pdf", "PDF<br>two words"),
+        ] {
+            let feed = feed_with(url, "two words")
+            process(mut feed, Settings { content: miniflux_blood.rewrite.ContentSettings { rules: rules.clone() } })
+            if expected == "" { assert !feed.entries[0].content.contains("onload") && feed.entries[0].content.contains("<iframe") } else { assert feed.entries[0].content == expected }
+        }
+        // The rule for the address comes first, so the rules for content see the new one.
+        let feed = feed_with("https://site.example/b.html", "words")
+        process(mut feed, Settings { address_rule: "rewrite(\"html$\"|\"pdf\")" })
+        assert feed.entries[0].content == r#"<a href="https://site.example/b.pdf" rel="noopener noreferrer" referrerpolicy="no-referrer" target="_blank">PDF</a><br>words"#
+    }
+}
+
+test "a player at the address of the settings stays" {
+    provide { std.sys.Host } {
+        let feed = feed_with("https://www.youtube.com/watch?v=a", "")
+        process(mut feed, Settings { content: miniflux_blood.rewrite.ContentSettings { youtube_embed_address: "https://videos.example/" } })
+        assert feed.entries[0].content.contains("<iframe") && feed.entries[0].content.contains("src=\"https://videos.example/a\"")
+    }
+}

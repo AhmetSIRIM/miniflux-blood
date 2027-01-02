@@ -1,4 +1,5 @@
-/// A program for the command `compare` and not for users: it applies rules to patterns and entries that are made up. Each
+/// A program for the command `compare` and not for users: it applies rules to patterns and entries that are made up,
+/// and selectors to documents. Each
 /// line of the standard input is a case in JSON, and each line of the output is its result.
 namespace miniflux_blood.comparison
 
@@ -20,6 +21,7 @@ priv struct EntryCase {
     blocklist_rules: str,
     keeplist_rules: str,
     url_rewrite_rules: str,
+    rewrite_rules: str,
     show_reading_time: bool,
     default_reading_speed: i64,
     cjk_reading_speed: i64,
@@ -38,6 +40,7 @@ priv struct CaseEntry {
     content: str,
     author: str,
     tags: Vec<str>,
+    enclosures: Vec<str>,
     seconds: i64,
     nanos: u32,
     reading_time: i64,
@@ -46,25 +49,51 @@ priv struct CaseEntry {
 @derive(std.Json)
 priv struct EntryResult { is_valid_url_rewrite: bool, entries: Vec<CaseEntry> }
 
+/// Selectors for a document. If there is an `inside`, the first element that it finds gets what `fragment` has in it.
+@derive(std.Json)
+priv struct TreeCase { html: str, runs_scripts: bool, inside: str, fragment: str, selectors: Vec<str> }
+
+/// The document as HTML, and for each selector the numbers of what it finds, or -1 if it cannot be read.
+@derive(std.Json)
+priv struct TreeResult { html: str, found: Vec<Vec<i64>> }
+
 priv const MAX_INPUT: u64 = 1_000_000_000
 
 priv struct Failure { message: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        try { answer()?; 0 } catch { Failure { message } => { std.sys.Stdio.eprintln(message); 1 } }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run()?; 0 } catch { Failure { message } => { std.sys.Stdio.eprintln(message); 1 } }
     }
+}
+
+/// Answers as long as the program in `COMPARISON_PARENT` runs, so that this one does not calculate for nobody.
+priv fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Failure } {
+    let .Some(parent) = std.sys.Env.var("COMPARISON_PARENT") else { return answer()? }
+    let parent = std.num.parse_u64(parent) catch { _ => fail Failure { message: "COMPARISON_PARENT is no number" } }
+    scope {
+        let watch = fork { end_with(parent) }
+        defer watch.cancel()
+        answer()?
+    }
+}
+
+priv fn end_with(parent: u64) needs { std.sys.Process, std.tasks.Tasks } {
+    while (try std.sys.Process.kill(parent, 0)) is .Ok(_) { std.tasks.sleep(std.time.millis(200)) catch { std.tasks.Cancelled { .. } => return } }
+    std.sys.Process.exit(3)
 }
 
 priv fn answer() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Failure } {
     let arguments = std.os.args()
-    if arguments.len() != 1 { fail Failure { message: "usage: comparison patterns|entries" } }
+    if arguments.len() != 1 { fail Failure { message: "usage: comparison patterns|entries|contents|trees" } }
     let bytes = std.sys.Stdio.read_all_bytes(MAX_INPUT) catch { std.sys.IoError { .. } => fail Failure { message: "cannot read the cases" } }
     let input = bytes.to_str() catch { std.Malformed { .. } => fail Failure { message: "the cases are no text" } }
+    let videos = miniflux_blood.config.VideoSettings.from_environment() catch { miniflux_blood.config.Failure { message } => fail Failure { message } }
     for line in std.text.lines(input) {
         let result = match arguments[0] {
             "patterns" => std.json.encode(apply_pattern(std.json.decode<PatternCase>(line) catch { std.json.Bad { .. } => fail Failure { message: "no case: $line" } })),
-            "entries" => std.json.encode(apply_rules(std.json.decode<EntryCase>(line) catch { std.json.Bad { .. } => fail Failure { message: "no case: $line" } })),
+            "entries" | "contents" => std.json.encode(apply_rules(std.json.decode<EntryCase>(line) catch { std.json.Bad { .. } => fail Failure { message: "no case: $line" } }, videos, arguments[0] == "contents")),
+            "trees" => std.json.encode(search(std.json.decode<TreeCase>(line) catch { std.json.Bad { .. } => fail Failure { message: "no case: $line" } })),
             other => fail Failure { message: "unknown kind of cases: $other" },
         }
         std.sys.Stdio.write_out("$result\n") catch { std.sys.IoError { .. } => fail Failure { message: "cannot write a result" } }
@@ -81,32 +110,57 @@ priv fn apply_pattern(case: PatternCase) -> PatternResult {
     PatternResult { is_valid: false, texts: [] }
 }
 
-priv fn apply_rules(case: EntryCase) -> EntryResult needs { std.sys.Clock, std.sys.Stdio } {
+priv fn apply_rules(case: EntryCase, videos: miniflux_blood.config.VideoSettings, only_contents: bool) -> EntryResult needs { std.sys.Clock, std.sys.Stdio } {
     let feed = miniflux_blood.feed.Feed {
         title: "", feed_url: case.feed_url.clone(), site_url: case.site_url.clone(), description: "", language: "", icon_url: "", ttl_minutes: 0,
         entries: [
             miniflux_blood.feed.Entry {
                 hash: "", title: e.title.clone(), url: e.url.clone(), comments_url: e.comments_url.clone(), language: "",
                 published_at: miniflux_blood.date.Moment { seconds: e.seconds, nanos: e.nanos }, content: e.content.clone(), author: e.author.clone(),
-                reading_time: e.reading_time, enclosures: [], tags: e.tags.clone(),
+                reading_time: e.reading_time, enclosures: [miniflux_blood.feed.Enclosure { url: url.clone(), mime_type: "", size: 0 } for url in e.enclosures], tags: e.tags.clone(),
             } for e in case.entries
         ],
     }
-    miniflux_blood.processor.process(mut feed, miniflux_blood.processor.Settings {
+    let content = miniflux_blood.rewrite.ContentSettings {
+        rules: case.rewrite_rules.clone(), youtube_embed_address: videos.youtube_embed_address.clone(), invidious_host: videos.invidious_host.clone(),
+    }
+    if only_contents { miniflux_blood.rewrite.rewrite_entries(mut feed.entries, content) } else { miniflux_blood.processor.process(mut feed, miniflux_blood.processor.Settings {
         rules: miniflux_blood.filter.RuleTexts {
             user_block: case.user_block_filter_entry_rules.clone(), feed_block: case.block_filter_entry_rules.clone(),
             user_keep: case.user_keep_filter_entry_rules.clone(), feed_keep: case.keep_filter_entry_rules.clone(),
             blocklist: case.blocklist_rules.clone(), keeplist: case.keeplist_rules.clone(),
         },
         address_rule: case.url_rewrite_rules.clone(),
+        content,
         opens_new_tab: case.open_external_links_in_new_tab, shows_reading_time: case.show_reading_time,
         reading_speed: case.default_reading_speed, cjk_reading_speed: case.cjk_reading_speed,
-    })
+    }) }
     let entries = [
         CaseEntry {
             title: e.title.clone(), url: e.url.clone(), comments_url: e.comments_url.clone(), content: e.content.clone(), author: e.author.clone(),
-            tags: e.tags.clone(), seconds: e.published_at.seconds, nanos: e.published_at.nanos, reading_time: e.reading_time,
+            tags: e.tags.clone(), enclosures: [file.url.clone() for file in e.enclosures], seconds: e.published_at.seconds, nanos: e.published_at.nanos, reading_time: e.reading_time,
         } for e in feed.entries
     ]
     EntryResult { is_valid_url_rewrite: miniflux_blood.rewrite.is_address_rule(case.url_rewrite_rules), entries }
+}
+
+priv fn search(case: TreeCase) -> TreeResult {
+    let room = miniflux_blood.html.Room {}
+    let unreadable = TreeResult { html: "unreadable", found: [] }
+    let .Ok(tree) = try miniflux_blood.html.Tree.parse(case.html, mut room, case.runs_scripts) else { return unreadable }
+    if case.inside != "" && places_of(tree, case.inside) is .Some(places) && places.len() > 0 {
+        let .Ok(nodes) = try tree.parse_inside(case.fragment, places[0], mut room) else { return unreadable }
+        for node in nodes { tree.insert(places[0], node, 0) }
+    }
+    let numbers: Vec<i64> = Vec.filled(tree.size(), 0)
+    let all = tree.nodes()
+    for at in 0..all.len() { numbers[all[at]] = at.to_i64() }
+    let found: Vec<Vec<i64>> = [if places_of(tree, text) is .Some(places) { [numbers[place] for place in places] } else { [-1] } for text in case.selectors]
+    TreeResult { html: tree.inner_html(miniflux_blood.html.DOCUMENT, std.u64.MAX) ?? "", found }
+}
+
+priv fn places_of(tree: miniflux_blood.html.Tree, text: str) -> Option<Vec<u64>> {
+    let work = std.u64.MAX
+    let .Ok(selector) = try miniflux_blood.selector.Selector.parse(text) else { return .None }
+    try selector.find(tree, mut work)
 }

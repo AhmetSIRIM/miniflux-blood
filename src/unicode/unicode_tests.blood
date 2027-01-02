@@ -36,3 +36,12 @@ test "characters that only differ in their case lead to each other" {
     assert with_other_cases([(0x116, 0x116)]) == [(0x116, 0x117)] && with_other_cases([(0x119, 0x119)]) == [(0x118, 0x119)]
     assert with_other_cases([('1', '1'), (0x3042, 0x3042)]) == [('1', '1'), (0x3042, 0x3042)]
 }
+
+test "two characters are the same but for their case exactly if one is among the other cases of the other" {
+    for char in 0x80u32..0x20000 {
+        for (low, high) in with_other_cases([(char, char)]) { for other in low..high + 1 { assert is_same_but_case(char, other) } }
+        let is_next = false
+        for (low, high) in with_other_cases([(char, char)]) { if low <= char + 1 && high > char { is_next = true } }
+        assert is_same_but_case(char, char + 1) == is_next
+    }
+}
