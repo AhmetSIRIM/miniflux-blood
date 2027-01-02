@@ -212,7 +212,7 @@ test "another method for a page is answered with those that it has" {
 }
 
 test "only pages that read a body refuse one that is too long" {
-    for (method, path, refuses) in [("POST", "/v1/users", true), ("PUT", "/v1/users/1", true), ("GET", "/v1/users", false), ("PUT", "/v1/users/1/mark-all-as-read", false)] {
+    for (method, path, refuses) in [("POST", "/v1/users", true), ("PUT", "/v1/users/1", true), ("POST", "/v1/api-keys", true), ("GET", "/v1/users", false), ("PUT", "/v1/users/1/mark-all-as-read", false)] {
         provide { std.Log.Null } {
             let asked = request(method, path, [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
             asked.body_length = 1_048_577
@@ -226,6 +226,6 @@ test "only pages that read a body refuse one that is too long" {
 test "what computes a hash is known before the work starts" {
     for (method, path, header, needs) in [
         ("GET", "/v1/me", ("X-Auth-Token", "key"), false), ("GET", "/v1/me", LOGIN, true), ("POST", "/v1/users", ("X-Auth-Token", "key"), true), ("PUT", "/v1/users/1", ("X-Auth-Token", "key"), true),
-        ("GET", "/v1/users", ("X-Auth-Token", "key"), false),
+        ("POST", "/v1/api-keys", ("X-Auth-Token", "key"), false), ("GET", "/v1/users", ("X-Auth-Token", "key"), false),
     ] { assert needs_hash(request(method, path, [header.clone()])) == needs }
 }

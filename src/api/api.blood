@@ -11,11 +11,11 @@ priv const VERSION: str = "2.3.7"
 /// What a request can ask for.
 @derive(Copy)
 priv enum Page {
-    AllUsers, NewUser, OneUser, ChangedUser, RemovedUser, AllMarkedAsRead, CurrentUser, IntegrationsStatus, Version, ApiKeys, RemovedApiKey,
+    AllUsers, NewUser, OneUser, ChangedUser, RemovedUser, AllMarkedAsRead, CurrentUser, IntegrationsStatus, Version, ApiKeys, NewApiKey, RemovedApiKey,
 }
 
 /// The pages with their methods. "{id}" stands for any text but none. A page for GET also answers HEAD.
-priv const PAGES: [(str, str, Page); 11] = [
+priv const PAGES: [(str, str, Page); 12] = [
     ("GET", "/v1/users", .AllUsers),
     ("POST", "/v1/users", .NewUser),
     ("GET", "/v1/users/{id}", .OneUser),
@@ -26,11 +26,12 @@ priv const PAGES: [(str, str, Page); 11] = [
     ("GET", "/v1/integrations/status", .IntegrationsStatus),
     ("GET", "/v1/version", .Version),
     ("GET", "/v1/api-keys", .ApiKeys),
+    ("POST", "/v1/api-keys", .NewApiKey),
     ("DELETE", "/v1/api-keys/{id}", .RemovedApiKey),
 ]
 
 /// Returns the methods and the patterns of the pages that read a body.
-pub fn body_routes() -> Vec<(str, str)> { [(method.clone(), pattern.clone()) for (method, pattern, page) in PAGES if page is .NewUser | .ChangedUser] }
+pub fn body_routes() -> Vec<(str, str)> { [(method.clone(), pattern.clone()) for (method, pattern, page) in PAGES if page is .NewUser | .ChangedUser | .NewApiKey] }
 
 /// The largest body of settings. HTTP_SERVER_MAX_BODY_SIZE has room for a file with many feeds, which is more than a wrong
 /// key may fill the memory with. No setting needs that much. This limit is our own.
@@ -76,7 +77,7 @@ priv fn fits(path: str, pattern: str) -> bool {
 /// Whether the answer to a request that `early_answer` left takes long, because it compares or computes the hash of a
 /// password.
 pub fn needs_hash(request: miniflux_blood.server.Request) -> bool {
-    has_password(request) || reads_body(request)
+    has_password(request) || (reads_body(request) && miniflux_blood.server.route_of(request.escaped_path).starts_with("/v1/users"))
 }
 
 /// Whether the request has a password to check, and not a key.
@@ -125,13 +126,14 @@ priv fn page_for(request: miniflux_blood.server.Request, body: [u8], site: minif
                 .CurrentUser => free.with_permit(1) { current_user(request, user.id) },
                 .AllUsers => free.with_permit(1) { all_users(request, user) },
                 .OneUser => free.with_permit(1) { one_user(request, user) },
-                // These two read a body, and can compute the hash of a password. Nobody should wait for a connection meanwhile.
+                // Those with a body read it, and can compute the hash of a password. Nobody should wait for a connection meanwhile.
                 .NewUser => new_user(request, body, site, user, free),
                 .ChangedUser => changed_user(request, body, site, user, free),
                 .RemovedUser => free.with_permit(1) { removed_user(request, user) },
                 .AllMarkedAsRead => free.with_permit(1) { all_marked_as_read(request, user.id) },
                 .IntegrationsStatus => free.with_permit(1) { integrations_status(request, user.id) },
                 .ApiKeys => free.with_permit(1) { api_keys(request, user.id) },
+                .NewApiKey => new_api_key(request, body, site, user.id, free),
                 .RemovedApiKey => free.with_permit(1) { removed_api_key(request, user.id) },
             }
         }
