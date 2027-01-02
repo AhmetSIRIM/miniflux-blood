@@ -451,7 +451,7 @@ func (r ruleRandom) ruleCase(now int64) ruleCase {
 		entry := ruleEntry{
 			Title: r.sentence(6), CommentsURL: r.pick("", "https://site.example/comments"), Content: r.content(), Author: r.pick("", "Ada", "Ada Lovelace", "ada@site.example"), Tags: []string{},
 			URL: "https://site.example/" + r.pick("", "a", "b/t", "news?id=1", "a?utm_source=rss&b=2", "a?ref=feeds.example", "%zz", "é"),
-			// Half an hour away from every age in a rule, so that the time the programs take does not matter.
+			// Far enough from every age in a rule, so that the time the programs take does not matter.
 			Seconds: now - int64(r.IntN(200)-20)*3600 - 1800,
 		}
 		if r.IntN(3) == 0 {
@@ -489,7 +489,7 @@ func (r ruleRandom) rules(now int64) string {
 				return time.Unix(now-int64(r.IntN(10)-2)*86400, 0).UTC().Format(time.DateOnly)
 			}
 			lines = append(lines, "EntryDate="+r.pick("future", "before:"+day(), "after:"+day(), "between:"+day()+","+day(), "max-age:"+strconv.Itoa(r.IntN(10)-1)+"d", "max-age:"+strconv.Itoa(r.IntN(200))+"h",
-				"max-age:d", "max-age:106751d", "max-age:106752d", "max-age:213504d", "max-age:9223372036854775807d", "max-age:+3d", "max-age:1.5h", "max-age:-3h", "max-age:30", "max-age:2562047h"))
+				"max-age:d", "max-age:106751d", "max-age:106752d", "max-age:213504d", "max-age:9223372036854775807d", "max-age:+3d", "max-age:1.25h", "max-age:0.57m", "max-age:-3h", "max-age:30", "max-age:2562047h"))
 		default:
 			lines = append(lines, r.pick("", " ")+r.pick("EntryTitle", "EntryURL", "EntryCommentsURL", "EntryContent", "EntryAuthor", "EntryTag")+r.pick("=", " = ")+r.rulePattern()+r.pick("", "\r", " "))
 		}
