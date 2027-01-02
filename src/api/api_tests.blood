@@ -34,7 +34,7 @@ priv fn request(method: str, path: str, headers: Vec<(str, str)>) -> miniflux_bl
 priv const LOGIN: (str, str) = ("Authorization", "Basic YWRtaW46cGFzc3dvcmQ=")
 
 priv fn outcome(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
-    provide { std.sys.Fs.Empty } { early_answer(request, site) ?? answer(request, site, std.sync.Semaphore.new(1)) }
+    provide { std.sys.Fs.Empty, std.sys.Random.Fixed } { early_answer(request, site) ?? answer(request, [], site, std.sync.Semaphore.new(1)) }
 }
 
 test "a browser may ask from every website" {
@@ -138,29 +138,94 @@ priv fn row_of_user(id: i64, is_admin: bool) -> sql.Rows {
 priv const QUERIES_OF_LOGIN: u64 = 3
 
 /// The answer to somebody with a key. The database then gives these rows.
-priv fn outcome_of(method: str, path: str, is_admin: bool, move rows: Vec<sql.Rows>) -> miniflux_blood.server.Reply needs { sql.Db, sql.RecorderCtrl, sql.pg.Pg, std.Log } {
+priv fn outcome_of(method: str, path: str, body: str, is_admin: bool, move rows: Vec<sql.Rows>) -> miniflux_blood.server.Reply needs { sql.Db, sql.RecorderCtrl, sql.pg.Pg, std.Log, std.sys.Random } {
     sql.RecorderCtrl.push_rows(row_of_user(1, is_admin))
     for _ in 0..2 { sql.RecorderCtrl.push_exec(1) }
     for found in move rows { sql.RecorderCtrl.push_rows(found) }
-    let asked = request(method, path, [("X-Auth-Token", "key")])
-    provide { std.sys.Fs.Empty } { early_answer(asked, site([])) ?? answer(asked, site([]), std.sync.Semaphore.new(1)) }
+    let asked = request(method, path, [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
+    provide { std.sys.Fs.Empty } { early_answer(asked, site([])) ?? answer(asked, std.bytes.of_str(body), site([]), std.sync.Semaphore.new(1)) }
 }
 
 test "a user without rights learns nothing about the others" {
-    for (method, path) in [("GET", "/v1/users"), ("GET", "/v1/users/2"), ("GET", "/v1/users/ada"), ("DELETE", "/v1/users/2"), ("DELETE", "/v1/users/1"), ("PUT", "/v1/users/2/mark-all-as-read")] {
-        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null } {
-            assert outcome_of(method, path, false, []).status == 403
+    for (method, path) in [("GET", "/v1/users"), ("POST", "/v1/users"), ("GET", "/v1/users/2"), ("GET", "/v1/users/ada"), ("DELETE", "/v1/users/2"), ("DELETE", "/v1/users/1"), ("PUT", "/v1/users/2/mark-all-as-read")] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+            assert outcome_of(method, path, "{}", false, []).status == 403
             assert sql.RecorderCtrl.call_count() == QUERIES_OF_LOGIN
         }
     }
 }
 
+test "a user without rights cannot change somebody else or get them" {
+    for (id, body, status) in [(2i64, "{}", 403u16), (1, r#"{"is_admin":true}"#, 400), (1, r#"{"theme":"none"}"#, 400)] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+            assert outcome_of("PUT", "/v1/users/$id", body, false, [row_of_user(id, false)]).status == status
+            assert sql.RecorderCtrl.call_count() == QUERIES_OF_LOGIN + 1
+        }
+    }
+}
+
+test "the change of a user keeps what is not in the body" {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+        let reply = outcome_of("PUT", "/v1/users/1", r#"{"theme":"dark_serif","show_reading_time":false,"language":null}"#, false, [row_of_user(1, false)])
+        assert reply.status == 201
+        let text = miniflux_blood.text.from_bytes(reply.body)
+        for part in [r#""theme":"dark_serif""#, r#""show_reading_time":false"#, r#""language":"text""#, r#""entry_swipe":true"#] { assert text.contains(part) }
+    }
+}
+
+/// Gives random numbers only while nobody holds the one connection to the database. `bcrypt` needs them for a new hash.
+priv layer SaboteurRandom(free: std.sync.Semaphore): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        if free.available_permits() == 0 { fail std.os.Errno { code: 5 } }
+        Vec.filled(n, 7)
+    }
+}
+
+/// The status after a request that needs a new hash. The database first gives the caller, and then these rows.
+priv fn status_with_hash(method: str, path: str, body: str, move found: sql.Rows, free: view std.sync.Semaphore) -> u16 {
+    provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Fs.Empty, SaboteurRandom(free) } {
+        sql.RecorderCtrl.push_rows(row_of_user(1, true))
+        sql.RecorderCtrl.push_rows(found)
+        sql.RecorderCtrl.push_begin(1)
+        sql.RecorderCtrl.push_rows(row_of_user(2, false))
+        for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+        sql.RecorderCtrl.push_commit_ok()
+        let asked = request(method, path, [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
+        answer(asked, std.bytes.of_str(body), site([]), free).status
+    }
+}
+
+test "nobody waits for a connection while a password is hashed" {
+    let free = std.sync.Semaphore.new(1)
+    assert status_with_hash("POST", "/v1/users", r#"{"username":"ada","password":"secret1"}"#, sql.Rows { columns: ["true"], items: [] }, free) == 201
+    assert status_with_hash("PUT", "/v1/users/1", r#"{"password":"secret1"}"#, row_of_user(1, true), free) == 201
+}
+
 test "another method for a page is answered with those that it has" {
-    for (path, allowed) in [("/v1/users", "GET, HEAD"), ("/v1/users/1", "DELETE, GET, HEAD"), ("/v1/users/1/mark-all-as-read", "PUT"), ("/v1/api-keys/1", "DELETE")] {
-        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null } {
-            let reply = outcome_of("PATCH", path, true, [])
+    for (path, allowed) in [("/v1/users", "GET, HEAD, POST"), ("/v1/users/1", "DELETE, GET, HEAD, PUT"), ("/v1/users/1/mark-all-as-read", "PUT"), ("/v1/api-keys/1", "DELETE")] {
+        provide { sql.Recorder(.Postgres), StubPg, std.Log.Null, std.sys.Random.Fixed } {
+            let reply = outcome_of("PATCH", path, "", true, [])
             assert reply.status == 405
             assert reply.headers.contains(("Allow", allowed.clone()))
         }
     }
+}
+
+test "only pages that read a body refuse one that is too long" {
+    for (method, path, refuses) in [("POST", "/v1/users", true), ("PUT", "/v1/users/1", true), ("GET", "/v1/users", false), ("PUT", "/v1/users/1/mark-all-as-read", false)] {
+        provide { std.Log.Null } {
+            let asked = request(method, path, [("X-Auth-Token", "key"), ("Content-Type", "application/json")])
+            asked.body_length = 1_048_577
+            for megabytes in ["1", "15"] { assert early_answer(asked, site([("HTTP_SERVER_MAX_BODY_SIZE", megabytes.clone())])) is .Some(_) == refuses }
+            asked.body_length = 1_048_576
+            assert early_answer(asked, site([])) is .None
+        }
+    }
+}
+
+test "what computes a hash is known before the work starts" {
+    for (method, path, header, needs) in [
+        ("GET", "/v1/me", ("X-Auth-Token", "key"), false), ("GET", "/v1/me", LOGIN, true), ("POST", "/v1/users", ("X-Auth-Token", "key"), true), ("PUT", "/v1/users/1", ("X-Auth-Token", "key"), true),
+        ("GET", "/v1/users", ("X-Auth-Token", "key"), false),
+    ] { assert needs_hash(request(method, path, [header.clone()])) == needs }
 }

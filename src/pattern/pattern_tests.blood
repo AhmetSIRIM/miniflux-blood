@@ -1,0 +1,17 @@
+namespace miniflux_blood.pattern
+
+test "what the syntax of Go allows" {
+    for pattern in [
+        "", "a|b*?", "|", "(?:)*", "(?i)x(?-i:y)", "(?P<name_1>a)(?<b>c)", "(?<a>b)(?<a>c)", "[]a-]", "[^]]", "[[:alpha:]-z]", "[a[:^digit:]]", "[[]", "{", "a{,3}", "a{01}", "a{2}{x", "a*(?i)*",
+        r"\Qa", r"\Q(\E", r"\pL\p{^Greek}\PN", r"\x41\x{10FFFF}\07\12\_", "^*$+", "a{1000}", "(a{100}){10}", "ğ[ğ-ş]", r"\bfoo\B\A\z", "(?s-m:.)",
+    ] { assert is_valid(pattern) }
+    assert is_valid("${"(".repeat(998)}a${")".repeat(998)}")
+}
+
+test "what the syntax of Go refuses" {
+    for pattern in [
+        "a**", "a*{2}", "(", ")", "*", "a|*", "[", "[a", "[z-a]", "[[:foo:]]", r"\", r"\1", r"\8", r"\h", r"\C", r"\Z", r"[\b]", r"\p{foo}", r"\p", "(?=a)", "(?!a)", "(?<=a)", "(?<a", "(?<1-2>a)", "(?i-)", "(?x)a", "(?",
+        "a{1001}", "(a{100}){11}", "a{2,1}", r"\x{110000}", r"\x4", r"\Q(\E)*",
+    ] { assert !is_valid(pattern) }
+    assert !is_valid("${"(".repeat(1001)}a${")".repeat(1001)}")
+}

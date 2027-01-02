@@ -19,6 +19,8 @@ pub struct Request {
     pub query: str,
     /// The number after "HTTP/1.".
     pub minor_version: u8 = 1,
+    /// How long the client says that its body is, or 0 if it does not say it.
+    pub body_length: u64 = 0,
     pub headers: Vec<Header>,
 }
 
@@ -33,6 +35,7 @@ pub fn Request.of(request: http.Request) -> Request {
         path: path.clone(), escaped_path: path,
         query: miniflux_blood.text.from_bytes(request.query()),
         minor_version: request.head.minor,
+        body_length: request.head.content_length,
         headers: headers_in(request.rx, request.head.headers),
     }
 }

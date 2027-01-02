@@ -46,7 +46,7 @@ pub fn begin(mut request: Request, site: Site) -> Need needs { std.Log, std.sys.
         if route == "/healthcheck" && (request.method == "GET" || request.method == "HEAD") { return .Check }
         if site.config.disables_api { missing() }
         else if route == "/v1" { redirect(request, if request.query == "" { "${request.escaped_path}/" } else { "${request.escaped_path}/?${request.query}" }) }
-        else if route.starts_with("/v1/") { match miniflux_blood.api.early_answer(request, site) { .Some(reply) => reply, .None => return if miniflux_blood.api.has_password(request) { .Password } else { .Page } } }
+        else if route.starts_with("/v1/") { match miniflux_blood.api.early_answer(request, site) { .Some(reply) => reply, .None => return if miniflux_blood.api.needs_hash(request) { .Password } else { .Page } } }
         else { missing() }
     }
     .Nothing(finished(request, site, start, move reply))
@@ -72,15 +72,15 @@ priv fn finished(request: Request, site: Site, start: u64, move reply: Reply) ->
     reply
 }
 
-/// Answers a request that came at this time of the clock. It waits for the database if it has to, and before that for one
+/// Answers a request with this body that came at this time of the clock. It waits for the database if it has to, and before that for one
 /// of its connections, of which `free` counts those that nobody uses.
 ///
 /// The pool could also wait for one, but nothing can end that.
-pub fn answer(move request: Request, site: Site, came_at: u64, free: std.sync.Semaphore) -> Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+pub fn answer(move request: Request, body: [u8], site: Site, came_at: u64, free: std.sync.Semaphore) -> Reply needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     let start = std.sys.Clock.now()
     match begin(mut request, site) {
         .Nothing(reply) => reply,
-        .Page | .Password => finished(request, site, start, miniflux_blood.api.answer(request, site, free)),
+        .Page | .Password => finished(request, site, start, miniflux_blood.api.answer(request, body, site, free)),
         .Check => {
             let reply = readiness(came_at, free)
             if route_of(request.escaped_path) == "/healthcheck" { finished(request, site, start, move reply) } else { reply }

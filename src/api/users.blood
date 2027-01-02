@@ -46,6 +46,133 @@ priv fn one_user(request: miniflux_blood.server.Request, caller: miniflux_blood.
     user_reply(request, found_user(request, try miniflux_blood.storage.user_in_zone(id, caller.timezone)))
 }
 
+priv fn new_user(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, caller: miniflux_blood.storage.User, free: std.sync.Semaphore) -> miniflux_blood.server.Reply
+    needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Random }
+{
+    if !caller.is_admin { return miniflux_blood.server.forbidden(request) }
+    let fields = match fields_of(request, body, site, "UserCreationRequest", [
+        miniflux_blood.json_input.Field { name: "username", kind: .Text }, miniflux_blood.json_input.Field { name: "password", kind: .Text },
+        miniflux_blood.json_input.Field { name: "is_admin", kind: .Flag }, miniflux_blood.json_input.Field { name: "google_id", kind: .Text },
+        miniflux_blood.json_input.Field { name: "openid_connect_id", kind: .Text },
+    ]) { .Ok(fields) => fields, .Err(reply) => return reply }
+    let username = fields.text("username") ?? ""
+    let password = fields.text("password") ?? ""
+    if username == "" { return miniflux_blood.server.bad_request(request, "The username is mandatory.") }
+    // Like Miniflux, this takes a failure for a no, and the query that follows fails too.
+    let exists = free.with_permit(1) { miniflux_blood.storage.user_exists(username) ?? false }
+    if exists { return miniflux_blood.server.bad_request(request, "This user already exists.") }
+    let mistake = miniflux_blood.validator.mistake_in_username(username) ?? miniflux_blood.validator.mistake_in_password(password) ?? ""
+    if mistake != "" { return miniflux_blood.server.bad_request(request, mistake) }
+    let created = try {
+        let password_hash = miniflux_blood.storage.hash_of(password)?
+        let wanted = miniflux_blood.storage.NewUser {
+            username, password_hash, is_admin: fields.flag("is_admin") ?? false, google_id: fields.text("google_id") ?? "", openid_connect_id: fields.text("openid_connect_id") ?? "",
+        }
+        free.with_permit(1) { miniflux_blood.storage.create_user(wanted)? }
+    }
+    match created {
+        .Ok(user) => miniflux_blood.server.json(request, 201, miniflux_blood.json_output.encode(user)),
+        .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+    }
+}
+
+/// The settings that a user can change, by what they hold.
+priv fn changeable() -> Vec<miniflux_blood.json_input.Field> {
+    let fields: Vec<miniflux_blood.json_input.Field> = []
+    for name in [
+        "username", "password", "theme", "language", "timezone", "entry_sorting_direction", "entry_sorting_order",
+        "stylesheet", "custom_js", "external_font_hosts", "gesture_nav", "display_mode", "default_home_page",
+        "categories_sorting_order", "block_filter_entry_rules", "keep_filter_entry_rules",
+    ] { fields.push(miniflux_blood.json_input.Field { name: name.clone(), kind: .Text, has_null: true }) }
+    for name in [
+        "is_admin", "keyboard_shortcuts", "show_reading_time", "entry_swipe", "mark_read_on_view",
+        "mark_read_on_media_player_completion", "always_open_external_links", "open_external_links_in_new_tab",
+    ] { fields.push(miniflux_blood.json_input.Field { name: name.clone(), kind: .Flag, has_null: true }) }
+    for name in ["entries_per_page", "default_reading_speed", "cjk_reading_speed"] { fields.push(miniflux_blood.json_input.Field { name: name.clone(), kind: .Whole, has_null: true }) }
+    fields.push(miniflux_blood.json_input.Field { name: "media_playback_rate", kind: .Fraction, has_null: true })
+    fields
+}
+
+priv fn changed_user(request: miniflux_blood.server.Request, body: [u8], site: miniflux_blood.server.Site, caller: miniflux_blood.storage.User, free: std.sync.Semaphore) -> miniflux_blood.server.Reply
+    needs { sql.Db, sql.pg.Pg, std.Log, std.sys.Random }
+{
+    let id = id_in(request)
+    if id == 0 { return miniflux_blood.server.bad_request(request, "invalid user ID") }
+    let changes = match fields_of(request, body, site, "UserModificationRequest", changeable()) { .Ok(fields) => fields, .Err(reply) => return reply }
+    let user = match allowed_change(request, site, caller, id, changes, free) { .Ok(user) => user, .Err(reply) => return reply }
+    user.change(changes)
+    let outcome = try {
+        let password_hash: Option<str> = match changes.text("password") { .Some(password) => .Some(miniflux_blood.storage.hash_of(password)?), .None => .None }
+        free.with_permit(1) {
+            miniflux_blood.storage.update_user(user, password_hash)?
+            if changes.flag("is_admin") is .Some(is_admin) { miniflux_blood.storage.set_admin(id, is_admin)? }
+            if password_hash is .Some(_) { miniflux_blood.storage.remove_web_sessions(id)? }
+        }
+    }
+    match outcome {
+        .Ok(_) => miniflux_blood.server.json(request, 201, miniflux_blood.json_output.encode(user)),
+        .Err(failure) => miniflux_blood.server.server_error(request, failure.message),
+    }
+}
+
+/// Returns the user as it is now if the caller may change it in this way.
+priv fn allowed_change(request: miniflux_blood.server.Request, site: miniflux_blood.server.Site, caller: miniflux_blood.storage.User, id: i64, changes: miniflux_blood.json_input.Fields, free: std.sync.Semaphore)
+    -> Result<miniflux_blood.storage.User, miniflux_blood.server.Reply> needs { sql.Db, sql.pg.Pg, std.Log }
+{
+    let found = free.with_permit(1) { known_user(request, id) }
+    let user = match move found { .Ok(user) => user, .Err(reply) => return .Err(reply) }
+    if !caller.is_admin {
+        if user.id != caller.id { return .Err(miniflux_blood.server.forbidden(request)) }
+        if changes.flag("is_admin") ?? false { return .Err(miniflux_blood.server.bad_request(request, "only administrators can change permissions of standard users")) }
+    }
+    let mistake = mistake_in_login(site, id, changes, free) ?? miniflux_blood.validator.mistake_in_settings(changes) ?? ""
+    if mistake == "" { .Ok(user) } else { .Err(miniflux_blood.server.bad_request(request, mistake)) }
+}
+
+priv fn mistake_in_login(site: miniflux_blood.server.Site, id: i64, changes: miniflux_blood.json_input.Fields, free: std.sync.Semaphore) -> Option<str> needs { sql.Db } {
+    if changes.text("username") is .Some(username) {
+        if username == "" { return .Some("The username is mandatory.") }
+        if miniflux_blood.validator.mistake_in_username(username) is .Some(mistake) { return .Some(mistake) }
+        let is_taken = free.with_permit(1) { miniflux_blood.storage.has_another_user(id, username) }
+        if is_taken { return .Some("This user already exists.") }
+    }
+    if changes.text("password") is .Some(password) {
+        if site.config.disables_local_auth { return .Some("Local authentication is disabled. Passwords cannot be changed.") }
+        return miniflux_blood.validator.mistake_in_password(password)
+    }
+    .None
+}
+
+priv fn miniflux_blood.storage.User.change(mut user: miniflux_blood.storage.User, changes: miniflux_blood.json_input.Fields) {
+    user.username = changes.text("username") ?? user.username
+    user.is_admin = changes.flag("is_admin") ?? user.is_admin
+    user.theme = changes.text("theme") ?? user.theme
+    user.language = changes.text("language") ?? user.language
+    user.timezone = changes.text("timezone") ?? user.timezone
+    user.entry_direction = changes.text("entry_sorting_direction") ?? user.entry_direction
+    user.entry_order = changes.text("entry_sorting_order") ?? user.entry_order
+    user.stylesheet = changes.text("stylesheet") ?? user.stylesheet
+    user.custom_js = changes.text("custom_js") ?? user.custom_js
+    user.external_font_hosts = miniflux_blood.text.trim(changes.text("external_font_hosts") ?? user.external_font_hosts)
+    user.entries_per_page = changes.whole("entries_per_page") ?? user.entries_per_page
+    user.keyboard_shortcuts = changes.flag("keyboard_shortcuts") ?? user.keyboard_shortcuts
+    user.show_reading_time = changes.flag("show_reading_time") ?? user.show_reading_time
+    user.entry_swipe = changes.flag("entry_swipe") ?? user.entry_swipe
+    user.gesture_nav = changes.text("gesture_nav") ?? user.gesture_nav
+    user.display_mode = changes.text("display_mode") ?? user.display_mode
+    user.default_reading_speed = changes.whole("default_reading_speed") ?? user.default_reading_speed
+    user.cjk_reading_speed = changes.whole("cjk_reading_speed") ?? user.cjk_reading_speed
+    user.default_home_page = changes.text("default_home_page") ?? user.default_home_page
+    user.categories_sorting_order = changes.text("categories_sorting_order") ?? user.categories_sorting_order
+    user.mark_read_on_view = changes.flag("mark_read_on_view") ?? user.mark_read_on_view
+    user.mark_read_on_media_player_completion = changes.flag("mark_read_on_media_player_completion") ?? user.mark_read_on_media_player_completion
+    user.block_filter_entry_rules = changes.text("block_filter_entry_rules") ?? user.block_filter_entry_rules
+    user.keep_filter_entry_rules = changes.text("keep_filter_entry_rules") ?? user.keep_filter_entry_rules
+    user.always_open_external_links = changes.flag("always_open_external_links") ?? user.always_open_external_links
+    user.open_external_links_in_new_tab = changes.flag("open_external_links_in_new_tab") ?? user.open_external_links_in_new_tab
+    if changes.fraction("media_playback_rate") is .Some(rate) { user.media_playback_rate = miniflux_blood.json_output.number(rate) ?? user.media_playback_rate }
+}
+
 priv fn removed_user(request: miniflux_blood.server.Request, caller: miniflux_blood.storage.User) -> miniflux_blood.server.Reply needs { sql.Db, sql.pg.Pg, std.Log } {
     if !caller.is_admin { return miniflux_blood.server.forbidden(request) }
     let id = id_in(request)

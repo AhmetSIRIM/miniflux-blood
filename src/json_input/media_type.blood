@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: Copyright 2010, 2026 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// Reads the header `Content-Type` as the package mime of Go does.
+namespace miniflux_blood.json_input
+
+/// Whether the header says that the body is JSON. A mistake in its parameters does not matter, except for a parameter that
+/// comes twice with different values.
+pub fn is_json(header: [u8]) -> bool {
+    let end = std.bytes.find_byte(header, 0, header.len, ';')
+    if miniflux_blood.text.trim(miniflux_blood.text.from_bytes(header[0..end])).ascii_lower_str() != "application/json" { return false }
+    let values: Map<str, Vec<u8>> = std.Map.new()
+    let at = end
+    while true {
+        let semicolon = after_spaces(header, at)
+        if semicolon == header.len || header[semicolon] != ';' { return true }
+        let name_at = after_spaces(header, semicolon + 1)
+        let name_end = after_token(header, name_at)
+        let equals = after_spaces(header, name_end)
+        if name_end == name_at || equals == header.len || header[equals] != '=' { return true }
+        let .Some((value, rest)) = value_at(header, after_spaces(header, equals + 1)) else { return true }
+        let name = std.text.from_utf8_lossy(header[name_at..name_end]).ascii_lower_str()
+        if values.lookup(name) is .Some(known) && known != value { return false }
+        let _ = values.put(move name, move value)
+        at = rest
+    }
+    true
+}
+
+priv fn after_spaces(header: [u8], start: u64) -> u64 {
+    let at = start
+    while at < header.len {
+        let size = miniflux_blood.text.character_size(header, at)
+        if !miniflux_blood.text.is_space(header[at..at + size]) { return at }
+        at += size
+    }
+    at
+}
+
+priv fn after_token(header: [u8], start: u64) -> u64 {
+    let at = start
+    while at < header.len && header[at] > ' ' && header[at] < 0x7f && !is_special(header[at]) { at += 1 }
+    at
+}
+
+priv fn is_special(byte: u8) -> bool {
+    match byte { '(' | ')' | '<' | '>' | '@' | ',' | ';' | ':' | '\\' | '"' | '/' | '[' | ']' | '?' | '=' => true, _ => false }
+}
+
+/// Returns a word or a text in quotes, and the position after it, or none if there is no such thing.
+priv fn value_at(header: [u8], start: u64) -> Option<(Vec<u8>, u64)> {
+    if start == header.len || header[start] != '"' {
+        let end = after_token(header, start)
+        return if end == start { .None } else { .Some((header[start..end].to_vec(), end)) }
+    }
+    let out: Vec<u8> = []
+    let at = start + 1
+    while at < header.len {
+        let byte = header[at]
+        if byte == '"' { return .Some((move out, at + 1)) }
+        if byte == '\r' || byte == '\n' { return .None }
+        // Any other backslash stands for itself, because some browsers write a path in Windows like that.
+        let is_escape = byte == '\\' && at + 1 < header.len && is_special(header[at + 1])
+        if is_escape { at += 1 }
+        out.push(header[at])
+        at += 1
+    }
+    .None
+}

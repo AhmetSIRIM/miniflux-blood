@@ -17,8 +17,11 @@ priv const MAX_HEAD: u64 = 1_052_672
 /// The number of header lines that Go allows.
 priv const MAX_HEADERS: u64 = 500
 
-/// The largest body of a request. No page reads one, so this is only what Go skips before it answers.
+/// The largest body of a request for a page that reads none. This is only what Go skips before it answers.
 priv const UNREAD_BODY: u64 = 262_144
+
+/// The largest request that Blood can hold.
+priv const MAX_MESSAGE: u64 = 0xffff_ffff
 
 /// How many checks of the database run at once, for each address. Another one waits, but not for longer than a check may
 /// take.
@@ -133,7 +136,7 @@ priv fn bound(address: str, config: miniflux_blood.config.Config) -> (http.Bound
     std.Log.info("Starting HTTP server", [.Str("listen_address", address)])
     let listener = try listen(address)
     match move listener {
-        .Ok(listener) => http.BoundServer.from_listener(move listener, .Tcp { addr: 0, port: 0 }, settings(config.timeout_seconds)),
+        .Ok(listener) => http.BoundServer.from_listener(move listener, .Tcp { addr: 0, port: 0 }, settings(config)),
         .Err(failure) => {
             let message = "HTTP server failed to start on $address: ${failure.message}"
             std.Log.error(message)
@@ -142,14 +145,17 @@ priv fn bound(address: str, config: miniflux_blood.config.Config) -> (http.Bound
     }
 }
 
-priv fn settings(timeout_seconds: u64) -> http.ServerConfig {
-    let milliseconds = std.u64.saturating_mul(timeout_seconds, 1000)
+priv fn settings(config: miniflux_blood.config.Config) -> http.ServerConfig {
+    let milliseconds = std.u64.saturating_mul(config.timeout_seconds, 1000)
+    // A body in pieces has the sizes of the pieces in it, which count here, for all pages. This leaves enough room for them
+    // if a piece has 128 bytes or more. With more room, a client with a wrong key could fill the memory with small ones.
+    let max_chunked_wire = miniflux_blood.api.body_limit(config) + 65_536
     http.ServerConfig {
         // Like Miniflux, this has no limit of its own. The one of the system for open files remains, and Miniflux raises it.
         max_conns: std.u64.MAX,
         // The end of this wait tells that a client was still connected, so it has to come after `Stop.at`.
         drain_ms: STOP_MILLISECONDS + 20,
-        config: http.Config { max_body: UNREAD_BODY, max_head: MAX_HEAD, max_headers: MAX_HEADERS, idle_ms: milliseconds, write_ms: milliseconds },
+        config: http.Config { max_body: UNREAD_BODY, max_chunked_wire, max_head: MAX_HEAD, max_headers: MAX_HEADERS, idle_ms: milliseconds, write_ms: milliseconds },
     }
 }
 
@@ -282,7 +288,17 @@ priv layer Lanes(pages: http.WorkerPool, passwords: http.WorkerPool, checks: htt
 priv layer Front(site: Site): http.Exchange needs { std.Log, std.sys.Clock } {
     fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
         let id: u32 = 0
-        for method in [http.Method.Get, .Head, .Post, .Put, .Delete, .Patch, .Options, .Trace, .Query] {
+        // `check_head` refuses the bodies that are too long for these pages, because Blood has another answer for them.
+        let methods: Vec<http.Method> = [.Get, .Head, .Post, .Put, .Delete, .Patch, .Options, .Trace, .Query]
+        for (wanted, path) in miniflux_blood.api.body_routes() {
+            // The router looks at no other pattern for a path that has one, so this also needs the other methods.
+            for method in methods {
+                let max_body: Option<u64> = if method_name(method) == wanted { .Some(MAX_MESSAGE) } else { .None }
+                builder.add(method, "${base_pattern(site.config.base_path)}$path", id, http.RoutePolicy { body_plan: .Worker {}, max_body })?
+                id += 1
+            }
+        }
+        for method in methods {
             for pattern in ["/", "/*path"] {
                 builder.add_with_plan(method, pattern, id, .Worker {})?
                 id += 1
@@ -318,12 +334,20 @@ priv layer Work(pool: sql.pg.Pool, free: std.sync.Semaphore, site: Site): http.W
         //
         // Remove this patch when Blood fixes: https://github.com/anomalyco/blood/pull/14077
         provide { miniflux_blood.database.LoggedDns, miniflux_blood.database.LoggedNet, miniflux_blood.database.LoggedTls } {
-            let reply = provide { sql.pg.Pooled(pool) } { answer(move asked, site, meta.start_ns, free) }
+            let reply = provide { sql.pg.Pooled(pool) } { answer(move asked, request.body_bytes(), site, meta.start_ns, free) }
             // Like Miniflux, this closes the connection without an answer that comes too late.
             let limit = std.u64.saturating_mul(site.config.timeout_seconds, 1_000_000_000)
             if std.sys.Clock.now() - meta.start_ns > limit { .Abort } else { .Reply(response(move reply)) }
         }
     }
+}
+
+/// Returns a pattern for the path of BASE_URL. It matches any path as long as that, because a pattern has characters with
+/// a meaning of their own, and `begin` compares the path.
+priv fn base_pattern(base_path: str) -> str {
+    let out = ""
+    for at in 1..base_path.split("/").len() { out.push("/{base$at}") }
+    out
 }
 
 priv fn response(move reply: Reply) -> http.Response {

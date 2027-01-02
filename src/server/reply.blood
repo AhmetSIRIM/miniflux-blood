@@ -54,6 +54,8 @@ pub fn not_found(request: Request) -> Reply needs { std.Log } { refused(request,
 /// Tells the client what is wrong with the request.
 pub fn bad_request(request: Request, reason: str) -> Reply needs { std.Log } { refused_for(request, 400, "Bad Request", reason) }
 
+pub fn unsupported_type(request: Request, reason: str) -> Reply needs { std.Log } { refused_for(request, 415, "Unsupported Media Type", reason) }
+
 /// Writes the reason to the log only.
 pub fn server_error(request: Request, reason: str) -> Reply needs { std.Log } {
     let agent = request.text("User-Agent")

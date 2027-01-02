@@ -1,0 +1,59 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-FileCopyrightText: Copyright 2010 The Go Authors.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+namespace miniflux_blood.validator
+
+priv const FIELD_NAMES: [str; 7] = ["EntryTitle", "EntryURL", "EntryCommentsURL", "EntryContent", "EntryAuthor", "EntryTag", "EntryDate"]
+
+/// Says what is wrong with the first bad line of the rules, which choose entries. `kind` is "Block" or "Keep".
+pub fn mistake_in_rules(rules: str, kind: str) -> Option<str> {
+    let number: u64 = 0
+    for line in rules.split("\n") {
+        number += 1
+        if mistake_in_rule(miniflux_blood.text.trim(line)) is .Some(mistake) {
+            // One of the texts of Miniflux has other words than the same one for the other kind.
+            let words = if kind == "Keep" { mistake.replace("'s pattern is not provided", " pattern is not provided") } else { mistake }
+            return .Some("Invalid $kind rule: rule #$number$words")
+        }
+    }
+    .None
+}
+
+priv fn mistake_in_rule(line: str) -> Option<str> {
+    if line == "" { return .None }
+    let no_field = " is missing a valid field name (Options: '${std.text.join([name.clone() for name in FIELD_NAMES], "', '")}')"
+    let .Some((before, after)) = miniflux_blood.text.cut(line, "=") else {
+        for name in FIELD_NAMES { if line.starts_with(name) { return .Some("'s pattern is required to be seperated by a '='") } }
+        return .Some(no_field)
+    }
+    let field = miniflux_blood.text.trim(before)
+    if !FIELD_NAMES.to_vec().contains(field) { return .Some(no_field) }
+    let pattern = miniflux_blood.text.trim(after)
+    if pattern == "" { return .Some("'s pattern is not provided") }
+    if field == "EntryDate" {
+        if is_date_pattern(pattern) { .None } else { .Some("'s pattern is not a valid date filter (future, before:YYYY-MM-DD, after:YYYY-MM-DD, between:YYYY-MM-DD,YYYY-MM-DD or max-age:30d)") }
+    } else if miniflux_blood.pattern.is_valid(pattern) { .None } else { .Some("'s pattern is not a valid regex") }
+}
+
+priv fn is_date_pattern(pattern: str) -> bool {
+    if pattern == "future" { return true }
+    let .Some((kind, value)) = miniflux_blood.text.cut(pattern, ":") else { return false }
+    match kind {
+        "before" | "after" => miniflux_blood.date.is_day(value),
+        "between" => {
+            let days = value.split(",")
+            days.len() == 2 && miniflux_blood.date.is_day(days[0]) && miniflux_blood.date.is_day(days[1])
+        },
+        "max-age" => is_age(value),
+        _ => false,
+    }
+}
+
+/// Whether the text is a number of days like "30d", or a duration that Go reads.
+priv fn is_age(age: str) -> bool {
+    if !age.ends_with("d") { return miniflux_blood.date.is_duration(age) }
+    let days = age[0..age.len() - 1].clone()
+    days == "" || miniflux_blood.text.integer(days) is .Some(_)
+}

@@ -261,6 +261,88 @@ pub fn user_exists(username: str) -> bool needs { sql.Db, sql.pg.Pg } fails { Fa
     found is .Some(_)
 }
 
+/// Whether somebody else has the name. Like Miniflux, this takes a failure for a no, and the query that follows fails too.
+pub fn has_another_user(id: i64, username: str) -> bool needs { sql.Db } {
+    let found = try sql.scalar_opt<bool>("SELECT true FROM users WHERE id != $$1 AND username=LOWER($$2) LIMIT 1", [sql.int(id), sql.text(username)])
+    found is .Ok(.Some(_))
+}
+
+/// Returns the hash that the database keeps in place of a password. This takes long, so nobody should hold a connection to
+/// the database meanwhile.
+pub fn hash_of(password: str) -> str needs { std.sys.Random } fails { Failure } {
+    miniflux_blood.bcrypt.hash(password) catch {
+        miniflux_blood.bcrypt.TooLong => fail Failure { message: "bcrypt: password length exceeds 72 bytes" },
+        std.os.Errno { .. } => fail Failure { message: "the system gives no random numbers" },
+    }
+}
+
+/// What somebody has to say about a new user.
+pub struct NewUser { pub username: str, pub password_hash: str, pub is_admin: bool, pub google_id: str = "", pub openid_connect_id: str = "" }
+
+/// Creates a user with its first category and its settings for other services, or nothing at all.
+pub fn create_user(wanted: NewUser) -> User needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let has_started = false
+    try {
+        sql.tx_write<User> { mut tx =>
+            has_started = true
+            provide { sql.InTx(tx.id()) } { add_user(wanted)? }
+        }?
+    } catch {
+        Failure { message } => fail Failure { message },
+        e => fail Failure { message: "store: unable to ${if has_started { "commit" } else { "start" }} transaction: ${miniflux_blood.database.reason(e, "")}" },
+    }
+}
+
+/// The last two columns are not in the query of Miniflux, which leaves these fields of a new user empty.
+priv fn add_user(wanted: NewUser) -> User needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = r"
+		INSERT INTO users
+			(username, password, is_admin, google_id, openid_connect_id)
+		VALUES
+			(LOWER($1), $2, $3, $4, $5)
+		RETURNING
+			id,
+			username,
+			is_admin,
+			language,
+			theme,
+			timezone,
+			entry_direction,
+			entries_per_page,
+			keyboard_shortcuts,
+			show_reading_time,
+			entry_swipe,
+			gesture_nav,
+			stylesheet,
+			custom_js,
+			external_font_hosts,
+			google_id,
+			openid_connect_id,
+			display_mode,
+			entry_order,
+			default_reading_speed,
+			cjk_reading_speed,
+			default_home_page,
+			categories_sorting_order,
+			mark_read_on_view,
+			media_playback_rate,
+			block_filter_entry_rules,
+			keep_filter_entry_rules,
+			always_open_external_links,
+			open_external_links_in_new_tab,
+			NULL::timestamptz AS last_login_at,
+			false AS mark_read_on_media_player_completion
+	"
+    let arguments = [sql.text(wanted.username), sql.text(wanted.password_hash), sql.bool(wanted.is_admin), sql.text(wanted.google_id), sql.text(wanted.openid_connect_id)]
+    let user = sql.query_one<User>(query, arguments) catch { e => fail Failure { message: "store: unable to create user: ${miniflux_blood.database.reason(e, query)}" } }
+    user.settle()?
+    let category = "INSERT INTO categories (user_id, title) VALUES ($$1, $$2)"
+    let _ = sql.exec(category, [sql.int(user.id), sql.text("All")]) catch { e => fail Failure { message: "store: unable to create user default category: ${miniflux_blood.database.reason(e, category)}" } }
+    let integration = "INSERT INTO integrations (user_id) VALUES ($$1)"
+    let _ = sql.exec(integration, [sql.int(user.id)]) catch { e => fail Failure { message: "store: unable to create integration row: ${miniflux_blood.database.reason(e, integration)}" } }
+    user
+}
+
 /// Returns all users, with the times of their last logins in the time zone.
 pub fn users(zone: str) -> Vec<User> needs { sql.Db, sql.pg.Pg, std.sys.Fs } fails { Failure } {
     let query = r"
@@ -305,31 +387,111 @@ pub fn users(zone: str) -> Vec<User> needs { sql.Db, sql.pg.Pg, std.sys.Fs } fai
     users
 }
 
+/// Writes all settings of a user, and the hash of a new password if there is one. `set_admin` is for the one setting that
+/// is missing here: `user` can be older than a change of it by somebody else.
+pub fn update_user(user: User, password_hash: Option<str>) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let arguments: Vec<sql.Val> = [sql.text(user.username)]
+    if password_hash is .Some(hash) { arguments.push(sql.text(hash)) }
+    let settings: Vec<sql.Val> = [
+        sql.text(user.theme), sql.text(user.language), sql.text(user.timezone), sql.text(user.entry_direction),
+        sql.int(user.entries_per_page), sql.bool(user.keyboard_shortcuts), sql.bool(user.show_reading_time),
+        sql.bool(user.entry_swipe), sql.text(user.gesture_nav), sql.text(user.stylesheet), sql.text(user.custom_js),
+        sql.text(user.external_font_hosts), sql.text(user.google_id), sql.text(user.openid_connect_id),
+        sql.text(user.display_mode), sql.text(user.entry_order), sql.int(user.default_reading_speed),
+        sql.int(user.cjk_reading_speed), sql.text(user.default_home_page), sql.text(user.categories_sorting_order),
+        sql.bool(user.mark_read_on_view), sql.bool(user.mark_read_on_media_player_completion),
+        sql.text(user.media_playback_rate), sql.text(user.block_filter_entry_rules),
+        sql.text(user.keep_filter_entry_rules), sql.bool(user.always_open_external_links),
+        sql.bool(user.open_external_links_in_new_tab),
+        sql.int(user.id),
+    ]
+    arguments.append_move(move settings)
+    let query = if password_hash is .Some(_) { WITH_PASSWORD } else { WITHOUT_PASSWORD }
+    let _ = sql.exec(query, arguments) catch { e => fail Failure { message: "store: unable to update user: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
+priv const WITH_PASSWORD: str = r"
+			UPDATE users SET
+				username=LOWER($1),
+				password=$2,
+				theme=$3,
+				language=$4,
+				timezone=$5,
+				entry_direction=$6,
+				entries_per_page=$7,
+				keyboard_shortcuts=$8,
+				show_reading_time=$9,
+				entry_swipe=$10,
+				gesture_nav=$11,
+				stylesheet=$12,
+				custom_js=$13,
+				external_font_hosts=$14,
+				google_id=$15,
+				openid_connect_id=$16,
+				display_mode=$17,
+				entry_order=$18,
+				default_reading_speed=$19,
+				cjk_reading_speed=$20,
+				default_home_page=$21,
+				categories_sorting_order=$22,
+				mark_read_on_view=$23,
+				mark_read_on_media_player_completion=$24,
+				media_playback_rate=$25,
+				block_filter_entry_rules=$26,
+				keep_filter_entry_rules=$27,
+				always_open_external_links=$28,
+				open_external_links_in_new_tab=$29
+			WHERE
+				id=$30
+		"
+
+priv const WITHOUT_PASSWORD: str = r"
+			UPDATE users SET
+				username=LOWER($1),
+				theme=$2,
+				language=$3,
+				timezone=$4,
+				entry_direction=$5,
+				entries_per_page=$6,
+				keyboard_shortcuts=$7,
+				show_reading_time=$8,
+				entry_swipe=$9,
+				gesture_nav=$10,
+				stylesheet=$11,
+				custom_js=$12,
+				external_font_hosts=$13,
+				google_id=$14,
+				openid_connect_id=$15,
+				display_mode=$16,
+				entry_order=$17,
+				default_reading_speed=$18,
+				cjk_reading_speed=$19,
+				default_home_page=$20,
+				categories_sorting_order=$21,
+				mark_read_on_view=$22,
+				mark_read_on_media_player_completion=$23,
+				media_playback_rate=$24,
+				block_filter_entry_rules=$25,
+				keep_filter_entry_rules=$26,
+				always_open_external_links=$27,
+				open_external_links_in_new_tab=$28
+			WHERE
+				id=$29
+		"
+
+pub fn set_admin(user_id: i64, is_admin: bool) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "UPDATE users SET is_admin=$$1 WHERE id=$$2"
+    let _ = sql.exec(query, [sql.bool(is_admin), sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to update admin flag: ${miniflux_blood.database.reason(e, query)}" } }
+}
+
 /// Removes a user. The database removes what belongs to it.
 pub fn remove_user(user_id: i64) needs { sql.Db, sql.pg.Pg } fails { Failure } {
     let query = "DELETE FROM users WHERE id=$$1"
     let _ = sql.exec(query, [sql.int(user_id)]) catch { e => fail Failure { message: "store: unable to remove user #$user_id: ${miniflux_blood.database.reason(e, query)}" } }
 }
 
-@derive(sql.Row)
-pub struct NewUser { pub id: i64, pub username: str }
-
-/// Creates a user with its first category and its settings for other services.
-pub fn create_admin(username: str, password: str) -> NewUser needs { sql.Db, sql.pg.Pg, std.sys.Random } fails { Failure } {
-    let hash = miniflux_blood.bcrypt.hash(password) catch {
-        miniflux_blood.bcrypt.TooLong => fail Failure { message: "bcrypt: password length exceeds 72 bytes" },
-        std.os.Errno { .. } => fail Failure { message: "the system gives no random numbers" },
-    }
-    // One query, so that a failure leaves nothing behind.
-    let query = r"
-		WITH new_user AS (
-			INSERT INTO users (username, password, is_admin, google_id, openid_connect_id) VALUES (LOWER($1), $2, true, '', '') RETURNING id, username
-		), new_category AS (
-			INSERT INTO categories (user_id, title) SELECT id, 'All' FROM new_user
-		), new_integration AS (
-			INSERT INTO integrations (user_id) SELECT id FROM new_user
-		)
-		SELECT id, username FROM new_user
-	"
-    sql.query_one<NewUser>(query, [sql.text(username), sql.text(hash)]) catch { e => fail Failure { message: "store: unable to create user: ${miniflux_blood.database.reason(e, query)}" } }
+/// Logs the user out of the web pages everywhere.
+pub fn remove_web_sessions(user_id: i64) needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    let query = "DELETE FROM web_sessions WHERE user_id=$$1 AND id<>$$2"
+    let _ = sql.exec(query, [sql.int(user_id), sql.text("")]) catch { e => fail Failure { message: "store: unable to remove web sessions: ${miniflux_blood.database.reason(e, query)}" } }
 }

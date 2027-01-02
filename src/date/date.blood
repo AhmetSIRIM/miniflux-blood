@@ -115,6 +115,12 @@ priv fn with_long_offset(value: str) -> str {
     "${value[0..start + 1]}0${value[start + 1..value.len()]}"
 }
 
+/// Whether the text is a day such as "2025-01-31".
+pub fn is_day(text: str) -> bool {
+    let .Some(fields) = parse_layout("2006-01-02", text) else { return false }
+    fields.moment(text) is .Some(_)
+}
+
 /// The days in the 400 years after which the calendar repeats itself.
 priv const CYCLE_DAYS: i64 = 146_097
 

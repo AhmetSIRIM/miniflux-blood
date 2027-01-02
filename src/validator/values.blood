@@ -1,0 +1,98 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Changed: translated from Go to Blood.
+
+/// Says what is wrong with the values that somebody gives, in the words that Miniflux has for it in English. The API does
+/// not translate them.
+namespace miniflux_blood.validator
+
+/// The values that some settings can have. Those before and after the time zone are checked in two steps.
+priv const FIRST_CHOICES: [(str, str, str); 2] = [
+    ("theme", "light_serif light_sans_serif dark_serif dark_sans_serif system_serif system_sans_serif", "Invalid theme."),
+    (
+        "language",
+        "ar_SA de_DE el_EL en_US es_ES fi_FI fr_FR gl_ES hi_IN id_ID it_IT ja_JP ko_KR nan_Latn_pehoeji nl_NL pl_PL pt_BR ro_RO ru_RU sv_SE tr_TR uk_UA vi_VN zh_CN zh_TW",
+        "Invalid language.",
+    ),
+]
+priv const ENTRY_CHOICES: [(str, str, str); 2] = [
+    ("entry_sorting_direction", "asc desc", "Invalid entry direction."), ("entry_sorting_order", "published_at created_at", "Invalid entry order."),
+]
+priv const VIEW_CHOICES: [(str, str, str); 3] = [
+    ("categories_sorting_order", "alphabetical unread_count", "Invalid categories sorting order."),
+    ("display_mode", "fullscreen standalone minimal-ui browser", "Invalid web app display mode."),
+    ("gesture_nav", "none tap swipe", "Invalid gesture navigation."),
+]
+priv const HOME_PAGES: [(str, str, str); 1] = [("default_home_page", "unread starred history feeds categories", "Invalid default homepage!")]
+
+/// Returns the message for the first field whose value is none of those with spaces between them.
+priv fn mistake_in_choices(changes: miniflux_blood.json_input.Fields, choices: [(str, str, str)]) -> Option<str> {
+    for (field, known, mistake) in choices {
+        if changes.text(field) is .Some(value) { if !known.split(" ").contains(value) { return .Some(mistake.clone()) } }
+    }
+    .None
+}
+
+/// Whether a user can have the time zone. Miniflux halves its list until one name is left. That misses a few names that
+/// are not in order, which are no time zones for it then.
+priv fn is_time_zone(name: str) -> bool {
+    let low: u64 = 0
+    let high = TIME_ZONES.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if TIME_ZONES[middle] < name { low = middle + 1 } else { high = middle }
+    }
+    low < TIME_ZONES.len() && TIME_ZONES[low] == name
+}
+
+pub fn mistake_in_username(username: str) -> Option<str> {
+    for char in username.chars() {
+        if !miniflux_blood.text.is_letter_or_number(char) && char != '_' && char != '-' && char != '@' && char != '.' {
+            return .Some("Invalid username. Only letters, numbers, and the characters _ - @ . are allowed.")
+        }
+    }
+    .None
+}
+
+pub fn mistake_in_password(password: str) -> Option<str> { if password.len() < 6 { .Some("The password must have at least 6 characters.") } else { .None } }
+
+/// Checks the settings that a user changes, all but the name and the password, and returns the first mistake.
+pub fn mistake_in_settings(changes: miniflux_blood.json_input.Fields) -> Option<str> {
+    if mistake_in_choices(changes, FIRST_CHOICES) is .Some(mistake) { return .Some(mistake) }
+    if changes.text("timezone") is .Some(zone) { if !is_time_zone(zone) { return .Some("Invalid timezone.") } }
+    if mistake_in_choices(changes, ENTRY_CHOICES) is .Some(mistake) { return .Some(mistake) }
+    if changes.whole("entries_per_page") is .Some(count) { if count < 1 || count > 1000 { return .Some("The number of entries per page is not valid.") } }
+    if mistake_in_choices(changes, VIEW_CHOICES) is .Some(mistake) { return .Some(mistake) }
+    for field in ["default_reading_speed", "cjk_reading_speed"] {
+        if changes.whole(field) is .Some(speed) { if speed <= 0 { return .Some("The reading speeds must be positive integers.") } }
+    }
+    if mistake_in_choices(changes, HOME_PAGES) is .Some(mistake) { return .Some(mistake) }
+    if changes.fraction("media_playback_rate") is .Some(rate) { if rate < 0.25 || rate > 4.0 { return .Some("Playback speed is out of range") } }
+    for (field, kind) in [("block_filter_entry_rules", "Block"), ("keep_filter_entry_rules", "Keep")] {
+        if mistake_in_rules(changes.text(field) ?? "", kind) is .Some(mistake) { return .Some(mistake) }
+    }
+    if changes.text("external_font_hosts") is .Some(hosts) {
+        for host in miniflux_blood.text.trim(hosts).split(" ") { if !is_domain(host) { return .Some("Invalid domain list. Please provide a space separated list of domains.") } }
+    }
+    .None
+}
+
+/// Whether the text is a name of the domain name system with at least two parts, of which the last one has only letters.
+priv fn is_domain(text: str) -> bool {
+    let name = miniflux_blood.text.lower(text)
+    let parts = name.split(".")
+    if name.len() > 253 || parts.len() < 2 { return false }
+    for at in 0..parts.len() {
+        let part = parts[at].clone()
+        let is_last = at == parts.len() - 1
+        // The pattern of Miniflux has no limit for the size of the last one.
+        if part == "" || (!is_last && part.len() > 63) || (is_last && part.len() < 2) { return false }
+        for i in 0..part.len() {
+            let byte = part.byte(i)
+            let is_letter = byte >= 'a' && byte <= 'z'
+            let is_inner = i > 0 && i < part.len() - 1
+            if !is_letter && (is_last || !((byte >= '0' && byte <= '9') || (byte == '-' && is_inner))) { return false }
+        }
+    }
+    true
+}

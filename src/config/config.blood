@@ -24,6 +24,8 @@ pub struct Config {
     pub logs_to_output: bool = false,
     pub maintenance_message: str = "Miniflux is currently under maintenance",
     pub is_in_maintenance: bool = false,
+    /// The largest body of a request in bytes.
+    pub max_body: u64 = 15_728_640,
     pub runs_migrations: bool = false,
     pub timeout_seconds: u64 = 300,
 }
@@ -75,8 +77,7 @@ priv fn read(mut config: Config, mut rest: Rest, name: str, value: str) needs { 
         "DISABLE_HSTS" => config.disables_hsts = is_on(name, value, config.disables_hsts)?,
         "DISABLE_LOCAL_AUTH" => config.disables_local_auth = is_on(name, value, config.disables_local_auth)?,
         "HTTPS" => config.is_https = is_on(name, value, config.is_https)?,
-        // No page reads a body, so there is nothing else to do with it.
-        "HTTP_SERVER_MAX_BODY_SIZE" => { let _ = at_least_one(name, value)? },
+        "HTTP_SERVER_MAX_BODY_SIZE" => config.max_body = std.u64.saturating_mul(at_least_one(name, value)?, 1024 * 1024),
         "HTTP_SERVER_TIMEOUT" => config.timeout_seconds = at_least_one(name, value)?,
         "LISTEN_ADDR" => config.listen_addresses = if value == "" { config.listen_addresses.clone() } else { list(value) },
         "LOG_LEVEL" => config.log_level = level(choice(name, value, ["debug", "info", "warning", "error"])?),
