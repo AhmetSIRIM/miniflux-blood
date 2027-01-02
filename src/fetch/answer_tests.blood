@@ -34,7 +34,7 @@ test "the server can ask for a pause in seconds or with a date" {
         assert start == 0
         for (value, expected) in [
             ("", 0i64), ("42", 42), ("-42", -42), ("Thu, 01 Jan 1970 00:00:42 GMT", 42), ("Thu, 01 Jan 1970 00:00:42 PST", 42), ("1 minute", 0), ("42.5", 0), ("Thursday, 01-Jan-70 00:00:42 GMT", 0), ("99999999999999999999", 0),
-        ] { assert seen(429, [("Retry-After", value.clone())], |answer: Answer| { provide { std.sys.Clock.Fixed } { answer.retry_delay() } })? == expected * SECOND_NS }
+        ] { assert seen(429, [("Retry-After", value.clone())], |answer: Answer| { provide { std.sys.Clock.Fixed } { answer.retry_delay(miniflux_blood.date.LocalZone.utc()) } })? == expected * SECOND_NS }
     }
 }
 
@@ -44,7 +44,7 @@ test "the time that a document stays new is in two headers" {
             assert seen(200, [("Cache-Control", value.clone())], |answer: Answer| answer.max_age())? == expected * SECOND_NS
         }
         for (value, expected) in [("", 0i64), ("0", 0), ("invalid-date", 0), ("Thu, 01 Jan 1970 00:09:59 GMT", 10), ("Thu, 01 Jan 1970 00:10:00 GMT", 11), ("Wed, 31 Dec 1969 23:59:30 GMT", 1), ("Wed, 31 Dec 1969 23:50:00 GMT", -9)] {
-            assert seen(200, [("Expires", value.clone())], |answer: Answer| { provide { std.sys.Clock.Fixed } { answer.expires_in() } })? == expected * MINUTE_NS
+            assert seen(200, [("Expires", value.clone())], |answer: Answer| { provide { std.sys.Clock.Fixed } { answer.expires_in(miniflux_blood.date.LocalZone.utc()) } })? == expected * MINUTE_NS
         }
     }
 }

@@ -118,12 +118,14 @@ priv fn with_long_offset(value: str) -> str {
 /// Reads a day such as "2025-01-31", and returns its start in UTC.
 pub fn day(text: str) -> Option<Moment> { parse_layout("2006-01-02", text)?.moment(text) }
 
-/// Reads the date of a header such as Expires, in the only form that Miniflux knows there. Names of time zones other than
-/// "GMT" count like it.
-pub fn in_header(text: str) -> Option<Moment> {
+/// Reads the date of a header such as Expires, in the only form that Miniflux knows there. A name such as "EST" counts as the
+/// time zone of the computer has it, and like "GMT" if that one does not have it. So does "GMT+3".
+pub fn in_header(text: str, local: LocalZone) -> Option<Moment> {
     let fields = parse_layout("Mon, 02 Jan 2006 15:04:05 MST", text)?
-    fields.zone = ""
-    fields.moment(text)
+    let zone = move std.mem.replace(mut fields.zone, "")
+    let moment = fields.moment(text)?
+    if !fields.is_utc { moment.seconds -= local.offset_of(zone, moment.seconds) ?? 0 }
+    .Some(moment)
 }
 
 /// Returns how many nanoseconds the time comes after the other one, or the most that fit if they are far apart.

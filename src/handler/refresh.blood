@@ -66,7 +66,7 @@ priv fn refresh(
     }
     let answer = miniflux_blood.fetch.open(refreshed.feed_url, options, config.fetching) catch { e => { warn_about_answer(refreshed, e); fail mistake_of(e) } }
     if answer.is_rate_limited() {
-        let delay = answer.retry_delay()
+        let delay = answer.retry_delay(config.local_zone)
         let wait = interval(config.polling, weekly_entries, delay)
         refreshed.next_check_at = miniflux_blood.date.Moment.of(std.sys.Clock.wall()).after(wait)
         std.Log.warn("Feed is rate limited", [
@@ -86,7 +86,7 @@ priv fn refresh(
     if ignores_cache || answer.is_modified(feed.values.etag_header, feed.values.last_modified_header) {
         std.Log.debug("Feed modified", [.Int("user_id", user_id), .Int("feed_id", feed_id), .Str("etag_header", feed.values.etag_header), .Str("last_modified_header", feed.values.last_modified_header)])
         cache = miniflux_blood.storage.CacheHeaders { etag: answer.etag(), last_modified: answer.last_modified() }
-        let (max_age, expires_in) = (answer.max_age(), answer.expires_in())
+        let (max_age, expires_in) = (answer.max_age(), answer.expires_in(config.local_zone))
         let document = miniflux_blood.fetch.Document { address: answer.address.clone(), etag: [], last_modified: [], content: answer.read(config.fetching.max_bytes) catch { e => { std.Log.warn("Unable to fetch feed", [.Str("feed_url", address), .Str("error", e.describe())]); fail mistake_of(e) } } }
         let known = Addresses { feed_url: refreshed.feed_url.clone(), site_url: if feed.values.site_url == "" { refreshed.feed_url.clone() } else { feed.values.site_url.clone() } }
         let reading = Reading.new(move document, user_id, processing_of(user, settings, config.videos), .Some(known)) catch { e => fail Mistake { error: e } }

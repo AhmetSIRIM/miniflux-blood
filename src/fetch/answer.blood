@@ -62,10 +62,10 @@ priv const SECOND_NS: i64 = 1_000_000_000
 priv const MINUTE_NS: i64 = 60_000_000_000
 
 /// How many nanoseconds the server wants to have no request, or 0.
-pub fn Answer.retry_delay(answer: Answer) -> i64 needs { std.sys.Clock } {
+pub fn Answer.retry_delay(answer: Answer, local: miniflux_blood.date.LocalZone) -> i64 needs { std.sys.Clock } {
     let value = first_value(answer.headers, "Retry-After")
     if miniflux_blood.text.integer(value) is .Some(seconds) { return seconds.wrapping_mul(SECOND_NS) }
-    let .Some(end) = miniflux_blood.date.in_header(value) else { return 0 }
+    let .Some(end) = miniflux_blood.date.in_header(value, local) else { return 0 }
     let rest = end.since(miniflux_blood.date.Moment.of(std.sys.Clock.wall()))
     rest - rest % SECOND_NS
 }
@@ -80,8 +80,8 @@ pub fn Answer.max_age(answer: Answer) -> i64 {
 }
 
 /// The same by the header Expires, in full minutes with the one that has begun.
-pub fn Answer.expires_in(answer: Answer) -> i64 needs { std.sys.Clock } {
-    let .Some(end) = miniflux_blood.date.in_header(first_value(answer.headers, "Expires")) else { return 0 }
+pub fn Answer.expires_in(answer: Answer, local: miniflux_blood.date.LocalZone) -> i64 needs { std.sys.Clock } {
+    let .Some(end) = miniflux_blood.date.in_header(first_value(answer.headers, "Expires"), local) else { return 0 }
     let rest = end.since(miniflux_blood.date.Moment.of(std.sys.Clock.wall()))
     (rest - rest % MINUTE_NS).wrapping_add(MINUTE_NS)
 }

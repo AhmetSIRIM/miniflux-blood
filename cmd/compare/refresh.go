@@ -18,8 +18,9 @@ type told struct {
 	status  int
 	headers map[string]string
 	body    string
-	// after says how many seconds from now the headers with a date are.
+	// after says how many seconds from now the headers with a date are, with zone as the name of the time zone if it has one.
 	after map[string]int
+	zone  string
 	// isStrict says that the server answers with 304 to a client that knows the same ETag or date.
 	isStrict bool
 	// wait is how long the server needs. While it does, it counts who waits for it.
@@ -35,7 +36,11 @@ func (t *told) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header()[http.CanonicalHeaderKey(name)] = []string{value}
 	}
 	for name, seconds := range t.after {
-		w.Header().Set(name, time.Now().UTC().Add(time.Duration(seconds)*time.Second).Format(http.TimeFormat))
+		date := time.Now().UTC().Add(time.Duration(seconds) * time.Second).Format(http.TimeFormat)
+		if t.zone != "" {
+			date = strings.Replace(date, "GMT", t.zone, 1)
+		}
+		w.Header().Set(name, date)
 	}
 	status := t.status
 	knows := func(header, known string) bool {
@@ -103,6 +108,8 @@ func (f *feedServer) refreshes() []setting {
 		{name: "time of the next refresh, other limits", variables: environment("SCHEDULER_ROUND_ROBIN_MIN_INTERVAL=7", "SCHEDULER_ROUND_ROBIN_MAX_INTERVAL=90"), prepared: prepared, exchanges: f.nextRefreshes()},
 		{name: "time of the next refresh by entries", variables: frequency(), prepared: prepared, exchanges: f.nextRefreshes()},
 		{name: "time of the next refresh by entries, other limits", variables: frequency("SCHEDULER_ENTRY_FREQUENCY_MIN_INTERVAL=30", "SCHEDULER_ENTRY_FREQUENCY_MAX_INTERVAL=300", "SCHEDULER_ENTRY_FREQUENCY_FACTOR=3"), prepared: prepared, exchanges: f.nextRefreshes()},
+		{name: "time of the next refresh in New York", variables: environment("TZ=America/New_York", "SCHEDULER_ROUND_ROBIN_MIN_INTERVAL=1", "SCHEDULER_ROUND_ROBIN_MAX_INTERVAL=9999"), prepared: prepared, exchanges: f.refreshesWithTimeZones()},
+		{name: "time of the next refresh in Istanbul", variables: environment("TZ=Europe/Istanbul", "SCHEDULER_ROUND_ROBIN_MIN_INTERVAL=1", "SCHEDULER_ROUND_ROBIN_MAX_INTERVAL=9999"), prepared: prepared, exchanges: f.refreshesWithTimeZones()},
 		{name: "refreshes of feeds in parts", variables: environment("HTTP_CLIENT_MAX_BODY_SIZE=15"), prepared: prepared, exchanges: f.feedsInParts()},
 		{name: "refreshes without private networks", variables: environment("FETCHER_ALLOW_PRIVATE_NETWORKS=0"), prepared: prepared, exchanges: []exchange{
 			{name: "this computer", request: refresh(8301, ""), allows: deadServer},
@@ -346,6 +353,17 @@ func (f *feedServer) nextRefreshes() []exchange {
 	}
 	r.add("entries at the same time", 8301, &told{body: rss("")})
 	r.change("UPDATE entries SET published_at = now()")
+	return r.exchanges
+}
+
+// refreshesWithTimeZones has dates with the names that the time zones of the settings have for their times, and with others.
+func (f *feedServer) refreshesWithTimeZones() []exchange {
+	r := &refreshing{server: f}
+	const day = 24*3600 + 30
+	for _, zone := range []string{"GMT", "UTC", "EST", "EDT", "EWT", "LMT", "EET", "EEST", "+03", "+04", "+3", "-05", "PST", "GMT+3", "GMT-10", "GMT+", "GMT+24", "est", "EXAMPLE"} {
+		r.add("Expires in "+zone, 8301, &told{after: map[string]int{"Expires": day}, zone: zone, body: rss("")})
+		r.add("a pause until a time in "+zone, 8301, &told{status: http.StatusTooManyRequests, after: map[string]int{"Retry-After": day}, zone: zone})
+	}
 	return r.exchanges
 }
 

@@ -34,6 +34,7 @@ pub struct Config {
     pub timeout_seconds: u64 = 300,
     pub videos: VideoSettings = VideoSettings {},
     pub polling: PollingSettings = PollingSettings {},
+    pub local_zone: miniflux_blood.date.LocalZone = miniflux_blood.date.LocalZone.utc(),
 }
 
 /// When and how the feeds are refreshed. The intervals are in minutes.
@@ -104,6 +105,7 @@ pub fn Config.from_environment() -> Config needs { std.sys.Env, std.sys.Fs } fai
     let proxies = miniflux_blood.fetch.Proxies.from_environment()
     config.fetching.proxies.takes_http = proxies.takes_http
     config.fetching.proxies.takes_https = proxies.takes_https
+    config.local_zone = miniflux_blood.date.LocalZone.load()
     config
 }
 
