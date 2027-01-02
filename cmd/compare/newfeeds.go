@@ -39,6 +39,8 @@ type feedServer struct {
 	connections atomic.Int64
 	// manyRead counts how often a program has read the feed with many entries.
 	manyRead atomic.Int64
+	// told is what the addresses answer whose content changes.
+	told atomic.Pointer[told]
 	// stop ends the answers that would never end.
 	stop chan struct{}
 }
@@ -153,6 +155,7 @@ func serveFeeds(port, securePort int) (*feedServer, error) {
 
 func (f *feedServer) addPages(mux *http.ServeMux) {
 	page := func(path string, handler http.HandlerFunc) { mux.HandleFunc("/new/"+path, handler) }
+	page("told/", func(w http.ResponseWriter, r *http.Request) { f.told.Load().ServeHTTP(w, r) })
 	full := []byte(fullFeed())
 	page("full", func(w http.ResponseWriter, _ *http.Request) { w.Write(full) })
 	// Gives what the request says back as the title, which then is in the database.
@@ -223,6 +226,12 @@ func (f *feedServer) addPages(mux *http.ServeMux) {
 		w.Header().Set("Retry-After", "120")
 		w.WriteHeader(code)
 		w.Write([]byte(shortFeed))
+	})
+	page("half", func(w http.ResponseWriter, _ *http.Request) {
+		if connection, _, err := http.NewResponseController(w).Hijack(); err == nil {
+			connection.Write([]byte("HTTP/1.1 200 OK\r\nContent-"))
+			connection.Close()
+		}
 	})
 	page("text/{text...}", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(r.PathValue("text"))) })
 	// Answers only after every client has gone.
@@ -717,23 +726,29 @@ func checkLongRequests(s *side, feeds *feedServer) error {
 	return checkStopWhileFetching(s, feeds)
 }
 
+// slowRules take long for each entry of the feed with many.
+func slowRules() string {
+	var rules strings.Builder
+	for number := range 4000 {
+		fmt.Fprintf(&rules, "EntryContent=x[xy ]{30}[ab][cd]|q%d\n", number)
+	}
+	return rules.String()
+}
+
 // checkLongCalculations lets one user send more feeds with many entries and rules than can be worked on at once. Somebody
 // else still gets a feed at once.
 func checkLongCalculations(s *side, feeds *feedServer) error {
 	if err := s.start([]string{"FETCHER_ALLOW_PRIVATE_NETWORKS=1"}); err != nil {
 		return err
 	}
-	var rules strings.Builder
-	for number := range 4000 {
-		fmt.Fprintf(&rules, "EntryContent=x[xy ]{30}[ab][cd]|q%d\n", number)
-	}
+	rules := slowRules()
 	// A quarter of the processors can do such work at once.
 	each := max(4, runtime.NumCPU()/4+1)
 	before := feeds.manyRead.Load()
 	done := make(chan error, each)
 	for number := range each {
 		go func() {
-			_, err := s.ask("POST", send("POST", "/v1/feeds", `{"feed_url":`+inJSON(feeds.at(fmt.Sprintf("/new/many?%d", number)))+`,"block_filter_entry_rules":`+inJSON(rules.String())+`}`, adderKey))
+			_, err := s.ask("POST", send("POST", "/v1/feeds", `{"feed_url":`+inJSON(feeds.at(fmt.Sprintf("/new/many?%d", number)))+`,"block_filter_entry_rules":`+inJSON(rules)+`}`, adderKey))
 			done <- err
 		}()
 	}
