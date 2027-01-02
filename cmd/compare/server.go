@@ -840,7 +840,7 @@ func compareWithBrokenDatabase(admin *sql.DB, sides []*side, count func(name, di
 		{name: "feeds", request: get("/v1/feeds", byKey), differs: serverError},
 		{name: "feed", request: get("/v1/feeds/1", byKey), differs: serverError},
 		{name: "feeds of a category", request: get("/v1/categories/1/feeds", byKey), differs: serverError},
-		{name: "change of a feed", request: send("PUT", "/v1/feeds/1", `{"feed_url":"https://user:secret@example.org/","password":"secret"}`, byKey), differs: serverError},
+		{name: "change of a feed", request: send("PUT", "/v1/feeds/1", `{"feed_url":"https://example.org/new","password":"secret"}`, byKey), differs: serverError},
 		{name: "counters", request: get("/v1/feeds/counters", byKey), differs: serverError},
 		{name: "feed marked as read", request: bare("PUT", "/v1/feeds/1/mark-all-as-read", byKey), differs: serverError},
 		{name: "feed removed", request: bare("DELETE", "/v1/feeds/1", byKey), differs: serverError},
@@ -959,7 +959,7 @@ func differencesInLines(expected, actual []string) []string {
 	expected, actual = comparable(expected), comparable(actual)
 	// Our program does not know the address of a client, and may not claim to.
 	for at, line := range expected {
-		expected[at] = clientAddress.ReplaceAllString(line, `client_ip=""`)
+		expected[at] = failedChange.ReplaceAllString(clientAddress.ReplaceAllString(line, `client_ip=""`), "$1:")
 	}
 	var out []string
 	for at := range max(len(expected), len(actual)) {
@@ -985,6 +985,9 @@ const (
 var otherLines = regexp.MustCompile(`^level=DEBUG msg="(?:Starting background scheduler|Worker started|Worker pool shut down|Shutting down worker pool)|^level=ERROR msg="store: unable to fetch user: driver: bad connection"$`)
 
 var clientAddress = regexp.MustCompile(`\bclient_ip=\S+`)
+
+// Our line about a feed that could not be changed has its number, and not its address as well.
+var failedChange = regexp.MustCompile(`(unable to update feed #\d+) \([^ ]*\):`)
 
 var executionTime = regexp.MustCompile(`^(.* request\.execution_time=)(\S+)$`)
 

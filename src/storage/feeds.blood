@@ -269,7 +269,7 @@ pub fn update_feed(feed: Feed) needs { sql.Db, sql.pg.Pg } fails { Failure } {
         sql.text(values.gotify_token), sql.int(values.id), sql.int(values.user_id),
     ]
     let _ = sql.exec(UPDATE, arguments) catch {
-        e => fail Failure { message: "store: unable to update feed #${values.id} (${values.feed_url}): ${miniflux_blood.database.reason(e, UPDATE)}" },
+        e => fail Failure { message: "store: unable to update feed #${values.id}: ${miniflux_blood.database.reason(e, UPDATE)}" },
     }
 }
 

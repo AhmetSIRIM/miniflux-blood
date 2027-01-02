@@ -96,5 +96,6 @@ What this program does differently from Miniflux in the parts that it covers, an
 | An answer of the API with the status 500 does not say why. The log does. | The pool of Blood does not say which query an error belongs to, so a client could get the message about a query of another one. | [#2528](https://github.com/anomalyco/blood/issues/2528) |
 | If a column has a value that no program can read, such as an icon whose `external_id` is `NULL`, the log only says that there is one. Miniflux names the column. | The PostgreSQL client of Blood does not say which column it is. | |
 | With a very large `DATABASE_MAX_CONNS`, fewer requests than that use the database at once. The others wait. | Each of them needs a thread, and Blood has a limit for these. | |
+| If a change of a feed cannot be stored, the log names the feed by its number, and not by its address as well. | The number is enough to find it. | |
 | If the database fails during a login with a password, or the time of a login cannot be stored, the log says why. | Miniflux does not tell. | |
 | SIGHUP is only noted in the log. | It makes Miniflux read its certificates again, and there are none. | |

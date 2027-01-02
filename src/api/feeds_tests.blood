@@ -187,10 +187,11 @@ test "a feed that is gone after its change is null" {
 }
 
 test "a failure shows none of the secrets of a feed" {
-    for body in ["{", "{}", r#"{"password":"new secret","cookie":"new secret","proxy_url":"new secret"}"#, r#"{"password":"new secret","username":1}"#] {
+    for body in ["{", "{}", r#"{"password":"new secret","cookie":"new secret","proxy_url":"new secret"}"#, r#"{"password":"new secret","username":1}"#, r#"{"feed_url":"https://ada:secret@example.org/"}"#] {
         provide { sql.Recorder(.Postgres), StubPg, std.Log.Sim, std.sys.Random.Fixed } {
             let rows = row_of_feed(7)
             for name in ["username", "password", "cookie", "proxy_url", "gotify_token", "webhook_url", "apprise_service_urls"] { rows = changed(rows, name, sql.text("old secret")) }
+            rows = changed(rows, "feed_url", sql.text("https://ada:secret@example.org/feed"))
             sql.RecorderCtrl.push_exec(1)
             sql.RecorderCtrl.push_exec(1)
             sql.RecorderCtrl.push_exec_err(.Connection)
