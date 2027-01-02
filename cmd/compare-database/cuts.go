@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/AhmetSIRIM/miniflux-blood/cmd/internal/programs"
 )
 
 // cut is a moment in the middle of a migration. The lock makes the migration wait there.
@@ -73,9 +74,7 @@ func (c *comparison) compareCuts() error {
 
 // stop starts a migration, waits until the lock holds it, and ends it.
 func (c *comparison) stop(program, name, lock, way string) (outcome, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), patience)
-	defer cancel()
-	holder := c.tool(ctx, "psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-d", c.prefix+name)
+	holder := c.tool("psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-d", c.prefix+name)
 	input, err := holder.StdinPipe()
 	if err != nil {
 		return outcome{}, err
@@ -84,41 +83,46 @@ func (c *comparison) stop(program, name, lock, way string) (outcome, error) {
 	if err != nil {
 		return outcome{}, err
 	}
-	if err := holder.Start(); err != nil {
+	// Every wait below has an end of its own, and the lock only has to be there until then.
+	holding, err := programs.Start(holder, func() string { return "psql" })
+	if err != nil {
 		return outcome{}, err
 	}
 	defer func() {
 		input.Close()
-		holder.Wait()
+		holding.Kill()
+		holding.Wait()
 	}()
 	fmt.Fprintf(input, "BEGIN; %s; SELECT 'locked';\n", lock)
 	if line, err := bufio.NewReader(output).ReadString('\n'); err != nil || strings.TrimSpace(line) != "locked" {
 		return outcome{}, fmt.Errorf("the lock is refused: %q, %w", line, err)
 	}
 
-	migration := exec.CommandContext(ctx, program, "-migrate")
+	migration := exec.Command(program, "-migrate")
 	migration.Env = append(os.Environ(), "DATABASE_URL="+c.addressOf(name))
 	var messages strings.Builder
 	migration.Stdout, migration.Stderr = &messages, &messages
-	if err := migration.Start(); err != nil {
+	migrating, err := programs.Start(migration, func() string { return program })
+	if err != nil {
 		return outcome{}, err
 	}
 	waiting := "FROM pg_stat_activity WHERE datname = '" + c.prefix + name + "' AND wait_event_type = 'Lock'"
 	if err := c.waitFor("SELECT count(*) "+waiting, "1"); err != nil {
-		migration.Process.Kill()
-		migration.Wait()
+		migrating.Kill()
+		migrating.Wait()
 		return outcome{}, err
 	}
 	if way == "program" {
-		err = migration.Process.Kill()
+		migrating.Kill()
 	} else {
-		_, err = c.manage("SELECT pg_terminate_backend(pid) " + waiting)
+		if _, err := c.manage("SELECT pg_terminate_backend(pid) " + waiting); err != nil {
+			migrating.Kill()
+			migrating.Wait()
+			return outcome{}, err
+		}
 	}
 	// The end of a stopped program is always an error, and its code says which one.
-	migration.Wait()
-	if err != nil {
-		return outcome{}, err
-	}
+	migrating.Wait()
 	fmt.Fprintln(input, "ROLLBACK;")
 	input.Close()
 	// The server only sees that a program is gone when it writes to it.
@@ -172,12 +176,13 @@ func (c *comparison) compareRandomCuts(rounds int, seed uint64) error {
 			}
 			command := exec.Command(program, "-migrate")
 			command.Env = append(os.Environ(), "DATABASE_URL="+c.addressOf("cut"))
-			if err := command.Start(); err != nil {
+			migrating, err := programs.Start(command, func() string { return program })
+			if err != nil {
 				return err
 			}
 			time.Sleep(random.N(whole))
-			command.Process.Kill()
-			command.Wait()
+			migrating.Kill()
+			migrating.Wait()
 			if err := c.waitFor("SELECT count(*) FROM pg_stat_activity WHERE datname = '"+c.prefix+"cut'", "0"); err != nil {
 				return err
 			}

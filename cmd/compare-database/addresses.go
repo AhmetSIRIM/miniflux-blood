@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -20,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/AhmetSIRIM/miniflux-blood/cmd/internal/programs"
 )
 
 // secret, or its start, is a part of every password here. No message may show it. It is
@@ -385,15 +386,16 @@ func (c *comparison) compareWaiting(listen string) error {
 					// The machine can be slow, so a program may take longer than it should.
 					limit = try.waits + slack
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), limit)
-				defer cancel()
-				command := exec.CommandContext(ctx, program, "-migrate")
+				command := exec.Command(program, "-migrate")
 				command.Env = []string{"DATABASE_URL=host=127.0.0.1 port=" + port + " user=ada password=x sslmode=disable " + try.setting}
+				var message strings.Builder
+				command.Stdout, command.Stderr = &message, &message
 				start := time.Now()
-				message, _ := command.CombinedOutput()
-				waited, isOver := time.Since(start), ctx.Err() == nil
+				err := programs.Run(command, limit, func() string { return program })
+				_, hasCode := errors.AsType[*exec.ExitError](err)
+				waited, isOver := time.Since(start), err == nil || hasCode
 				if isOver != (try.waits > 0) || waited < try.waits || isOver && command.ProcessState.ExitCode() != 1 {
-					c.report("%s with %q and a silent server: after %s, %v: %s", program, try.setting, waited, command.ProcessState, message)
+					c.report("%s with %q and a silent server: after %s, %v: %s", program, try.setting, waited, command.ProcessState, message.String())
 				}
 			})
 		}

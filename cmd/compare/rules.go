@@ -17,6 +17,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/AhmetSIRIM/miniflux-blood/cmd/internal/programs"
 )
 
 // patternCase is a pattern of a rule, what comes in its place, and texts to look at.
@@ -206,7 +208,7 @@ func answersOf[Result, Case any](program, kind string, cases []Case, limit time.
 	command.Env = append(os.Environ(), "YOUTUBE_EMBED_URL_OVERRIDE=https://videos.example/$1?a=", "INVIDIOUS_INSTANCE=invidious.example")
 	command.Stdin, command.Stdout, command.Stderr = &input, &output, &messages
 	place := func() string { return fmt.Sprintf("seed %d, case %d of the %s", caseSeed, output.count()+1, kind) }
-	if err := runProgram(command, limit, place); err != nil {
+	if err := programs.Run(command, limit, place); err != nil {
 		text := messages.text.String()
 		if output.isFull || messages.isFull {
 			err = fmt.Errorf("%s: it writes more than %d MiB: %w", place(), maxOutput>>20, err)
