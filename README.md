@@ -38,6 +38,10 @@ curl -u ada:secret123 http://127.0.0.1:8080/v1/me
 
 It has no TLS, so put it behind a proxy that has if others can reach it.
 
+After many large answers at the same time, such as lists of thousands of feeds, the server keeps a lot of memory for the
+next ones. On Linux with glibc, `MALLOC_MMAP_THRESHOLD_=131072` in the environment makes that less. What it does to the
+speed is not measured.
+
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `DATABASE_URL` | The database, as a URL or as pairs such as `user=ada dbname=miniflux`. `PGPASSWORD` and the other variables of PostgreSQL fill in what it leaves out. | the one of Miniflux |
