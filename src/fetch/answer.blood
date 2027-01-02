@@ -35,10 +35,10 @@ pub fn Answer.mistake(answer: Answer) -> Option<Error> {
     if answer.status == 204 || (answer.status != 304 && has_no_content(answer.headers)) { .Some(.Empty) } else { .None }
 }
 
-/// Whether the server says that no content follows. Content in pieces has its length in them, which counts more.
+/// Whether the server says that no content follows. The client refuses an answer that has pieces and a length as well.
 priv fn has_no_content(headers: http.ClientHeaders) -> bool {
     let length: Option<u64> = try std.num.parse_u64(miniflux_blood.text.trim(first_value(headers, "Content-Length")))
-    length == .Some(0) && first_value(headers, "Transfer-Encoding") == ""
+    length == .Some(0)
 }
 
 /// Whether the answer only wants to find out if a person asks.

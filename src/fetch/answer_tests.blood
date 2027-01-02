@@ -51,10 +51,10 @@ test "the time that a document stays new is in two headers" {
 
 test "an answer without content is known before the content comes, but one that says that nothing has changed is none" {
     provide { std.sys.Host } {
-        for (status, length, encoding, is_empty) in [
-            (200u16, "0", "", true), (200, "00", "", true), (200, "10", "", false), (200, "", "", false), (200, "0", "chunked", false), (204, "", "", true), (304, "0", "", false), (304, "", "", false),
+        for (status, length, is_empty) in [
+            (200u16, "0", true), (200, "00", true), (200, "10", false), (200, "", false), (204, "", true), (304, "0", false), (304, "", false),
         ] {
-            assert (seen(status, [("Content-Length", length.clone()), ("Transfer-Encoding", encoding.clone())], |answer: Answer| answer.mistake())? is .Some(.Empty)) == is_empty
+            assert (seen(status, [("Content-Length", length.clone())], |answer: Answer| answer.mistake())? is .Some(.Empty)) == is_empty
         }
     }
 }
