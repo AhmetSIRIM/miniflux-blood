@@ -60,9 +60,25 @@ priv const MAX_INPUT: u64 = 1_000_000_000
 priv struct Failure { message: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        try { answer()?; 0 } catch { Failure { message } => { std.sys.Stdio.eprintln(message); 1 } }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run()?; 0 } catch { Failure { message } => { std.sys.Stdio.eprintln(message); 1 } }
     }
+}
+
+/// Answers as long as the program in `COMPARISON_PARENT` runs, so that this one does not calculate for nobody.
+priv fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Failure } {
+    let .Some(parent) = std.sys.Env.var("COMPARISON_PARENT") else { return answer()? }
+    let parent = std.num.parse_u64(parent) catch { _ => fail Failure { message: "COMPARISON_PARENT is no number" } }
+    scope {
+        let watch = fork { end_with(parent) }
+        defer watch.cancel()
+        answer()?
+    }
+}
+
+priv fn end_with(parent: u64) needs { std.sys.Process, std.tasks.Tasks } {
+    while (try std.sys.Process.kill(parent, 0)) is .Ok(_) { std.tasks.sleep(std.time.millis(200)) catch { std.tasks.Cancelled { .. } => return } }
+    std.sys.Process.exit(3)
 }
 
 priv fn answer() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Failure } {

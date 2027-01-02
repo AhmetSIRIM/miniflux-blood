@@ -78,6 +78,7 @@ func main() {
 		cli.Parse()
 		return
 	}
+	go endWithParent()
 	if len(os.Args) == 3 && os.Args[1] == "migrate-to" {
 		if err := migrateTo(os.Args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -113,6 +114,15 @@ func main() {
 	if err := encoder.Encode(result); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+}
+
+// endWithParent ends this program when the one that started it is gone, so that it does not calculate for nobody.
+func endWithParent() {
+	for parent := os.Getppid(); ; time.Sleep(200 * time.Millisecond) {
+		if os.Getppid() != parent {
+			os.Exit(3)
+		}
 	}
 }
 

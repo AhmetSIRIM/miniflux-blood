@@ -63,6 +63,7 @@ type ruleEntry struct {
 // compareRules gives patterns, and entries with rules, to the program of src/comparison. The package regexp, which
 // Miniflux uses, says what the patterns find, and Miniflux itself what the rules do.
 func compareRules(ours, theirs string, seed uint64) error {
+	caseSeed = seed
 	random := ruleRandom{rand.New(rand.NewPCG(seed, 1))}
 	patterns := slices.Concat(fixedPatterns, groupPatterns(), casePatterns(), largePatterns())
 	for range 100_000 {
@@ -124,9 +125,13 @@ func compareRules(ours, theirs string, seed uint64) error {
 	return nil
 }
 
+// caseSeed has made the cases.
+var caseSeed uint64
+
 // answersOf gives each case to a program as a line, and reads a line for each result.
 func answersOf[Result, Case any](program, kind string, cases []Case) ([]Result, error) {
-	var input, output, messages bytes.Buffer
+	var input bytes.Buffer
+	var output, messages lineCounter
 	encoder := json.NewEncoder(&input)
 	for _, item := range cases {
 		if err := encoder.Encode(item); err != nil {
@@ -135,11 +140,12 @@ func answersOf[Result, Case any](program, kind string, cases []Case) ([]Result, 
 	}
 	command := exec.Command(program, kind)
 	command.Stdin, command.Stdout, command.Stderr = &input, &output, &messages
-	if err := command.Run(); err != nil {
-		text := messages.String()
+	place := func() string { return fmt.Sprintf("seed %d, case %d of the %s", caseSeed, output.count()+1, kind) }
+	if err := runProgram(command, 5*time.Minute, place); err != nil {
+		text := messages.text.String()
 		return nil, fmt.Errorf("%s %s: %w: %s", program, kind, err, text[max(0, len(text)-2000):])
 	}
-	decoder := json.NewDecoder(&output)
+	decoder := json.NewDecoder(&output.text)
 	results := make([]Result, len(cases))
 	for i := range results {
 		if err := decoder.Decode(&results[i]); err != nil {
