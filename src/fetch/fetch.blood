@@ -5,166 +5,312 @@
 /// Gets documents from other servers, in the way that Go and Miniflux do.
 namespace miniflux_blood.fetch
 
+/// What a user can set for the requests of one feed. It holds secrets, so it has no `Show`.
+pub struct Options {
+    /// Takes the place of the one in `Settings`, unless it is empty.
+    pub user_agent: str = "",
+    /// Goes to the server in the address of the feed, and to those that `may_get_secrets` allows after a redirect.
+    pub cookie: str = "",
+    /// Only counts together with a password. Goes to the same servers as the cookie.
+    pub username: str = "",
+    pub password: str = "",
+    /// The proxy that the user names for this feed.
+    pub proxy_url: str = "",
+    /// Whether to use the proxy of the application, if it has one.
+    pub uses_proxy: bool = false,
+}
+
+/// What holds for the requests of all feeds.
+pub struct Settings {
+    /// The time for one document with all its redirects.
+    pub timeout_ms: u64 = 20_000,
+    /// The most bytes that a document can have after it is unpacked.
+    pub max_bytes: u64 = 15_728_640,
+    pub user_agent: str = "Mozilla/5.0 (compatible; miniflux-blood; +https://github.com/AhmetSIRIM/miniflux-blood)",
+    pub proxies: Proxies = Proxies {},
+}
+
+/// Which requests need a proxy that is set outside of a feed.
+@derive(Copy)
+pub struct Proxies {
+    /// Those of the feeds that ask for the proxy of the application.
+    pub has_application_proxy: bool = false,
+    /// All, each over the next proxy of a list.
+    pub rotates: bool = false,
+    /// Those to addresses with this scheme, as the environment says for every program.
+    pub takes_http: bool = false,
+    pub takes_https: bool = false,
+}
+
+/// Reads the variables that many programs know. They say nothing about the two kinds of proxies that only Miniflux has.
+pub fn Proxies.from_environment() -> Proxies needs { std.sys.Env } {
+    Proxies { takes_http: is_set(["HTTP_PROXY", "http_proxy"]), takes_https: is_set(["HTTPS_PROXY", "https_proxy"]) }
+}
+
+priv fn is_set(names: Vec<str>) -> bool needs { std.sys.Env } {
+    for name in names { if (std.sys.Env.var(name) ?? "") != "" { return true } }
+    false
+}
+
 pub struct Document {
     /// The address that the document came from in the end, after all redirects.
     pub address: str,
     pub content: Vec<u8>,
+    /// What the server wants to hear in the next request, so that it only has to answer if there is something new.
+    /// As the server sent it, which can be no UTF-8.
+    pub etag: Vec<u8>,
+    pub last_modified: Vec<u8>,
 }
 
+/// Why there is no document. The addresses in it have no secrets, so it can go to the log and to the user.
 @derive(Eq, Show)
 pub enum Error {
     /// The server answered with an error.
     Status { status: u16 },
+    /// A protection against programs answered in place of the server.
+    Challenge,
     /// The server answered with nothing.
     Empty,
-    /// There is no answer that can be used: the address is malformed, the server is out of reach, or what it sent is
-    /// broken or too large.
-    NoAnswer { reason: str },
+    TooLarge { max_bytes: u64 },
+    /// There is no answer: the address is malformed, or the server is out of reach.
+    NoAnswer { address: str, reason: str },
+    /// What the server sent is broken, or did not come in time.
+    Unreadable { reason: str },
 }
 
+/// Says what went wrong in the words of Miniflux.
 pub fn Error.describe(e: Error) -> str {
     match e {
-        .Status { status } => "the server answered with status $status",
-        .Empty => "the server sent nothing",
-        .NoAnswer { reason } => reason.clone(),
+        .Status { status } => match status {
+            401 => "fetcher: access unauthorized (401 status code)",
+            403 => "fetcher: access forbidden (403 status code)",
+            404 | 410 => "fetcher: resource not found ($status status code)",
+            429 => "fetcher: too many requests (429 status code)",
+            500 => "fetcher: remote server error (500 status code)",
+            502 => "fetcher: bad gateway (502 status code)",
+            503 => "fetcher: service unavailable (503 status code)",
+            504 => "fetcher: gateway timeout (504 status code)",
+            _ => "fetcher: unexpected status code ($status status code)",
+        },
+        .Challenge => "fetcher: blocked by Cloudflare challenge (403 status code)",
+        .Empty => "fetcher: empty response body",
+        .TooLarge { max_bytes } => "fetcher: response body too large: $max_bytes bytes",
+        .NoAnswer { address, reason } => "fetcher: Get ${miniflux_blood.log.quoted(address)}: $reason",
+        .Unreadable { reason } => "fetcher: unable to read response body: $reason",
     }
 }
 
-/// The most bytes that a document can have after it is unpacked.
-pub const MAX_BYTES: u64 = 15 * 1024 * 1024
-
-/// The most bytes to read from the network. A document that does not get smaller by packing gets a little larger.
-priv const MAX_PACKED_BYTES: u64 = MAX_BYTES + 64 * 1024
+/// How much more than `Settings.max_bytes` to read from the network. A document that does not get smaller by packing gets a
+/// little larger.
+priv const PACKING_BYTES: u64 = 64 * 1024
 
 priv const CHUNK_BYTES: u64 = 64 * 1024
-
-/// The time for one document with all its redirects.
-priv const TOTAL_MS: u64 = 20_000
 
 /// How many requests one document can take.
 priv const MAX_REQUESTS: u64 = 10
 
 priv const ACCEPT: str = "application/xml,application/atom+xml,application/rss+xml,application/rdf+xml,application/feed+json,text/html,*/*;q=0.9"
 
-priv const USER_AGENT: str = "Mozilla/5.0 (compatible; miniflux-blood; +https://github.com/AhmetSIRIM/miniflux-blood)"
-
-pub fn fetch(address: str) -> Document needs { http.Client, std.sys.Clock } fails { Error } {
-    let end_ns = std.sys.Clock.now() + TOTAL_MS * 1_000_000
-    let url = parsed(address)?
+pub fn fetch(address: str, options: Options = Options {}, settings: Settings = Settings {}) -> Document needs { http.Client, std.sys.Clock } fails { Error } {
+    let end_ns = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(settings.timeout_ms, 1_000_000))
+    let first = miniflux_blood.url.Url.parse(address) catch { miniflux_blood.url.Malformed { .. } => fail no_answer(address, "invalid address") }
+    // Go does the same when it makes a request, but not when it follows a redirect.
+    if first.host.ends_with(":") { first.host = first.host[0..first.host.len - 1].clone() }
+    let url = first.clone()
+    let target = address.clone()
     let referrer = ""
+    let has_secrets = true
     for _ in 0..MAX_REQUESTS {
-        let request = request_for(url, referrer, remaining_ms(end_ns)?)?
+        let text = url.text()
+        if needs_proxy(url, options, settings.proxies) { fail no_answer(text, NO_PROXY) }
+        let now = std.sys.Clock.now()
+        if now >= end_ns { fail no_answer(text, LATE_HEADERS) }
+        let request = request_for(url, options, settings, has_secrets, referrer, (end_ns - now) / 1_000_000 + 1)?
         let response = match try http.Client.open(request) {
             .Ok(response) => response,
-            .Err(e) => fail Error.NoAnswer { reason: description(e) },
+            .Err(e) => fail no_answer(text, if is_late(e) { LATE_HEADERS } else { description(e) }),
         }
         let (status, headers, body) = http.OpenedResponse.into_parts(move response)
-        let target = if http.is_redirect(status) { first_value(headers, "Location") } else { "" }
+        target = if http.is_redirect(status) { first_value(headers, "Location") } else { "" }
         if target == "" {
-            if status >= 400 { http.Client.close_body_quiet(move body); fail Error.Status { status } }
-            let content = unpacked(read_all(move body)?, first_value(headers, "Content-Encoding"))?
+            if status >= 400 {
+                http.Client.close_body_quiet(move body)
+                fail if status == 403 && is_challenge(headers) { Error.Challenge } else { Error.Status { status } }
+            }
+            let packed = read_all(move body, settings.max_bytes)?
+            if packed.len() == 0 { fail Error.Empty }
+            let content = unpacked(move packed, first_value(headers, "Content-Encoding"), settings.max_bytes)?
             if content.len() == 0 { fail Error.Empty }
-            return Document { address: url.text(), content }
+            let is_cacheable = first_value(headers, "Expires") != "0"
+            return Document {
+                address: text, content,
+                etag: if is_cacheable { first_bytes(headers, "ETag") } else { [] },
+                last_modified: if is_cacheable { first_bytes(headers, "Last-Modified") } else { [] },
+            }
         }
         // A redirect from HTTPS to HTTP is followed, as in Miniflux. What a redirect has as its content does not matter, so it is not read.
         http.Client.close_body_quiet(move body)
-        let next = url.resolve(parsed(target)?)
+        let link = miniflux_blood.url.Url.parse(target) catch { miniflux_blood.url.Malformed { .. } => fail no_answer(text, "failed to parse the Location header") }
+        let next = url.resolve(link)
         referrer = if url.scheme == "https" && next.scheme == "http" { "" } else {
-            url.referrer_text() catch { miniflux_blood.url.Malformed { reason } => fail Error.NoAnswer { reason: "invalid address: $reason" } }
+            url.referrer_text() catch { miniflux_blood.url.Malformed { .. } => fail no_answer(text, "invalid address") }
         }
+        // Once they are left out, they never come back, also not for the first server.
+        if first.host != next.host && !may_get_secrets(first, next) { has_secrets = false }
         url = next
     }
-    fail Error.NoAnswer { reason: "stopped after $MAX_REQUESTS redirects" }
+    fail no_answer(target, "stopped after $MAX_REQUESTS redirects")
 }
 
-priv fn parsed(address: str) -> miniflux_blood.url.Url fails { Error } {
-    miniflux_blood.url.Url.parse(address) catch {
-        miniflux_blood.url.Malformed { reason } => fail Error.NoAnswer { reason: "invalid address: $reason" },
+priv fn no_answer(address: str, reason: str) -> Error { .NoAnswer { address: miniflux_blood.url.redacted(address), reason: reason.clone() } }
+
+priv const LATE_HEADERS: str = "context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
+priv const LATE_BODY: str = "context deadline exceeded (Client.Timeout or context cancellation while reading body)"
+
+// MINIFLUX-BLOOD-PATCH-12
+//
+// What this patch does: It refuses every request that has to go over a proxy, because the HTTP client of Blood has none.
+//
+// What this patch affects, side effects included: Feeds with a proxy cannot be read. The request is never sent without the
+// proxy, because the server would then see the address that the proxy hides. `NO_PROXY` is not read, so with a proxy in the
+// environment only this computer can be reached.
+//
+// Remove this patch when Blood fixes: https://github.com/anomalyco/blood/issues/495
+priv const NO_PROXY: str = "this needs a proxy, and this program cannot use one yet"
+
+priv fn needs_proxy(url: miniflux_blood.url.Url, options: Options, proxies: Proxies) -> bool {
+    if options.proxy_url != "" || proxies.rotates || (options.uses_proxy && proxies.has_application_proxy) { return true }
+    (if url.scheme == "https" { proxies.takes_https } else { proxies.takes_http }) && !is_this_computer(miniflux_blood.text.from_bytes(url.host_name()))
+}
+
+/// Whether Go never uses a proxy of the environment for the host.
+priv fn is_this_computer(host: str) -> bool {
+    if host == "localhost" { return true }
+    match http.parse_ip(host) {
+        .Some(.V4 { addr }) => addr >> 24 == 127,
+        .Some(.V6 { hi, lo }) => hi == 0 && (lo == 1 || lo >> 24 == 0xffff7f),
+        .None => false,
     }
 }
 
-priv fn remaining_ms(end_ns: u64) -> u64 needs { std.sys.Clock } fails { Error } {
-    let now = std.sys.Clock.now()
-    if now >= end_ns { fail Error.NoAnswer { reason: "no whole answer within $TOTAL_MS milliseconds" } }
-    (end_ns - now) / 1_000_000 + 1
+/// Whether the password and the cookie for the first address may go to the next one. That is so for the same name and for
+/// those below it, as in Go.
+priv fn may_get_secrets(first: miniflux_blood.url.Url, next: miniflux_blood.url.Url) -> bool {
+    let .Some(parent) = standard_name(first) else { return false }
+    let .Some(name) = standard_name(next) else { return false }
+    name == parent || (!name.contains(":") && !name.contains("%") && name.ends_with(".$parent"))
 }
 
-priv fn request_for(url: miniflux_blood.url.Url, referrer: str, remaining: u64) -> http.ClientRequest fails { Error } {
-    let address = url.request_text() catch {
-        miniflux_blood.url.Malformed { reason } => fail Error.NoAnswer { reason: "invalid address: $reason" },
-    }
+priv fn standard_name(url: miniflux_blood.url.Url) -> Option<str> {
+    let name = url.host_name()
+    if name.all(|byte| byte < 0x80) { return .Some(miniflux_blood.text.from_bytes(name).ascii_lower_str()) }
+    try std.url.domain_to_ascii(miniflux_blood.text.from_bytes(name))
+}
+
+/// Whether the answer only wants to find out if a person asks.
+priv fn is_challenge(headers: http.ClientHeaders) -> bool {
+    std.text.eq_ignore_ascii_case(first_value(headers, "cf-mitigated"), "challenge") && miniflux_blood.text.lower(first_value(headers, "Content-Type")).starts_with("text/html")
+}
+
+priv fn request_for(url: miniflux_blood.url.Url, options: Options, settings: Settings, has_secrets: bool, referrer: str, remaining: u64) -> http.ClientRequest fails { Error } {
+    let address = url.request_text() catch { miniflux_blood.url.Malformed { .. } => fail no_answer(url.text(), "invalid address") }
     let request = http.ClientRequest.get(address)
-    let headers: Vec<(str, str)> = [("Accept", ACCEPT), ("User-Agent", USER_AGENT), ("Accept-Encoding", "br,gzip")]
+    let user_agent = if options.user_agent == "" { settings.user_agent.clone() } else { options.user_agent.clone() }
+    let headers: Vec<(str, str)> = [("Accept", ACCEPT), ("User-Agent", user_agent), ("Accept-Encoding", "br,gzip")]
     if referrer != "" { headers.push(("Referer", referrer.clone())) }
-    if url.credentials() is .Some(credentials) {
-        let value = "Basic "
-        std.enc.push_base64(mut value, credentials, credentials.len(), .Standard)
-        headers.push(("Authorization", value))
-    }
+    if has_secrets && options.username != "" && options.password != "" {
+        headers.push(("Authorization", basic(std.bytes.of_str("${options.username}:${options.password}"))))
+    } else if url.credentials() is .Some(credentials) { headers.push(("Authorization", basic(credentials))) }
+    if has_secrets && options.cookie != "" { headers.push(("Cookie", options.cookie.clone())) }
     for (name, value) in headers {
-        request.headers.set(name, value) catch { e => fail Error.NoAnswer { reason: "$name: $e" } }
+        // A line break at the end is refused and not taken away.
+        if std.bytes.of_str(value).any(|byte| byte == '\n' || byte == '\r') { fail no_answer(url.text(), bad_header(name)) }
+        request.headers.set(name, without_spaces(value)) catch { _ => fail no_answer(url.text(), bad_header(name)) }
     }
     request.timeout = http.ClientTimeout {
         connect_ms: remaining, headers_ms: remaining, total_ms: remaining, idle_ms: remaining,
     }
-    request.max_response_bytes = MAX_PACKED_BYTES
+    request.max_response_bytes = most_packed(settings.max_bytes)
     request
 }
+
+/// Returns the value as Go sends it.
+priv fn without_spaces(value: str) -> str {
+    let (from, to) = (0u64, value.len())
+    while from < to && (value.byte(from) == ' ' || value.byte(from) == '\t') { from += 1 }
+    while to > from && (value.byte(to - 1) == ' ' || value.byte(to - 1) == '\t') { to -= 1 }
+    value[from..to].clone()
+}
+
+priv fn bad_header(name: str) -> str { "net/http: invalid header field value for \"$name\"" }
+
+priv fn basic(credentials: [u8]) -> str {
+    let value = "Basic "
+    std.enc.push_base64(mut value, credentials, credentials.len, .Standard)
+    value
+}
+
+priv fn most_packed(max_bytes: u64) -> u64 { std.u64.saturating_add(max_bytes, PACKING_BYTES) }
 
 /// Returns the first header of that name, or an empty text. Bytes that are no UTF-8 are escaped, because a text
 /// cannot hold them.
 priv fn first_value(headers: http.ClientHeaders, name: str) -> str {
-    for header in headers.entries() {
-        if !std.text.eq_ignore_ascii_case(header.name, name) { continue }
-        if std.bytes.is_valid_utf8(header.value) { return std.text.from_utf8_lossy(header.value) }
-        let out = ""
-        for byte in header.value { if byte < 0x80 { out.push_byte(byte) } else { std.url.encode_component_bytes(mut out, [byte]) } }
-        return out
-    }
-    ""
+    let value = first_bytes(headers, name)
+    if std.bytes.is_valid_utf8(value) { return std.text.from_utf8_lossy(value) }
+    let out = ""
+    for byte in value { if byte < 0x80 { out.push_byte(byte) } else { std.url.encode_component_bytes(mut out, [byte]) } }
+    out
 }
 
-priv fn read_all(move body: http.BodyHandle) -> Vec<u8> needs { http.Client } fails { Error } {
+priv fn first_bytes(headers: http.ClientHeaders, name: str) -> Vec<u8> {
+    for header in headers.entries() { if std.text.eq_ignore_ascii_case(header.name, name) { return header.value.clone() } }
+    []
+}
+
+priv fn read_all(move body: http.BodyHandle, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { Error } {
     let out: Vec<u8> = []
-    let failure = ""
-    while failure == "" {
+    let failure: Option<Error> = .None
+    while failure is .None {
         match try http.Client.read_body(mut body, CHUNK_BYTES) {
             .Ok(chunk) => {
                 out.append_copy(chunk.data)
-                if out.len() > MAX_PACKED_BYTES { failure = "the server sent more than $MAX_PACKED_BYTES bytes" }
+                if out.len() > most_packed(max_bytes) { failure = .Some(.TooLarge { max_bytes }) }
                 if chunk.done { break }
             },
-            .Err(e) => { failure = description(e) },
+            .Err(.Response { kind: .BodyTooLarge { .. }, .. }) => { failure = .Some(.TooLarge { max_bytes }) },
+            .Err(e) => { failure = .Some(.Unreadable { reason: if is_late(e) { LATE_BODY } else { description(e) } }) },
         }
     }
     http.Client.close_body_quiet(move body)
-    if failure != "" { fail Error.NoAnswer { reason: failure } }
+    if failure is .Some(failure) { fail failure }
     out
 }
 
 /// Returns the document without its compression. Like Miniflux, this knows two kinds by their exact names.
-priv fn unpacked(move data: Vec<u8>, encoding: str) -> Vec<u8> fails { Error } {
+priv fn unpacked(move data: Vec<u8>, encoding: str, max_bytes: u64) -> Vec<u8> fails { Error } {
     let name = miniflux_blood.text.lower(encoding)
     if name == "gzip" {
-        return std.compress.gzip.decompress(data, MAX_BYTES) catch {
-            std.compress.gzip.Error.OutputTooLarge => fail Error.NoAnswer { reason: too_large() },
-            e => fail Error.NoAnswer { reason: "cannot unpack the document: $e" },
+        return std.compress.gzip.decompress(data, max_bytes) catch {
+            std.compress.gzip.Error.OutputTooLarge => fail Error.TooLarge { max_bytes },
+            e => fail Error.Unreadable { reason: "gzip: $e" },
         }
     }
     if name == "br" {
-        return brotli.decompress(data, MAX_BYTES) catch {
-            brotli.Error.OutputTooLarge => fail Error.NoAnswer { reason: too_large() },
-            e => fail Error.NoAnswer { reason: "cannot unpack the document: $e" },
+        return brotli.decompress(data, max_bytes) catch {
+            brotli.Error.OutputTooLarge => fail Error.TooLarge { max_bytes },
+            e => fail Error.Unreadable { reason: "brotli: $e" },
         }
     }
-    if data.len() > MAX_BYTES { fail Error.NoAnswer { reason: too_large() } }
+    if data.len() > max_bytes { fail Error.TooLarge { max_bytes } }
     data
 }
 
-priv fn too_large() -> str { "the document has more than $MAX_BYTES bytes" }
+priv fn is_late(e: http.ClientError) -> bool { e is .Request { kind: .Timeout { .. }, .. } }
 
+/// Says what went wrong without the address, which can have a secret in its query, and without what a header says.
 priv fn description(e: http.ClientError) -> str {
     match e {
+        .Request { kind: .PrivateAddress { addr, .. }, .. } => "fetcher: refusing to access private network host \"$addr\"",
         // MINIFLUX-BLOOD-PATCH-4
         //
         // What this patch does: adds to the message of a failed TLS handshake that the server may only speak an older version.
@@ -173,7 +319,19 @@ priv fn description(e: http.ClientError) -> str {
         // for another reason.
         //
         // Remove this patch when Blood fixes: https://github.com/anomalyco/blood/issues/177
-        .Request { kind: .Tls { kind: .Handshake, .. }, .. } => "${e.describe()} (this program needs TLS 1.3, and the server may only speak an older version)",
-        _ => e.describe(),
+        .Request { kind: .Tls { kind: .Handshake, .. }, .. } => "${own_words(e)} (this program needs TLS 1.3, and the server may only speak an older version)",
+        .Request { kind: .Insecure | .TooManyRedirects { .. } | .Connect { .. } | .Dns { .. } | .Tls { .. } | .Timeout { .. } | .Cancelled | .Transport { .. } | .BodyRead { .. }, .. }
+            | .Response { kind: .Status | .BodyTooLarge { .. }, .. } => own_words(e),
+        // The client repeats the address or a header for these.
+        .Request { kind: .InvalidUrl { .. } | .Downgrade { .. } | .BadRedirect { .. }, .. } => "invalid address",
+        .Request { kind: .InvalidHeader { .. }, .. } | .Response { kind: .Decode { .. } | .Malformed { .. }, .. } => "malformed HTTP response",
     }
+}
+
+/// What the client says after the method and the address.
+priv fn own_words(e: http.ClientError) -> str {
+    let (method, url) = match e { .Request { method, url, .. } | .Response { method, url, .. } => (method, url.clone()) }
+    let text = e.describe()
+    let start = "${http.method_name(method)} $url: "
+    if text.starts_with(start) { text[start.len()..text.len()].clone() } else { "the request failed" }
 }

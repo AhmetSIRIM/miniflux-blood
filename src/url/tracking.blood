@@ -59,6 +59,24 @@ pub fn parameter(query: str, name: str) -> Vec<u8> {
     []
 }
 
+/// Returns the query with another value for `token`, or none if there is no such parameter. Like Go, this sorts it by name.
+priv fn with_hidden_token(query: str) -> Option<str> {
+    let parameters = parse_query(query)
+    let token = b"token"
+    if !parameters.any(|parameter| parameter.name == token) { return .None }
+    parameters.sort_by() { (a: Parameter, b: Parameter) -> Ordering => std.bytes.cmp(a.name, b.name) }
+    let out = ""
+    let has_token = false
+    for parameter in parameters {
+        let is_token = parameter.name == token
+        if is_token && has_token { continue }
+        has_token = has_token || is_token
+        if out != "" { out.push("&") }
+        out.push("${query_escape(parameter.name)}=${if is_token { "xxxxx" } else { query_escape(parameter.value) }}")
+    }
+    .Some(out)
+}
+
 /// Leaves out the parameters that Go cannot read.
 priv fn parse_query(query: str) -> Vec<Parameter> {
     let parts = query.split("&")

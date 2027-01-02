@@ -36,7 +36,7 @@ test "an error status and an empty answer are refused, and nothing is tried twic
 test "a failed handshake names the version of TLS that is needed" {
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Err { kind: .Tls { kind: .Handshake, detail: "refused" } })) } {
         match try fetch("https://x.example/") {
-            .Err(.NoAnswer { reason }) => assert reason.contains("refused") && reason.contains("needs TLS 1.3"),
+            .Err(.NoAnswer { reason, .. }) => assert reason.contains("refused") && reason.contains("needs TLS 1.3"),
             _ => assert false,
         }
     }
@@ -67,13 +67,16 @@ test "documents are unpacked up to the size limit" {
         http.ClientStubCtrl.set_default_reply(.Some(packed("br", brotli.compress("text"))?))
         assert fetch("http://x.example/")?.content == b"text".to_vec()
         http.ClientStubCtrl.set_default_reply(.Some(packed("gzip", b"text".to_vec())?))
-        assert (try fetch("http://x.example/")) is .Err(.NoAnswer { .. })
-        let large: Vec<u8> = std.Vec.filled(MAX_BYTES + 1, 32u8)
-        for (encoding, body) in [("gzip", std.compress.gzip.compress(large)), ("br", brotli.compress(large))] {
-            http.ClientStubCtrl.set_default_reply(.Some(packed(encoding, body.clone())?))
-            match try fetch("http://x.example/") {
-                .Err(.NoAnswer { reason }) => assert reason == too_large(),
-                _ => assert false,
+        assert (try fetch("http://x.example/")) is .Err(.Unreadable { .. })
+        let settings = Settings { max_bytes: 100_000 }
+        for (size, fits) in [(settings.max_bytes, true), (settings.max_bytes + 1, false)] {
+            let text: Vec<u8> = std.Vec.filled(size, 32u8)
+            for (encoding, body) in [("gzip", std.compress.gzip.compress(text)), ("br", brotli.compress(text)), ("", text)] {
+                http.ClientStubCtrl.set_default_reply(.Some(packed(encoding, body.clone())?))
+                match try fetch("http://x.example/", Options {}, settings) {
+                    .Ok(document) => assert fits && document.content.len() == size,
+                    .Err(e) => assert !fits && e == Error.TooLarge { max_bytes: settings.max_bytes },
+                }
             }
         }
     }
@@ -106,7 +109,7 @@ test "addresses in private networks are refused after their names are looked up"
                 let reason = refusal(address)
                 // Blood does not know the short forms of an address at all.
                 let is_short = ["127.1:", "2130706433", "0x7f", "0177"].any(|form| address.contains(form))
-                assert reason.contains(if is_short { "bad url" } else { "private address" })
+                assert reason.contains(if is_short { "invalid address" } else { "private network host" })
             }
         }
         // This one is tried if it is allowed, so its refusal above comes from the check.
@@ -121,7 +124,7 @@ test "a redirect goes through the same client as the first request" {
         provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
             http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url("http://x.example/"), reply: redirect(address)? })
             http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 503 }))
-            assert refusal("http://x.example/") == "the server answered with status 503"
+            assert refusal("http://x.example/") == "fetcher: service unavailable (503 status code)"
             assert http.ClientStubCtrl.requests()[1].url == address
         }
     }
@@ -168,7 +171,7 @@ test "a server that can be reached cannot redirect to one that cannot" {
                 let server = fork { redirect_once(outside, target)? }
                 let reason = refusal(address)
                 // Before the wait for the server, which has no end if nobody came.
-                assert reason.contains("private address 127.0.0.1")
+                assert reason.contains("private network host \"127.0.0.1\"")
                 assert (std.tasks.Task.join(move server)) is .Ok(_)
             }
         }
@@ -195,4 +198,157 @@ test "the first and the last address of every network that Miniflux refuses are 
         "::ffff:10.0.0.1", "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::7f00:1", "2002:7f00:1::1",
         "2002:a00:1::1",
     ] { assert http.is_private(address) || is_reserved(address) }
+}
+
+priv const SECRETS: Options = Options { user_agent: "agent", cookie: "a=b", username: "ada", password: "pw" }
+
+test "the user agent, the password and the cookie of a feed are sent" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200, body: b"text".to_vec() })) } {
+        let _ = fetch("http://x.example/", SECRETS)?
+        let _ = fetch("http://joe:word@x.example/", SECRETS)?
+        let _ = fetch("http://x.example/", Options { username: "ada" })?
+        let _ = fetch("http://x.example/", Options { password: "pw" })?
+        let requests = http.ClientStubCtrl.requests()
+        for at in [0u64, 1] {
+            assert requests[at].headers.get("User-Agent") == Option.Some("agent")
+            assert requests[at].headers.get("Cookie") == Option.Some("a=b")
+            assert requests[at].headers.get("Authorization") == Option.Some("Basic YWRhOnB3")
+        }
+        for at in [2u64, 3] {
+            assert requests[at].headers.get("User-Agent") == Option.Some(Settings {}.user_agent)
+            assert requests[at].headers.get("Cookie") is .None
+            assert requests[at].headers.get("Authorization") is .None
+        }
+    }
+}
+
+test "the password and the cookie go to the same name and to those below it" {
+    for (target, gets_them) in [
+        ("http://x.example/new", true), ("http://x.example:81/", true), ("https://X.EXAMPLE/", true), ("http://feeds.x.example/", true),
+        ("http://ax.example/", false), ("http://example/", false), ("http://x.example.net/", false), ("http://y.example/", false), ("http://[::1]/", false),
+    ] {
+        provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200, body: b"text".to_vec() })) } {
+            http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url("http://x.example/"), reply: redirect(target)? })
+            let _ = fetch("http://x.example/", SECRETS)?
+            let headers = http.ClientStubCtrl.requests()[1].headers.clone()
+            assert headers.contains("Cookie") == gets_them && headers.contains("Authorization") == gets_them
+            assert headers.get("User-Agent") == Option.Some("agent")
+        }
+    }
+}
+
+test "a server does not get the password back after a detour over another one" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200, body: b"text".to_vec() })) } {
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url("http://x.example/"), reply: redirect("http://joe:word@y.example/")? })
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url("http://y.example/"), reply: redirect("http://x.example/new")? })
+        let _ = fetch("http://x.example/", SECRETS)?
+        let requests = http.ClientStubCtrl.requests()
+        // The address of the redirect has a user of its own.
+        assert requests[1].headers.get("Authorization") == Option.Some("Basic am9lOndvcmQ=")
+        assert !requests[1].headers.contains("Cookie")
+        assert !requests[2].headers.contains("Authorization") && !requests[2].headers.contains("Cookie")
+    }
+}
+
+test "nothing is sent if a proxy is needed" {
+    let takes_http = Proxies { takes_http: true }
+    for (address, options, settings, is_sent) in [
+        ("http://x.example/", Options { proxy_url: "http://proxy.example" }, Settings {}, false),
+        ("http://127.0.0.1/", Options { proxy_url: "http://proxy.example" }, Settings {}, false),
+        ("http://x.example/", Options { uses_proxy: true }, Settings { proxies: Proxies { has_application_proxy: true } }, false),
+        ("http://x.example/", Options {}, Settings { proxies: Proxies { has_application_proxy: true } }, true),
+        ("http://x.example/", Options { uses_proxy: true }, Settings {}, true),
+        ("http://x.example/", Options {}, Settings { proxies: Proxies { rotates: true } }, false),
+        ("http://x.example/", Options {}, Settings { proxies: takes_http }, false), ("https://x.example/", Options {}, Settings { proxies: takes_http }, true),
+        ("https://x.example/", Options {}, Settings { proxies: Proxies { takes_https: true } }, false),
+        ("http://localhost/", Options {}, Settings { proxies: takes_http }, true), ("http://127.9.9.9:80/", Options {}, Settings { proxies: takes_http }, true), ("http://[::1]/", Options {}, Settings { proxies: takes_http }, true),
+        ("http://[::ffff:127.0.0.1]/", Options {}, Settings { proxies: takes_http }, true), ("http://128.0.0.1/", Options {}, Settings { proxies: takes_http }, false), ("http://[::2]/", Options {}, Settings { proxies: takes_http }, false),
+    ] {
+        provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200, body: b"text".to_vec() })) } {
+            assert (try fetch(address, options, settings)) is .Ok(_) == is_sent
+            assert http.ClientStubCtrl.request_count() == (if is_sent { 1 } else { 0 })
+        }
+    }
+}
+
+test "a redirect to an address that needs a proxy is not followed" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(redirect("http://x.example/")?)) } {
+        assert (try fetch("https://x.example/", Options {}, Settings { proxies: Proxies { takes_http: true } })) is .Err(.NoAnswer { .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "what the server wants to hear again is kept unless it says that the document is old at once" {
+    for (expires, etag, date) in [("", "\"1\"", "Sat, 01 Jan 2000 00:00:00 GMT"), ("0", "", "")] {
+        let headers = http.ClientHeaders.new()
+        headers.set("ETag", "\"1\"")?
+        headers.set("last-modified", "Sat, 01 Jan 2000 00:00:00 GMT")?
+        if expires != "" { headers.set("Expires", expires)? }
+        provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200, headers, body: b"text".to_vec() })) } {
+            let document = fetch("http://x.example/")?
+            assert document.etag == std.bytes.of_str(etag) && document.last_modified == std.bytes.of_str(date)
+        }
+    }
+}
+
+test "what the server wants to hear again keeps its bytes" {
+    let headers = http.ClientHeaders.new()
+    headers.set_bytes("ETag", b"\"\xff\"")?
+    headers.set_bytes("Last-Modified", b"caf\xe9")?
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200, headers, body: b"text".to_vec() })) } {
+        let document = fetch("http://x.example/")?
+        assert document.etag == b"\"\xff\"" && document.last_modified == b"caf\xe9"
+    }
+}
+
+test "an empty port is only taken out of the first address" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200, body: b"text".to_vec() })) } {
+        assert fetch("http://x.example:/a")?.address == "http://x.example/a"
+        assert fetch("http://[::1]:/a")?.address == "http://[::1]/a"
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url("http://x.example/"), reply: redirect("http://y.example:/b")? })
+        assert fetch("http://x.example:/")?.address == "http://y.example:/b"
+    }
+}
+
+test "a header is sent without the spaces around it" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200, body: b"text".to_vec() })) } {
+        let _ = fetch("http://x.example/", Options { user_agent: " \tan agent \t", cookie: "\u{a0}a=b " })?
+        let headers = http.ClientStubCtrl.requests()[0].headers.clone()
+        assert headers.get("User-Agent") == Option.Some("an agent") && headers.get("Cookie") == Option.Some("\u{a0}a=b")
+    }
+}
+
+test "a header that cannot be sent is refused before the request, and the message does not have it" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for (options, name) in [(Options { cookie: "sec\nret" }, "Cookie"), (Options { cookie: "secret\n" }, "Cookie"), (Options { user_agent: "sec\u{7f}ret" }, "User-Agent")] {
+            match try fetch("http://ada:pw@x.example/?token=abc", options) {
+                .Err(e) => assert e.describe() == "fetcher: Get \"http://ada:xxxxx@x.example/?token=xxxxx\": net/http: invalid header field value for \"$name\"",
+                .Ok(_) => assert false,
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a message has neither the password nor the token of an address" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Err { kind: .Connect { detail: "refused" } })) } {
+        assert refusal("http://ada:pw@x.example/?token=abc") == "fetcher: Get \"http://ada:xxxxx@x.example/?token=xxxxx\": connect: refused"
+        http.ClientStubCtrl.set_default_reply(.Some(.Err { kind: .Timeout { phase: .Header } }))
+        assert refusal("http://x.example/") == "fetcher: Get \"http://x.example/\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
+        http.ClientStubCtrl.set_default_reply(.Some(redirect("/again?token=abc")?))
+        assert refusal("http://x.example/") == "fetcher: Get \"/again?token=xxxxx\": stopped after 10 redirects"
+        http.ClientStubCtrl.set_default_reply(.Some(redirect("http://ada:pw@:x/")?))
+        assert !refusal("http://x.example/").contains("pw")
+    }
+}
+
+test "a protection against programs is told from a page that is forbidden" {
+    for (kind, is_told) in [("text/html; charset=UTF-8", true), ("Text/HTML", true), ("text/plain", false), ("", false)] {
+        let headers = http.ClientHeaders.new()
+        headers.set("cf-mitigated", "Challenge")?
+        headers.set("Content-Type", kind)?
+        provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 403, headers, body: b"text".to_vec() })) } {
+            assert (try fetch("http://x.example/")) is .Err(.Challenge) == is_told
+        }
+    }
 }
