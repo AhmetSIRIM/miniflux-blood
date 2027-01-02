@@ -1,0 +1,38 @@
+namespace miniflux_blood.unicode
+
+test "groups are found by every way to write their names" {
+    for name in ["Lu", "lu", "L u", "Uppercase_Letter", "uppercase-letter", "UPPERCASE LETTER"] {
+        let .Some(group) = group_named(name) else { assert false; return }
+        assert group.has('A') && group.has(0xc9) && !group.has('a') && !group.has('1')
+    }
+    for name in ["", "Lx", "Lu1", "Lü", "Uppercase", "x".repeat(100)] { assert group_named(name) is .None }
+}
+
+test "a group has the characters in its ranges and no others" {
+    for name in ["L", "Nd", "Cn", "Han", "Yi", "Any", "Assigned", "ASCII", "Zzzz"] {
+        let .Some(group) = group_named(name) else { assert name == "Zzzz"; continue }
+        let ranges = group.ranges()
+        assert joined(ranges.clone()) == ranges
+        for (low, high) in ranges { assert group.has(low) && group.has(high) }
+        for (low, high) in others(ranges) { assert !group.has(low) && !group.has(high) }
+        assert others(others(ranges)) == ranges
+    }
+}
+
+test "ranges are put in order and joined" {
+    assert joined([(5, 9), (1, 2), (3, 3), (8, 12), (20, 20)]) == [(1, 3), (5, 12), (20, 20)]
+    assert others([(0, 4), (6, 0x10ffff)]) == [(5, 5)]
+    assert others([]) == [(0, 0x10ffff)]
+}
+
+test "characters that only differ in their case lead to each other" {
+    let kelvin: u32 = 0x212a
+    assert with_other_cases([('k', 'k')]) == [('K', 'K'), ('k', 'k'), (kelvin, kelvin)]
+    assert with_other_cases([(kelvin, kelvin)]) == [('K', 'K'), ('k', 'k'), (kelvin, kelvin)]
+    // Theta has four cases.
+    assert with_other_cases([(0x3b8, 0x3b8)]) == [(0x398, 0x398), (0x3b8, 0x3b8), (0x3d1, 0x3d1), (0x3f4, 0x3f4)]
+    // Upper and lower case take turns here.
+    assert with_other_cases([(0x101, 0x103)]) == [(0x100, 0x103)]
+    assert with_other_cases([(0x116, 0x116)]) == [(0x116, 0x117)] && with_other_cases([(0x119, 0x119)]) == [(0x118, 0x119)]
+    assert with_other_cases([('1', '1'), (0x3042, 0x3042)]) == [('1', '1'), (0x3042, 0x3042)]
+}

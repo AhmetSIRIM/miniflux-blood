@@ -337,24 +337,11 @@ priv fn Parser.character_group(mut p: Parser) -> bool fails { Invalid } {
                 p.at = end + 1
             } else { end = p.at }
             if start < end && p.text.byte(start) == '^' { start += 1 }
-            if !is_unicode_group(p.text[start..end]) { fail Invalid {} }
+            if miniflux_blood.unicode.group_named(p.text[start..end]) is .None { fail Invalid {} }
             true
         },
         _ => false,
     }
-}
-
-/// Whether there is a category or a script with the name. Case, spaces, hyphens and underscores do not count.
-priv fn is_unicode_group(name: str) -> bool {
-    let wanted = ""
-    for i in 0..name.len() {
-        let byte = name.byte(i)
-        if byte == '_' || byte == '-' || byte == ' ' { continue }
-        if byte >= 0x80 || wanted.len() > 64 { return false }
-        wanted.push_scalar((if wanted == "" { std.text.ascii_upper(byte) } else { std.text.ascii_lower(byte) }).to_u32())
-    }
-    for group in UNICODE_GROUPS { if group == wanted { return true } }
-    false
 }
 
 /// Reads the escape of a single character, and returns its number.

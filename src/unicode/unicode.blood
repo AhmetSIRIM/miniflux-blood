@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: Copyright 2009, 2011 The Go Authors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Changed: translated from Go to Blood.
+
+/// The groups and the cases of characters, as the packages unicode and regexp of Go have them.
+namespace miniflux_blood.unicode
+
+// MINIFLUX-BLOOD-PATCH-11
+//
+// What this patch does: It has the tables of Unicode that Go has, and finds groups of characters and other cases in them.
+// The package `regex` could do this, but its tables are those of an older version of Unicode.
+//
+// What this patch affects, side effects included: Every pattern of a user that names a group of characters or ignores the
+// case, and the estimated reading time. The tables make the program larger. Nothing stays different from the version of Go
+// that wrote the tables. That is not always the newest Unicode, so tables of Blood can only take over if they have the same
+// characters.
+//
+// Remove this patch when Blood fixes: https://github.com/anomalyco/blood/issues/1774
+
+priv const ASCII: u32 = 0x4000_0000
+priv const SCRIPT: u32 = 0x8000_0000
+priv const LAST: u32 = 0x10ffff
+
+/// A category, a script, or another group of characters that has a name.
+@derive(Copy, Eq)
+pub struct Group { priv number: u32 }
+
+/// Finds a group such as "Lu", "Letter" or "Greek". Case, spaces, hyphens and underscores do not count.
+pub fn group_named(name: str) -> Option<Group> {
+    let wanted = ""
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if byte == '_' || byte == '-' || byte == ' ' { continue }
+        if byte >= 0x80 || wanted.len() > 64 { return .None }
+        wanted.push_byte(if wanted == "" { std.text.ascii_upper(byte) } else { std.text.ascii_lower(byte) })
+    }
+    for (known, number) in GROUPS { if known == wanted { return .Some(Group { number }) } }
+    .None
+}
+
+pub fn Group.has(g: Group, char: u32) -> bool {
+    if g.number == ASCII { return char < 0x80 }
+    if g.number >= SCRIPT { return value_at(SCRIPT_CHANGES, 256, char) == g.number - SCRIPT }
+    (g.number >> value_at(CATEGORY_CHANGES, 32, char)) & 1 == 1
+}
+
+priv fn value_at(changes: [u32], values: u32, char: u32) -> u32 {
+    changes[changes.partition_point(|change| change / values <= char) - 1] % values
+}
+
+/// Returns the characters of a group as ranges: the first and the last one of each, in order and with others between.
+pub fn Group.ranges(g: Group) -> Vec<(u32, u32)> {
+    if g.number == ASCII { return [(0, 0x7f)] }
+    if g.number >= SCRIPT { return ranges_with(SCRIPT_CHANGES, 256, |script| script == g.number - SCRIPT) }
+    ranges_with(CATEGORY_CHANGES, 32, |category| (g.number >> category) & 1 == 1)
+}
+
+priv fn ranges_with(changes: [u32], values: u32, is_wanted: u32 -> bool) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let from: Option<u32> = .None
+    for change in changes {
+        let is_in = is_wanted(change % values)
+        if from is .Some(first) {
+            if !is_in { out.push((first, change / values - 1)); from = .None }
+        } else if is_in { from = .Some(change / values) }
+    }
+    if from is .Some(first) { out.push((first, LAST)) }
+    out
+}
+
+/// Returns the ranges in order, with those joined that overlap or are next to each other.
+pub fn joined(move ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort()
+    let out: Vec<(u32, u32)> = []
+    for (low, high) in ranges {
+        let count = out.len()
+        if count > 0 && low <= out[count - 1].1 + 1 { out[count - 1].1 = std.num.max(out[count - 1].1, high) } else { out.push((low, high)) }
+    }
+    out
+}
+
+/// Returns all other characters. The ranges have to be joined.
+pub fn others(ranges: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let next: u32 = 0
+    for (low, high) in ranges {
+        if low > next { out.push((next, low - 1)) }
+        next = high + 1
+    }
+    if next <= LAST { out.push((next, LAST)) }
+    out
+}
+
+/// Returns the ranges with every character that only differs in its case from one of theirs. They have to be joined, and so
+/// is the result.
+pub fn with_other_cases(ranges: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let all = ranges.to_vec()
+    let newest = ranges.to_vec()
+    // At most four characters are the same but for their case, and each leads to the next one.
+    for _ in 0..3u64 {
+        newest = joined(next_cases(newest))
+        all.append_copy(newest)
+    }
+    joined(all)
+}
+
+/// The next character of the same kind for each one in the ranges, except for some that the same range has.
+priv fn next_cases(ranges: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for (low, high) in ranges {
+        // Two runs can take turns, so the one before the last that starts up to here may also reach into the range.
+        let at = std.u64.saturating_sub(FOLDS.partition_point(|run| run.0 <= low), 2)
+        while at < FOLDS.len() && FOLDS[at].0 <= high {
+            let (from, to, step, distance) = FOLDS[at]
+            at += 1
+            if to < low { continue }
+            let first = if from >= low { from } else { from + (low - from + step - 1) / step * step }
+            let last = if to <= high { to } else { high - (high - from) % step }
+            if first > last { continue }
+            let (new_first, new_last) = (moved(first, distance), moved(last, distance))
+            if new_first >= low && new_last <= high { continue }
+            if step == 1 { out.push((new_first, new_last)); continue }
+            let char = new_first
+            while char <= new_last { out.push((char, char)); char += step }
+        }
+    }
+    out
+}
+
+priv fn moved(char: u32, distance: i32) -> u32 { (char.to_i64() + distance.to_i64()).to_u32() }
