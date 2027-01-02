@@ -255,6 +255,7 @@ func (f *feedServer) failedRefreshes() []exchange {
 	r.add("it works again", 8301, good)
 	r.add("a challenge", 8301, &told{status: http.StatusForbidden, headers: map[string]string{"Cf-Mitigated": "challenge", "Content-Type": "text/html"}})
 	r.add("an empty answer", 8301, &told{headers: map[string]string{"Content-Length": "0"}})
+	r.add("an empty answer with two zeros", 8301, &told{headers: map[string]string{"Content-Length": "00"}})
 	r.add("the ETag stays after a failure", 8301, &told{headers: map[string]string{"ETag": `"bad"`}, body: "<rss>"})
 	r.allow(brokenFeed)
 	r.add("too much", 8301, &told{body: shortFeed + strings.Repeat(" ", largestFeed)})

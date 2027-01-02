@@ -32,7 +32,13 @@ pub fn Answer.read(move answer: Answer, max_bytes: u64) -> Vec<u8> needs { http.
 pub fn Answer.mistake(answer: Answer) -> Option<Error> {
     if answer.status >= 400 { return .Some(if answer.status == 403 && is_challenge(answer.headers) { .Challenge } else { .Status { status: answer.status } }) }
     // The status 204 has no content, also without the header.
-    if answer.status == 204 || (answer.status != 304 && first_value(answer.headers, "Content-Length") == "0") { .Some(.Empty) } else { .None }
+    if answer.status == 204 || (answer.status != 304 && has_no_content(answer.headers)) { .Some(.Empty) } else { .None }
+}
+
+/// Whether the server says that no content follows. Content in pieces has its length in them, which counts more.
+priv fn has_no_content(headers: http.ClientHeaders) -> bool {
+    let length: Option<u64> = try std.num.parse_u64(miniflux_blood.text.trim(first_value(headers, "Content-Length")))
+    length == .Some(0) && first_value(headers, "Transfer-Encoding") == ""
 }
 
 /// Whether the answer only wants to find out if a person asks.
