@@ -80,7 +80,7 @@ priv fn is_right(username: str, password: [u8], free: std.sync.Semaphore) -> boo
 
 /// Logs a user in whose password was right.
 priv fn log_in_with_name(request: miniflux_blood.server.Request, username: str) -> Result<miniflux_blood.storage.User, miniflux_blood.server.Reply> needs { sql.Db, sql.pg.Pg, std.Log } {
-    let user = match try miniflux_blood.storage.user_by_name(username) {
+    let user = match try miniflux_blood.storage.user_by_name(std.bytes.of_str(username)) {
         .Ok(.Some(user)) => user,
         .Ok(.None) => return .Err(refused(request, "[API] User not found while using Basic HTTP Authentication", username)),
         .Err(failure) => return .Err(miniflux_blood.server.server_error(request, failure.message)),

@@ -147,12 +147,12 @@ priv fn page_for(request: miniflux_blood.server.Request, body: [u8], site: minif
     reply
 }
 
-/// Returns what stands for "{id}" in the path.
-priv fn part_of(request: miniflux_blood.server.Request) -> str { miniflux_blood.text.from_bytes(miniflux_blood.url.plain_path(request.escaped_path.split("/")[3]) ?? []) }
+/// Returns what stands for "{id}" in the path, which can be any bytes.
+priv fn part_of(request: miniflux_blood.server.Request) -> Vec<u8> { miniflux_blood.url.plain_path(request.escaped_path.split("/")[3]) ?? [] }
 
 /// The same as the number of a row, or 0 if it cannot be one.
 priv fn id_in(request: miniflux_blood.server.Request) -> i64 {
-    std.num.max(miniflux_blood.text.integer(part_of(request)) ?? 0, 0)
+    std.num.max(miniflux_blood.text.integer(miniflux_blood.text.from_bytes(part_of(request))) ?? 0, 0)
 }
 
 /// Reads the body as JSON, or returns why that is not possible.

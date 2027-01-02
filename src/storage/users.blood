@@ -95,7 +95,12 @@ priv const BY_ID: str = r"
 			id = $1
 	"
 
-pub fn user_by_name(username: str) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+/// The name can be any bytes. PostgreSQL says what is wrong with those that are no text, as it does for Miniflux.
+pub fn user_by_name(username: [u8]) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
+    if !std.bytes.is_valid_utf8(username) {
+        let query = "SELECT convert_from($$1, 'UTF8')"
+        let _ = sql.scalar<str>(query, [sql.bytes(username)]) catch { e => fail Failure { message: "store: unable to fetch user: ${miniflux_blood.database.reason(e, query)}" } }
+    }
     fetch_user(r"
 		SELECT
 			id,
@@ -133,7 +138,7 @@ pub fn user_by_name(username: str) -> Option<User> needs { sql.Db, sql.pg.Pg } f
 			users
 		WHERE
 			username=LOWER($1)
-	", sql.text(username))?
+	", sql.text(miniflux_blood.text.from_bytes(username)))?
 }
 
 pub fn user_by_api_key(token: [u8]) -> Option<User> needs { sql.Db, sql.pg.Pg } fails { Failure } {
